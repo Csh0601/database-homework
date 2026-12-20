@@ -1,0 +1,173 @@
+{
+  "database": "class_affairs_db",
+  "snapshots": {
+    "v1.0.0-baseline": {
+      "tag": "v1.0.0-baseline",
+      "note": "IEEE202401 Class Affairs & Activity Governance Nexus v1.0.0 Baseline (99/100 Verified)",
+      "created_at": "2026-12-07T00:28:12",
+      "sql_file": "database/snapshots/v1.0.0-baseline.sql",
+      "size_bytes": 225017,
+      "sha256_12": "5925db2b7ae0"
+    },
+    "v2.0.0-ui-redesign": {
+      "tag": "v2.0.0-ui-redesign",
+      "note": "Swiss Botanical Stone v2.0 UI Redesign + Calibrated Motion Engine (Zero AI Slop)",
+      "created_at": "2026-12-07T00:53:16",
+      "sql_file": "database/snapshots/v2.0.0-ui-redesign.sql",
+      "size_bytes": 225014,
+      "sha256_12": "2ea52ae54f50"
+    },
+    "v2.5.0-clean-architecture": {
+      "tag": "v2.5.0-clean-architecture",
+      "note": "Rounds 1-10: Original Platinum Obsidian x Burgundy Editorial UI + Full Anti-Spaghetti Refactor + E2E Verified",
+      "created_at": "2026-12-07T02:19:58",
+      "sql_file": "database/snapshots/v2.5.0-clean-architecture.sql",
+      "size_bytes": 225050,
+      "sha256_12": "195ac2b0f244"
+    },
+    "v2.8.0-innovative-ui": {
+      "tag": "v2.8.0-innovative-ui",
+      "note": "Rounds 11-15: Ctrl+K CommandPalette, Swiss Vernier Signature, 3 Data Art Instruments, Watchmaker Motion & Focus Traps",
+      "created_at": "2026-12-07T02:42:43",
+      "sql_file": "database/snapshots/v2.8.0-innovative-ui.sql",
+      "size_bytes": 225053,
+      "sha256_12": "d7609d95aa3c"
+    },
+    "v3.0.0-midway-r20": {
+      "tag": "v3.0.0-midway-r20",
+      "note": "Rounds 16-20: University Features (A4 Print Ledger, CSV, Dorm Reminders, 5-Axis Student Dossier), ECharts 50% Tree-Shake, 15 Leak/Race Fixes & Backend Security Audit",
+      "created_at": "2026-12-07T03:03:09",
+      "sql_file": "database/snapshots/v3.0.0-midway-r20.sql",
+      "size_bytes": 225098,
+      "sha256_12": "3245aff18ee0"
+    },
+    "v3.5.0-showcase-expansion": {
+      "tag": "v3.5.0-showcase-expansion",
+      "note": "Rounds 21-35: Brand-New Pages 8 (KernelLab 23-Table Topology + EXPLAIN + OLAP Rollup + 4-Table CSV) & 9 (ClassChronicle + Canvas Grid + 3D Tilt + Spotlights) + Cross-DB Ctrl+K Search + 5-Min Defense Tour HUD",
+      "created_at": "2026-12-07T03:38:52",
+      "sql_file": "database/snapshots/v3.5.0-showcase-expansion.sql",
+      "size_bytes": 225148,
+      "sha256_12": "f225edf67425"
+    },
+    "v4.0.0-masterpiece-r40": {
+      "tag": "v4.0.0-masterpiece-r40",
+      "note": "40-Round Flagship Masterpiece: Original Platinum Obsidian x Burgundy UI, 9 Showcase Pages, 23-Table Topology + EXPLAIN + OLAP, ClassChronicle + Canvas Effects, Cross-DB Ctrl+K Search, 5-Min Defense Tour HUD (0 Console/Network Errors)",
+      "created_at": "2026-12-07T03:48:21",
+      "sql_file": "database/snapshots/v4.0.0-masterpiece-r40.sql",
+      "size_bytes": 225171,
+      "sha256_12": "4c74df41455a"
+    },
+    "pre-day1-e20-backup": {
+      "tag": "pre-day1-e20-backup",
+      "note": "Pre-Day1 20-Round Industrial Evolution Safety Restore Point",
+      "created_at": "2026-12-07T18:28:15",
+      "sql_file": "database/snapshots/pre-day1-e20-backup.sql",
+      "size_bytes": 224994,
+      "sha256_12": "1827c2263e3f"
+    },
+    "v4.5.0-day1-industrial": {
+      "tag": "v4.5.0-day1-industrial",
+      "note": "Day 1 Waves 1-4 built cleanly: CDC hash chain, Concurrency Arena, PEV2 EXPLAIN A/B, Minimap, Transcript QR, Voting Quorum & Receipt, Activity Pass & ICS, Finance Voucher & Sankey, 2.5D Isometric Skyline, Editorial Share Card, Global Motion & Plain-Chinese UX Copy",
+      "created_at": "2026-12-07T19:22:14",
+      "sql_file": "database/snapshots/v4.5.0-day1-industrial.sql",
+      "size_bytes": 252247,
+      "sha256_12": "b8179c782c31"
+    },
+    "v5.0.0-day1-complete": {
+      "tag": "v5.0.0-day1-complete",
+      "note": "Day 1 20-Round Evolution Complete (UI/UX Motion, Plain-Language Copy, 24-Table CDC Chain, Concurrency Arena, EXPLAIN A/B, Transcript QR, Voting Receipt, Activity Pass, Finance Voucher & Sankey, 2.5D Skyline & Poster PNG)",
+      "created_at": "2026-12-07T19:30:53",
+      "sql_file": "database/snapshots/v5.0.0-day1-complete.sql",
+      "size_bytes": 252202,
+      "sha256_12": "7fde1c0c4f4e"
+    },
+    "pre-szu-branding-backup": {
+      "tag": "pre-szu-branding-backup",
+      "note": "Backup before SZU + Big Data National Lab + School of AI branding and color overhaul",
+      "created_at": "2026-12-07T19:44:17",
+      "sql_file": "database/snapshots/pre-szu-branding-backup.sql",
+      "size_bytes": 252069,
+      "sha256_12": "b0abb8f3619a"
+    },
+    "v5.1.0-szu-ai-bdsc": {
+      "tag": "v5.1.0-szu-ai-bdsc",
+      "note": "Shenzhen University x School of AI x Big Data National Engineering Lab official VI palette & 3-party logos verified live",
+      "created_at": "2026-12-07T20:18:09",
+      "sql_file": "database/snapshots/v5.1.0-szu-ai-bdsc.sql",
+      "size_bytes": 252146,
+      "sha256_12": "5f066849cb00"
+    },
+    "pre-ux-guided-overhaul-backup": {
+      "tag": "pre-ux-guided-overhaul-backup",
+      "note": "Backup before Welcome Portal, Circular Compass Hub, Student Affairs Table & Chart-Table enrichment",
+      "created_at": "2026-12-07T20:25:43",
+      "sql_file": "database/snapshots/pre-ux-guided-overhaul-backup.sql",
+      "size_bytes": 252135,
+      "sha256_12": "33e823c051fb"
+    },
+    "v5.5.0-szu-guided-ux": {
+      "tag": "v5.5.0-szu-guided-ux",
+      "note": "SZU Guided UX Overhaul (U01-U12): Welcome Portal, Two-Step Role Login, Circular Affairs Compass, Student Affairs Record Table & Chart-Table Inner Pages",
+      "created_at": "2026-12-07T21:02:17",
+      "sql_file": "database/snapshots/v5.5.0-szu-guided-ux.sql",
+      "size_bytes": 252245,
+      "sha256_12": "c55b3fd15e68"
+    },
+    "pre-conch-rbac-backup": {
+      "tag": "pre-conch-rbac-backup",
+      "note": "Safety backup before Conch Spiral Welcome, Transparent Logos, Production De-Toying, Calendar & Strict 3-Role RBAC",
+      "created_at": "2026-12-07T21:18:23",
+      "sql_file": "database/snapshots/pre-conch-rbac-backup.sql",
+      "size_bytes": 252208,
+      "sha256_12": "f763cf5a6449"
+    },
+    "v6.0.0-szu-production-conch-rbac": {
+      "tag": "v6.0.0-szu-production-conch-rbac",
+      "note": "SZU Production Release: Full-Red Conch Spiral Welcome, Original-Color Transparent Logos, SZU Academic Calendar, Finance Rename, De-Toying & Strict 3-Role RBAC",
+      "created_at": "2026-12-07T21:57:48",
+      "sql_file": "database/snapshots/v6.0.0-szu-production-conch-rbac.sql",
+      "size_bytes": 252307,
+      "sha256_12": "295c00c0f514"
+    },
+    "pre-v6.5-bento-szu-ai-backup": {
+      "tag": "pre-v6.5-bento-szu-ai-backup",
+      "note": "Safety backup before enlarged logos, unified warm SZU red palette, conch lightbox, student fee application split, Bento layouts & real SZU AI data",
+      "created_at": "2026-12-07T22:10:35",
+      "sql_file": "database/snapshots/pre-v6.5-bento-szu-ai-backup.sql",
+      "size_bytes": 252291,
+      "sha256_12": "bc8dc10b3725"
+    },
+    "v7.0.0-szu-ieee-real-roster-bento": {
+      "tag": "v7.0.0-szu-ieee-real-roster-bento",
+      "note": "SZU IEEE Honor Class (2024/2025/2026 171 Real Students + Counselor Lu Chengan + 57 BDSC Mentors), Enlarged Red Masthead Logos, Conch Lightbox, Student Fee Application, Bento Layouts & Zero GPA",
+      "created_at": "2026-12-07T23:23:07",
+      "sql_file": "database/snapshots/v7.0.0-szu-ieee-real-roster-bento.sql",
+      "size_bytes": 491581,
+      "sha256_12": "abf0c5758d38"
+    },
+    "v8.0.0-szu-ieee-20rounds-production": {
+      "tag": "v8.0.0-szu-ieee-20rounds-production",
+      "note": "20-Round x 4-Subagent Full-Stack Production Release: Strict 3-Role Separation, Desaturated SZU Wine x Oxford Navy Craft, 4014-Row Zero-GPA 3-Grade Dataset, Stored Functions & Auto-Close Event, Complete Data Provenance & Report Sync",
+      "created_at": "2026-12-08T01:55:20",
+      "sql_file": "database/snapshots/v8.0.0-szu-ieee-20rounds-production.sql",
+      "size_bytes": 779402,
+      "sha256_12": "f2625ba77266"
+    },
+    "v9.0.0-szu-ieee-day2-15rounds-production": {
+      "tag": "v9.0.0-szu-ieee-day2-15rounds-production",
+      "note": "Day 2 15-Round x 4-Subagent Full-Stack Production Release: MySQL v9 (12 Indexes, 5 Views, 3 Functions, EXPLAIN ANALYZE 2.78x Speedup), 16-Thread ACID Zero-Deadlock Proof, PBKDF2-SHA256 & 429 Guard, 0 Impeccable Warnings, 5074-Line Monolith Split, Minimalist Welcome Portal & 4-Identity Workbenches",
+      "created_at": "2026-12-09T19:50:35",
+      "sql_file": "database/snapshots/v9.0.0-szu-ieee-day2-15rounds-production.sql",
+      "size_bytes": 786574,
+      "sha256_12": "c0a8674019d3"
+    },
+    "v9.0.1-szu-ieee-widescreen-faculty-polish": {
+      "tag": "v9.0.1-szu-ieee-widescreen-faculty-polish",
+      "note": "Fix wide-screen (>1640px) masthead overlap across all 3 roles, replace 35-teacher Chronicle hero dump with dedicated FacultyDirectoryDrawer, and scale up WelcomePortal monumental hero & ConchSpiralGallery",
+      "created_at": "2026-12-09T20:03:00",
+      "sql_file": "database/snapshots/v9.0.1-szu-ieee-widescreen-faculty-polish.sql",
+      "size_bytes": 786536,
+      "sha256_12": "5ad86305fda7"
+    }
+  }
+}

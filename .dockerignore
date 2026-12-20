@@ -1,0 +1,52 @@
+# Version control & editor metadata
+.git
+.gitignore
+.gitattributes
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Node dependencies & local build output (Stage 1 builds fresh /app/frontend/dist)
+node_modules
+**/node_modules
+frontend/node_modules
+frontend/dist
+frontend/.vite
+
+# Python caches & virtual environments
+.venv
+venv
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.mypy_cache
+.coverage
+htmlcov
+
+# Environment secrets
+.env
+.env.*
+backend/.env
+backend/.env.*
+
+# Snapshots, documentation, PowerDesigner models & non-runtime files
+database/snapshots
+docs
+models
+*.pdf
+*.docx
+*.xlsx
+*.pptx
+*.log
+*.tmp
+GOAL_AND_TODO.md
+POLISH_10_ROUNDS_GOAL_AND_TODO.md
+start_platform.bat
+start_windows.ps1
+start_unix.sh
+docker-data
+mysql-data

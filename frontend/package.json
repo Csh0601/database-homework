@@ -1,0 +1,21 @@
+{
+  "name": "ieee202401-class-affairs-frontend",
+  "private": true,
+  "version": "1.0.0",
+  "description": "IEEE 荣誉班班级事务与活动管理平台 — Academic Precision 高定前端工程底座",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --port 5173"
+  },
+  "dependencies": {
+    "echarts": "^5.6.0",
+    "lucide-vue-next": "^0.475.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "vite": "^6.2.0"
+  }
+}

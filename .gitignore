@@ -1,0 +1,91 @@
+# ==============================================================================
+# SZU School of AI x BDSC - IEEE Honors Class Affairs & Activity Platform
+# Repository Ignore Rules (.gitignore)
+# Strategy:
+#   - Ignore heavy runtime/dependency caches (node_modules, __pycache__, .venv)
+#   - Ignore sensitive local overrides (.env, .env.*) while keeping *.example
+#   - Ignore local container/database volumes, Office lock files & temp caches
+#   - EXPLICITLY KEEP frontend/dist/, models/, database/, docs/, scripts/
+#     so cloning the repository runs out-of-the-box without Node.js compilation!
+# ==============================================================================
+
+# --- Node.js / Frontend Dependencies & Caches (keep prebuilt frontend/dist/!) ---
+frontend/node_modules/
+node_modules/
+frontend/.vite/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+
+# --- Python Bytecode, Coverage & Virtual Environments ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# --- Local Environment Secrets (keep .env.example templates!) ---
+.env
+.env.*
+backend/.env
+backend/.env.*
+!.env.example
+!backend/.env.example
+
+# --- Local Docker / MySQL Data Volumes ---
+docker-data/
+mysql-data/
+
+# --- Runtime Logs, Temp Files & Office Lock Files ---
+*.log
+*.pid
+*.tmp
+*.bak
+*.swp
+*~
+~$*.docx
+~$*.xlsx
+~$*.pptx
+
+# --- OS & IDE Metadata ---
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# --- Explicit Force-Keep Rules for Out-of-the-Box Delivery ---
+!frontend/dist/
+!frontend/dist/**
+!models/
+!models/**
+!database/
+!database/**
+!docs/
+!docs/**
+!scripts/
+!scripts/**
+
+# --- Re-enforce Cache & Bytecode Ignores Inside Force-Kept Directories ---
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
