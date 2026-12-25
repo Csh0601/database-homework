@@ -10,8 +10,9 @@ import {
   CheckCircle2,
   Search,
 } from 'lucide-vue-next'
-import { api, pushToast } from '../../api/client'
-import { formatDateTime, extractErrorMessage, copyToClipboard } from '../../utils/format'
+import { api } from '../../api/client'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
+import { formatDateTime, extractErrorMessage } from '../../utils/format'
 
 const props = defineProps({
   isTeacher: { type: Boolean, default: false },
@@ -25,9 +26,20 @@ const emit = defineEmits(['update:verifyOpen', 'dismiss-receipt'])
 const verifyCode = ref('')
 const verifyLoading = ref(false)
 const verifyResult = ref(null)
-const copiedReceiptCode = ref('')
+const { copiedKey: copiedReceiptCode, copy: copyReceipt, reset: resetCopiedReceipt } = useCopyFeedback({
+  duration: 2200,
+  successToast: {
+    type: 'success',
+    title: '凭证码已复制',
+    message: '可随时用于核验选票是否安全计入',
+  },
+  errorToast: {
+    type: 'warning',
+    title: '未能自动复制',
+    message: '请手动选中凭证码进行复制',
+  },
+})
 
-let copyResetTimer = null
 let verifySeq = 0
 let isUnmounted = false
 
@@ -54,7 +66,7 @@ watch(
       verifySeq += 1
       verifyLoading.value = false
       verifyResult.value = null
-      copiedReceiptCode.value = ''
+      resetCopiedReceipt()
     }
   },
 )
@@ -62,27 +74,12 @@ watch(
 onBeforeUnmount(() => {
   isUnmounted = true
   verifySeq += 1
-  if (copyResetTimer !== null) {
-    clearTimeout(copyResetTimer)
-    copyResetTimer = null
-  }
 })
 
-async function copyReceiptCode(code) {
+function copyReceiptCode(code) {
   const text = String(code || '').trim()
   if (!text) return
-  const ok = await copyToClipboard(text)
-  if (ok) {
-    copiedReceiptCode.value = text
-    if (copyResetTimer !== null) clearTimeout(copyResetTimer)
-    copyResetTimer = setTimeout(() => {
-      copyResetTimer = null
-      if (!isUnmounted) copiedReceiptCode.value = ''
-    }, 2200)
-    pushToast({ type: 'success', title: '凭证码已复制', message: '可随时用于核验选票是否安全计入' })
-  } else {
-    pushToast({ type: 'warning', title: '未能自动复制', message: '请手动选中凭证码进行复制' })
-  }
+  return copyReceipt(text, { key: text })
 }
 
 async function handleVerifyReceipt(overrideCode) {
@@ -235,7 +232,7 @@ function quickVerifyReceipt(code) {
       <div class="receipt-head">
         <div class="receipt-title-group">
           <ShieldCheck :size="15" class="receipt-icon" aria-hidden="true" />
-          <span class="receipt-eyebrow">匿名投票凭证</span>
+          <h3 class="receipt-title">匿名投票凭证</h3>
           <span class="receipt-stamp">已安全计入</span>
         </div>
         <div class="receipt-meta-right">
@@ -287,9 +284,10 @@ function quickVerifyReceipt(code) {
 
 <style scoped>
 .verify-strip {
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  border-left: 3px solid var(--tech-blue);
+  background-color: var(--surface-card);
+  border: 1px solid var(--tech-blue-border);
+  border-top: 2px solid var(--tech-blue);
+  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
   padding: 16px 22px;
   display: flex;
   flex-direction: column;
@@ -313,21 +311,25 @@ function quickVerifyReceipt(code) {
   font-size: 13px;
   letter-spacing: 0.04em;
 }
-.verify-input:focus { background-color: var(--surface-card); }
+.verify-input:focus {
+  background-color: var(--surface-elevated);
+  border-color: var(--tech-blue);
+  box-shadow: var(--shadow-inset-top), var(--focus-ring-navy);
+}
 .verify-submit-btn { min-height: 36px; padding: 0 16px; white-space: nowrap; flex-shrink: 0; }
 
 .verify-result {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 12px 14px;
   border: 1px solid transparent;
-  border-left-width: 3px;
+  border-top-width: 2px;
   min-width: 0;
 }
-.verify-result.is-valid { background-color: var(--jade-soft); border-color: var(--jade-border); border-left-color: var(--jade); color: var(--ink-primary); }
+.verify-result.is-valid { background-color: var(--jade-soft); border-color: var(--jade-border); border-top-color: var(--jade); color: var(--ink-primary); }
 .verify-result.is-valid .verify-result-icon { color: var(--jade); flex-shrink: 0; margin-top: 2px; }
-.verify-result.is-invalid { background-color: var(--accent-soft); border-color: var(--accent-border); border-left-color: var(--accent); color: var(--ink-primary); }
+.verify-result.is-invalid { background-color: var(--accent-soft); border-color: var(--accent-border); border-top-color: var(--accent); color: var(--ink-primary); }
 .verify-result.is-invalid .verify-result-icon { color: var(--accent); flex-shrink: 0; margin-top: 2px; }
 .verify-result-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 100%; }
 .verify-result-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 13px; min-width: 0; }
@@ -350,7 +352,7 @@ function quickVerifyReceipt(code) {
   background-color: var(--tech-blue);
   color: var(--stage-ink);
   border: 1px solid var(--border-strong);
-  border-left: 3px solid var(--jade);
+  border-top: 2px solid var(--jade);
   padding: 18px 24px;
   display: flex;
   flex-direction: column;
@@ -362,27 +364,29 @@ function quickVerifyReceipt(code) {
 .receipt-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--stage-hairline); min-width: 0; }
 .receipt-title-group { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .receipt-icon { color: var(--brass-bright); flex-shrink: 0; }
-.receipt-eyebrow { font-size: 13.5px; font-weight: 600; color: var(--stage-ink); white-space: nowrap; flex-shrink: 0; }
-.receipt-stamp { padding: 1px 7px; background-color: var(--jade); border: 1px solid rgba(207, 175, 112, 0.4); color: var(--stage-ink); font-size: 11px; font-weight: 600; white-space: nowrap; flex-shrink: 0; }
+.receipt-title { margin: 0; font-size: 14px; font-weight: 700; line-height: 1.35; color: var(--stage-ink); white-space: nowrap; flex-shrink: 0; }
+.receipt-stamp { padding: 1px 7px; background-color: var(--jade); border: 1px solid rgba(207, 175, 112, 0.4); color: var(--stage-ink); font-size: 11.5px; font-weight: 600; white-space: nowrap; flex-shrink: 0; }
 .receipt-meta-right { display: inline-flex; align-items: center; gap: 12px; flex-shrink: 0; }
 .receipt-time { font-size: 12px; color: var(--stage-muted); white-space: nowrap; }
 
 .receipt-close-btn,
 .strip-close-btn {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid transparent;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 130ms var(--ease-snap), color 130ms var(--ease-snap), border-color 130ms var(--ease-snap);
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 120ms var(--ease-editorial);
 }
+.receipt-close-btn:active,
+.strip-close-btn:active { transform: scale(0.95); }
 .receipt-close-btn { color: var(--stage-muted); }
 .receipt-close-btn:hover { color: var(--stage-ink); border-color: var(--stage-hairline); background-color: var(--stage-dark-2); }
 .strip-close-btn { color: var(--ink-muted); }
-.strip-close-btn:hover { color: var(--ink-primary); border-color: var(--border-default); background-color: var(--bg-surface); }
+.strip-close-btn:hover { color: var(--ink-primary); border-color: var(--border-default); background-color: var(--surface-hover); }
 
 .receipt-main { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; min-width: 0; }
 .receipt-code-col { flex: 1 1 240px; display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; }
@@ -404,22 +408,22 @@ function quickVerifyReceipt(code) {
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap), transform 80ms var(--ease-snap);
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 120ms var(--ease-editorial);
 }
-.receipt-btn:active { transform: translateY(1px); }
+.receipt-btn:active { transform: translateY(1px) scale(0.985); }
 .receipt-btn--primary { background-color: var(--surface-card); border-color: var(--surface-card); color: var(--stage-dark); }
 .receipt-btn--primary:hover { background-color: var(--jade); border-color: var(--jade); color: var(--ink-on-brand); }
 .receipt-btn--ghost { background-color: transparent; border-color: rgba(255, 255, 255, 0.28); color: var(--stage-ink); }
 .receipt-btn--ghost:hover { border-color: var(--brass-bright); color: var(--brass-bright); }
 
 .panel-slide-enter-active,
-.panel-slide-leave-active { transition: opacity 220ms var(--ease-expo), transform 220ms var(--ease-expo); }
+.panel-slide-leave-active { transition: opacity 220ms var(--ease-editorial), transform 220ms var(--ease-editorial); }
 .panel-slide-enter-from,
 .panel-slide-leave-to { opacity: 0; transform: translateY(-8px); }
 
 @media (prefers-reduced-motion: reduce) {
   .receipt-btn, .receipt-close-btn, .strip-close-btn, .panel-slide-enter-active, .panel-slide-leave-active { transition: none; }
-  .receipt-btn:active { transform: none; }
+  .receipt-btn:active, .receipt-close-btn:active, .strip-close-btn:active { transform: none; }
 }
 @media (max-width: 768px) {
   .receipt-card, .verify-strip { padding: 16px 18px; }

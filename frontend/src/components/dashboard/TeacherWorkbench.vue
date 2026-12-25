@@ -12,13 +12,17 @@ import {
   Bell,
   Megaphone,
   Calendar,
+  CalendarClock,
+  ClipboardCheck,
   ShieldCheck,
   GraduationCap,
+  AlertTriangle,
 } from 'lucide-vue-next'
 import SkeletonLoader from '../ui/SkeletonLoader.vue'
-import { fetchMyMentees, fetchGradesSummary } from '../../api/client'
+import MentorGuidanceDrawer from '../mentoring/MentorGuidanceDrawer.vue'
+import { fetchMyMentees, fetchGradesSummary, getMentorConsultations } from '../../api/client'
 import { useCurrentUser } from '../../composables/useCurrentUser'
-import { prefersReducedMotion, useCountUp } from '../../composables/useMotion'
+import { getCappedStaggerMs, prefersReducedMotion, useCountUp } from '../../composables/useMotion'
 import { useDraftingSpotlight } from '../../composables/useDraftingSpotlight'
 import {
   clampNumber,
@@ -58,7 +62,7 @@ const emit = defineEmits([
 const rosterAnchorRef = ref(null)
 const heroCardRef = ref(null)
 const heroSpotlightRef = ref(null)
-useDraftingSpotlight(heroCardRef, heroSpotlightRef, { damping: 0.16, activeOpacity: 1 })
+useDraftingSpotlight(heroCardRef, heroSpotlightRef, { damping: 0.16, activeOpacity: 0.65 })
 
 const ov = computed(() => props.overview || {})
 const me = computed(() => {
@@ -109,6 +113,23 @@ const isCounselor = computed(() => {
     .toUpperCase()
   return explicitRoleType ? explicitRoleType === 'COUNSELOR' : teacherTitleBadge.value === '专职辅导员'
 })
+
+const isHeadTeacher = computed(() => {
+  const explicitRoleType = String(
+    props.currentUser?.teacher_role_type ||
+      props.currentUser?.role_type ||
+      resolvedUser.value?.teacher_role_type ||
+      resolvedUser.value?.role_type ||
+      ov.value.viewer?.teacher_role_type ||
+      ov.value.viewer?.role_type ||
+      '',
+  )
+    .trim()
+    .toUpperCase()
+  return explicitRoleType ? explicitRoleType === 'HEAD_TEACHER' : teacherTitleBadge.value.includes('班主任')
+})
+
+const canViewMentorCoverage = computed(() => isCounselor.value || isHeadTeacher.value)
 
 const hasOverviewData = computed(() => {
   const data = ov.value
@@ -209,6 +230,73 @@ const pendingBreakdown = computed(() => ({
   ...(ov.value.pending_breakdown || {}),
   ...(me.value.pending_breakdown || {}),
 }))
+
+const overdueUnreportedLeaves = computed(() => {
+  const bd = pendingBreakdown.value
+  const candidates = [
+    me.value.overdue_unreported_leaves,
+    bd.overdue_unreported_leaves,
+    ov.value.overdue_unreported_leaves,
+    ov.value.pending_breakdown?.overdue_unreported_leaves,
+    gradesSummary.value?.overdue_unreported_leaves,
+    gradesSummary.value?.totals?.overdue_unreported_leaves,
+  ]
+  for (const val of candidates) {
+    if (val !== undefined && val !== null && val !== '') {
+      const n = Number(val)
+      if (Number.isFinite(n)) return Math.max(0, Math.trunc(n))
+    }
+  }
+  return 0
+})
+
+const mentorDrawerOpen = ref(false)
+const mentorDrawerMode = ref('mentor')
+const mentorDrawerStudentId = ref(null)
+const mentorConsultSummary = ref({
+  total: 0,
+  requested: 0,
+  confirmed: 0,
+  completed: 0,
+})
+let mentorSummarySeq = 0
+
+async function loadMentorConsultSummary() {
+  if (isCounselor.value) {
+    mentorConsultSummary.value = { total: 0, requested: 0, confirmed: 0, completed: 0 }
+    return
+  }
+  const seq = ++mentorSummarySeq
+  try {
+    const res = await getMentorConsultations({ limit: 50 })
+    if (seq !== mentorSummarySeq) return
+    mentorConsultSummary.value = {
+      total: Number(res?.summary?.total ?? 0),
+      requested: Number(res?.summary?.requested ?? 0),
+      confirmed: Number(res?.summary?.confirmed ?? 0),
+      completed: Number(res?.summary?.completed ?? 0),
+    }
+  } catch {
+    if (seq !== mentorSummarySeq) return
+    mentorConsultSummary.value = { total: 0, requested: 0, confirmed: 0, completed: 0 }
+  }
+}
+
+function openMentorManager(studentId = null) {
+  mentorDrawerMode.value = 'mentor'
+  mentorDrawerStudentId.value = studentId
+  mentorDrawerOpen.value = true
+}
+
+function openCoverageSupervisor() {
+  mentorDrawerMode.value = 'coverage'
+  mentorDrawerStudentId.value = null
+  mentorDrawerOpen.value = true
+}
+
+function handleMentorDrawerUpdated() {
+  loadMentorConsultSummary()
+}
 
 const governanceSummary = computed(() => ov.value.governance_summary || {})
 const activityStats = computed(() => ov.value.activity_stats || {})
@@ -342,7 +430,7 @@ const topBudgets = computed(() => {
       if (aPending !== bPending) return aPending - bPending
       return Number(b?.execution_rate_pct ?? 0) - Number(a?.execution_rate_pct ?? 0)
     })
-    .slice(0, 4)
+    .slice(0, 5)
     .map((b, idx) => {
       const planned = Number(b.planned_amount ?? 0)
       const used = Number(b.used_amount ?? 0)
@@ -513,8 +601,12 @@ async function loadMyMenteesData() {
 }
 
 function loadRoleSpecificData() {
-  if (isCounselor.value) loadGradesSummaryData()
-  else loadMyMenteesData()
+  if (isCounselor.value) {
+    loadGradesSummaryData()
+  } else {
+    loadMyMenteesData()
+    loadMentorConsultSummary()
+  }
 }
 
 onMounted(loadRoleSpecificData)
@@ -525,6 +617,15 @@ watch([isCounselor, myTeacherId], ([nextCounselor, nextId], [prevCounselor, prev
     loadRoleSpecificData()
   }
 })
+
+function getStaggerStyle(index, offsetMs = 0) {
+  const delayMs = getCappedStaggerMs(index, 32, 280)
+  const totalMs = prefersReducedMotion() ? 0 : offsetMs + delayMs
+  return {
+    '--stagger-i': index,
+    animationDelay: `${totalMs}ms`,
+  }
+}
 
 function handleSwitchGrade(cls) {
   const cid = Number(cls && typeof cls === 'object' ? (cls.class_id ?? cls.id) : cls)
@@ -559,7 +660,10 @@ function handleGoMenteeLeaves(mentee) {
     switchingTargetClassId.value = cid
     emit('switch-grade', cid)
   }
-  emit('navigate', 'leaves')
+  emit('navigate', 'leaves', {
+    search: mentee.real_name || mentee.student_name || '',
+    status: 'PENDING',
+  })
 }
 
 function onMenteeRowKeydown(event, mentee) {
@@ -602,8 +706,6 @@ function handleMenteeChipClick() {
       <div ref="heroSpotlightRef" class="tw-hero-spotlight" aria-hidden="true" />
       <div class="tw-header-main">
         <div class="tw-identity-col">
-          <span class="tw-kicker mono-meta">深圳大学人工智能学院 · 教师督导与审批工作台</span>
-
           <div class="tw-greeting-row">
             <h1 class="wb-hero-title">{{ teacherGreetingName }}</h1>
             <span class="wb-chip is-navy">
@@ -616,7 +718,20 @@ function handleMenteeChipClick() {
             >
               {{ totalPendingCount > 0 ? `待审 ${animTotalPendingCount} 项` : '待办已清零' }}
             </span>
+            <button
+              v-if="overdueUnreportedLeaves > 0"
+              type="button"
+              class="tw-overdue-pill tabular-nums"
+              title="查看当前逾期未销假学生列表"
+              @click="emit('navigate', 'leaves', { overdueOnly: true })"
+            >
+              <AlertTriangle :size="13" aria-hidden="true" />
+              <span>逾期未销假 ({{ overdueUnreportedLeaves }})</span>
+              <ArrowRight :size="12" aria-hidden="true" />
+            </button>
           </div>
+
+          <p class="tw-hero-sub">深圳大学人工智能学院 · 教师督导与审批工作台</p>
 
           <div class="wb-chip-group">
             <span
@@ -629,7 +744,7 @@ function handleMenteeChipClick() {
             <button
               v-if="menteeCount > 0"
               type="button"
-              class="tw-mentee-chip is-interactive tabular-nums"
+              class="tw-mentee-chip tabular-nums"
               title="筛选我指导的本班学生并定位至名册"
               @click="handleMenteeChipClick"
             >
@@ -669,6 +784,17 @@ function handleMenteeChipClick() {
           </div>
 
           <div class="tw-action-tools">
+            <button
+              v-if="canViewMentorCoverage"
+              type="button"
+              class="tw-coverage-btn"
+              title="查看当前年级学业导师约谈覆盖率与待约谈学生清单"
+              @click="openCoverageSupervisor"
+            >
+              <ClipboardCheck :size="14" aria-hidden="true" />
+              <span>导师约谈覆盖督导</span>
+            </button>
+
             <button
               type="button"
               class="wb-search-trigger wb-search-trigger--compact"
@@ -719,10 +845,11 @@ function handleMenteeChipClick() {
 
       <div v-else-if="gradesList.length > 0" class="tw-grades-grid" :aria-busy="switchingGrade">
         <button
-          v-for="grade in gradesList"
+          v-for="(grade, idx) in gradesList"
           :key="grade.class_id"
           type="button"
-          class="tw-grade-card"
+          class="tw-grade-card tw-stagger-item"
+          :style="getStaggerStyle(idx, 20)"
           :class="{
             'is-active': Number(grade.class_id) === currentClassId,
             'has-pending': grade.pending_total > 0,
@@ -805,9 +932,13 @@ function handleMenteeChipClick() {
           </div>
         </button>
       </div>
+
+      <div v-else class="wb-empty-box tw-empty-dashed">
+        暂无跨届年级督导概览数据，请点击右上角刷新重试
+      </div>
     </section>
 
-    <section v-else class="wb-panel is-navy" aria-labelledby="tw-mentees-heading">
+    <section v-else class="wb-panel is-navy tw-panel" aria-labelledby="tw-mentees-heading">
       <header class="wb-panel-head">
         <div class="wb-panel-heading">
           <div class="wb-panel-title-wrap">
@@ -820,36 +951,54 @@ function handleMenteeChipClick() {
             </span>
           </div>
           <p class="wb-panel-sub">
-            点击学生行或「查看档案」可直达个人成长档案；有待批请假时可一键切届前往批复
+            点击学生行或「查看档案」可直达个人成长档案；可管理一对一约谈纪要或一键切届批复请假
           </p>
         </div>
 
-        <div
-          v-if="menteesData.grade_breakdown.length > 0"
-          class="wb-seg-group"
-          role="group"
-          aria-label="按年级筛选指导学生"
-        >
+        <div class="tw-mentees-head-controls">
           <button
             type="button"
-            class="wb-seg-btn tabular-nums"
-            :class="{ 'is-active': selectedMenteeGrade === 'ALL' }"
-            :aria-pressed="selectedMenteeGrade === 'ALL'"
-            @click="selectedMenteeGrade = 'ALL'"
+            class="tw-mentor-manage-btn"
+            title="打开学业导师约谈排期确认、指导纪要归档与主动邀约抽屉"
+            @click="openMentorManager(null)"
           >
-            全部 {{ menteesData.total_mentees }}人
+            <CalendarClock :size="14" aria-hidden="true" />
+            <span>导师约谈与纪要管理</span>
+            <span
+              v-if="mentorConsultSummary.requested > 0"
+              class="tw-mentor-pending-badge tabular-nums"
+            >
+              待确认 {{ mentorConsultSummary.requested }}
+            </span>
           </button>
-          <button
-            v-for="g in menteesData.grade_breakdown"
-            :key="g.class_id"
-            type="button"
-            class="wb-seg-btn tabular-nums"
-            :class="{ 'is-active': Number(selectedMenteeGrade) === Number(g.class_id) }"
-            :aria-pressed="Number(selectedMenteeGrade) === Number(g.class_id)"
-            @click="selectedMenteeGrade = g.class_id"
+
+          <div
+            v-if="menteesData.grade_breakdown.length > 0"
+            class="wb-seg-group"
+            role="group"
+            aria-label="按年级筛选指导学生"
           >
-            {{ g.grade_year }}级 {{ g.count }}人
-          </button>
+            <button
+              type="button"
+              class="wb-seg-btn tabular-nums"
+              :class="{ 'is-active': selectedMenteeGrade === 'ALL' }"
+              :aria-pressed="selectedMenteeGrade === 'ALL'"
+              @click="selectedMenteeGrade = 'ALL'"
+            >
+              全部 {{ menteesData.total_mentees }}人
+            </button>
+            <button
+              v-for="g in menteesData.grade_breakdown"
+              :key="g.class_id"
+              type="button"
+              class="wb-seg-btn tabular-nums"
+              :class="{ 'is-active': Number(selectedMenteeGrade) === Number(g.class_id) }"
+              :aria-pressed="Number(selectedMenteeGrade) === Number(g.class_id)"
+              @click="selectedMenteeGrade = g.class_id"
+            >
+              {{ g.grade_year }}级 {{ g.count }}人
+            </button>
+          </div>
         </div>
       </header>
 
@@ -873,9 +1022,10 @@ function handleMenteeChipClick() {
           </thead>
           <tbody>
             <tr
-              v-for="m in filteredMentees"
+              v-for="(m, idx) in filteredMentees"
               :key="m.student_id"
-              class="tw-mentee-row"
+              class="tw-mentee-row tw-row-stagger"
+              :style="getStaggerStyle(idx, 24)"
               tabindex="0"
               :aria-label="`查看 ${m.student_name} 成长档案`"
               @click="handleOpenMenteeDossier(m)"
@@ -955,6 +1105,14 @@ function handleMenteeChipClick() {
               <td class="num-col">
                 <div class="tw-mentee-actions">
                   <button
+                    type="button"
+                    class="wb-row-action is-mentor"
+                    :title="`管理 ${m.student_name} 的学业导师约谈与指导纪要`"
+                    @click.stop="openMentorManager(m.student_id)"
+                  >
+                    约谈 / 纪要
+                  </button>
+                  <button
                     v-if="Number(m.pending_leave_cnt) > 0"
                     type="button"
                     class="wb-row-action is-leave"
@@ -1004,11 +1162,12 @@ function handleMenteeChipClick() {
 
         <div class="tw-approval-grid">
           <button
-            v-for="card in approvalCards"
+            v-for="(card, idx) in approvalCards"
             :key="card.key"
             type="button"
-            class="tw-approval-card"
+            class="tw-approval-card tw-stagger-item"
             :class="card.count > 0 ? 'is-pending' : 'is-clear'"
+            :style="getStaggerStyle(idx, 24)"
             @click="emit('navigate', card.target)"
           >
             <div class="wb-row-top">
@@ -1034,7 +1193,7 @@ function handleMenteeChipClick() {
       </section>
 
       <section class="wb-split-grid" aria-label="班级经费与治理态势快照">
-        <article class="wb-panel">
+        <article class="wb-panel tw-panel">
           <header class="wb-panel-head">
             <div class="wb-panel-heading">
               <h2 class="wb-panel-title">本班经费专户与预算执行</h2>
@@ -1085,14 +1244,23 @@ function handleMenteeChipClick() {
               <div class="wb-row-top">
                 <span class="tw-list-label">专项预算执行进度</span>
                 <span class="wb-section-meta mono-meta tabular-nums">
-                  共 {{ budgetExecutionList.length }} 项
+                  {{
+                    budgetExecutionList.length > topBudgets.length
+                      ? `前 ${topBudgets.length} / 共 ${budgetExecutionList.length} 项`
+                      : `共 ${budgetExecutionList.length} 项`
+                  }}
                 </span>
               </div>
 
               <div v-if="topBudgets.length > 0" class="tw-card-list">
-                <div v-for="(b, idx) in topBudgets" :key="b.id" class="tw-item-box">
-                  <div class="wb-row-top">
-                    <div class="wb-row-title-wrap">
+                <div
+                  v-for="(b, idx) in topBudgets"
+                  :key="b.id"
+                  class="tw-item-box tw-stagger-item"
+                  :style="getStaggerStyle(idx, 64)"
+                >
+                  <div class="wb-row-top tw-budget-row-top">
+                    <div class="wb-row-title-wrap tw-budget-title-wrap">
                       <span class="wb-row-title" :title="b.title">{{ b.title }}</span>
                       <span class="wb-badge" :class="b.isPending ? 'is-wine' : 'is-muted'">
                         {{ b.statusLabel }}
@@ -1117,7 +1285,7 @@ function handleMenteeChipClick() {
           </div>
         </article>
 
-        <article class="wb-panel">
+        <article class="wb-panel tw-panel">
           <header class="wb-panel-head">
             <div class="wb-panel-heading">
               <h2 class="wb-panel-title">近期活动考勤与通知签收</h2>
@@ -1188,7 +1356,8 @@ function handleMenteeChipClick() {
                   v-for="(act, idx) in recentActivities"
                   :key="act.id"
                   type="button"
-                  class="tw-item-box is-clickable"
+                  class="tw-item-box is-clickable tw-stagger-item"
+                  :style="getStaggerStyle(idx, 80)"
                   @click="emit('navigate', 'activities')"
                 >
                   <div class="wb-row-top">
@@ -1237,10 +1406,74 @@ function handleMenteeChipClick() {
     <div id="teacher-calendar-anchor" class="wb-slot-anchor">
       <slot name="calendar" />
     </div>
+
+    <MentorGuidanceDrawer
+      v-model="mentorDrawerOpen"
+      :mode="mentorDrawerMode"
+      :initial-student-id="mentorDrawerStudentId"
+      @updated="handleMentorDrawerUpdated"
+    />
   </div>
 </template>
 
 <style scoped>
+.tw-stagger-item {
+  animation: edFadeRise 340ms var(--ease-out-expo) backwards;
+}
+
+@keyframes twRowFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.tw-row-stagger {
+  animation: twRowFadeIn 260ms var(--ease-out-expo) backwards;
+}
+
+.tw-panel {
+  position: relative;
+  transition:
+    transform 220ms var(--ease-out-expo),
+    border-color 200ms var(--ease-editorial),
+    box-shadow 240ms var(--ease-editorial);
+}
+
+.tw-panel::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--tech-blue) 0%,
+    var(--tech-blue-bright) 56%,
+    var(--brass-bright) 100%
+  );
+  transition:
+    transform 340ms var(--ease-out-expo),
+    opacity 220ms var(--ease-out-expo);
+}
+
+.tw-panel:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
+}
+
+.tw-panel:hover::before {
+  opacity: 0.92;
+  transform: scaleX(1);
+}
+
 .wb-chip,
 .wb-search-trigger--compact,
 .wb-seg-btn {
@@ -1271,6 +1504,10 @@ function handleMenteeChipClick() {
   isolation: isolate;
 }
 
+.tw-hero-card::after {
+  display: none;
+}
+
 .tw-hero-spotlight {
   position: absolute;
   inset: 0;
@@ -1279,10 +1516,10 @@ function handleMenteeChipClick() {
   contain: strict;
   opacity: var(--spot-opacity, 0);
   background: radial-gradient(
-    400px circle at var(--mx, 50%) var(--my, 50%),
+    340px circle at var(--mx, 50%) var(--my, 50%),
     var(--spotlight-warm) 0%,
-    var(--spotlight-wine) 40%,
-    transparent 72%
+    var(--spotlight-wine) 36%,
+    transparent 68%
   );
 }
 
@@ -1305,10 +1542,192 @@ function handleMenteeChipClick() {
   flex: 1 1 460px;
 }
 
-.tw-kicker {
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  color: var(--ink-muted);
+.tw-identity-col > .wb-chip-group {
+  flex: 0 0 auto;
+}
+
+.tw-hero-sub {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.tw-overdue-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 2px 10px;
+  background-color: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease-out-quart),
+    color 150ms var(--ease-out-quart),
+    border-color 150ms var(--ease-out-quart);
+}
+
+.tw-overdue-pill:hover {
+  background-color: var(--danger);
+  border-color: var(--danger);
+  color: var(--ink-on-brand);
+}
+
+.tw-coverage-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  background-color: var(--tech-blue-soft);
+  border: 1px solid var(--tech-blue-border);
+  color: var(--tech-blue);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease-out-quart),
+    border-color 150ms var(--ease-out-quart),
+    color 150ms var(--ease-out-quart),
+    box-shadow 180ms var(--ease-out-expo),
+    transform 180ms var(--ease-out-expo);
+}
+
+.tw-coverage-btn::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--brass-bright) 0%, var(--ink-on-brand) 100%);
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
+}
+
+.tw-coverage-btn:hover {
+  background-color: var(--tech-blue);
+  border-color: var(--tech-blue);
+  color: var(--ink-on-brand);
+  transform: translateY(-1.5px);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-navy-glow);
+}
+
+.tw-coverage-btn:hover::before,
+.tw-coverage-btn:focus-visible::before {
+  opacity: 0.9;
+  transform: scaleX(1);
+}
+
+.tw-coverage-btn:active {
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press);
+}
+
+.tw-mentees-head-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.tw-mentor-manage-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  background-color: var(--tech-blue);
+  border: 1px solid var(--tech-blue);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-xs);
+  color: var(--ink-on-brand);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease-out-quart),
+    border-color 160ms var(--ease-out-quart),
+    box-shadow 200ms var(--ease-out-expo),
+    transform 180ms var(--ease-out-expo);
+}
+
+.tw-mentor-manage-btn::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--brass-bright) 0%,
+    var(--ink-on-brand) 60%,
+    var(--brass-bright) 100%
+  );
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
+}
+
+.tw-mentor-manage-btn:hover {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  transform: translateY(-1.5px);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-brand-glow);
+}
+
+.tw-mentor-manage-btn:hover::before,
+.tw-mentor-manage-btn:focus-visible::before {
+  opacity: 0.9;
+  transform: scaleX(1);
+}
+
+.tw-mentor-manage-btn:active {
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press);
+}
+
+.tw-mentor-pending-badge {
+  padding: 1px 6px;
+  background-color: color-mix(in srgb, var(--ink-on-brand) 16%, transparent);
+  border: 1px solid var(--border-luminous-dark);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-on-brand);
+}
+
+.wb-row-action.is-mentor {
+  border-color: var(--tech-blue-border);
+  background-color: var(--tech-blue-soft);
+  color: var(--tech-blue);
+}
+
+.wb-row-action.is-mentor:hover {
+  background-color: var(--tech-blue);
+  border-color: var(--tech-blue);
+  color: var(--ink-on-brand);
 }
 
 .tw-greeting-row {
@@ -1414,7 +1833,7 @@ function handleMenteeChipClick() {
 .tw-grades-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
+  gap: 12px;
 }
 
 .tw-grade-card {
@@ -1423,12 +1842,12 @@ function handleMenteeChipClick() {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 17px 18px 16px;
+  padding: 18px 18px 16px;
   min-width: 0;
   background-color: var(--surface-card);
   border: 1px solid var(--border-default);
   border-top: 2px solid var(--border-default);
-  box-shadow: var(--shadow-xs);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
   text-align: left;
   cursor: pointer;
   transition:
@@ -1444,47 +1863,43 @@ function handleMenteeChipClick() {
   top: 0;
   left: 0;
   right: 0;
-  height: 3px;
+  height: 2px;
   pointer-events: none;
   opacity: 0;
-  transform: scaleX(0.28);
+  transform: scaleX(0.3);
   transform-origin: left center;
   background: linear-gradient(
     90deg,
     var(--accent) 0%,
-    var(--accent-bright) 34%,
-    var(--brass-bright) 68%,
+    var(--accent-bright) 42%,
     var(--brass) 100%
   );
-  background-size: 200% 100%;
   transition:
     transform 320ms var(--ease-out-expo),
-    opacity 220ms var(--ease-editorial);
+    opacity 200ms var(--ease-out-expo);
 }
 
 .tw-grade-card.has-pending { border-top-color: var(--accent); }
 
 .tw-grade-card.is-active {
-  transform: translateY(-2px);
+  transform: translateY(-1px);
   border-color: var(--border-brand-wine);
   border-top-color: transparent;
-  background-color: var(--surface-card);
-  background-image: linear-gradient(180deg, var(--accent-soft) 0%, var(--surface-card) 48%);
-  box-shadow: var(--shadow-card-lift);
+  background-color: var(--surface-elevated);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
   cursor: default;
 }
 
 .tw-grade-card.is-active::before {
   opacity: 1;
   transform: scaleX(1);
-  animation: tw-brow-shimmer 6s ease-in-out infinite;
 }
 
 .tw-grade-card:hover:not(.is-active):not(:disabled) {
-  transform: translateY(-3px);
-  background-color: var(--surface-card);
+  transform: translateY(-2px);
+  background-color: var(--surface-elevated);
   border-color: var(--border-brand-navy);
-  box-shadow: var(--shadow-card-lift);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
 }
 
 .tw-grade-card:hover:not(.is-active):not(:disabled)::before {
@@ -1493,7 +1908,8 @@ function handleMenteeChipClick() {
 }
 
 .tw-grade-card:active:not(.is-active):not(:disabled) {
-  transform: translateY(-1px);
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press), var(--shadow-xs);
 }
 
 .tw-grade-card.is-switching {
@@ -1591,7 +2007,7 @@ function handleMenteeChipClick() {
 }
 
 .tw-grade-breakdown {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   flex: 1 1 auto;
   min-width: 0;
@@ -1795,10 +2211,11 @@ function handleMenteeChipClick() {
 .tw-approval-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  gap: 12px;
 }
 
 .tw-approval-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -1808,22 +2225,72 @@ function handleMenteeChipClick() {
   background-color: var(--surface-card);
   border: 1px solid var(--border-default);
   border-top: 2px solid var(--jade);
-  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
   text-align: left;
   cursor: pointer;
   transition:
-    transform 160ms var(--ease-out-quart),
-    border-color 160ms var(--ease-out-quart),
-    background-color 160ms var(--ease-out-quart),
-    box-shadow 160ms var(--ease-out-quart);
+    transform 200ms var(--ease-out-expo),
+    border-color 180ms var(--ease-editorial),
+    background-color 180ms var(--ease-editorial),
+    box-shadow 220ms var(--ease-out-expo);
+}
+
+.tw-approval-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--jade) 0%,
+    var(--jade-bright) 60%,
+    var(--brass-bright) 100%
+  );
+  transition:
+    transform 300ms var(--ease-out-expo),
+    opacity 200ms var(--ease-out-expo);
 }
 
 .tw-approval-card.is-pending { border-top-color: var(--accent); }
 
-.tw-approval-card:hover {
+.tw-approval-card.is-pending::before {
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent-bright) 54%,
+    var(--brass-bright) 100%
+  );
+}
+
+.tw-approval-card:hover,
+.tw-approval-card:focus-visible {
   transform: translateY(-2px);
-  background-color: var(--surface-hover);
-  box-shadow: var(--shadow-card-lift);
+  background-color: var(--surface-elevated);
+  border-color: var(--border-hover-paper);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
+}
+
+.tw-approval-card.is-pending:hover,
+.tw-approval-card.is-pending:focus-visible {
+  border-color: var(--border-shimmer-wine);
+  border-top-color: var(--accent);
+}
+
+.tw-approval-card:hover::before,
+.tw-approval-card:focus-visible::before {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+.tw-approval-card:active {
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press), var(--shadow-xs);
 }
 
 .tw-approval-card:hover .tw-ac-cta {
@@ -1904,7 +2371,7 @@ function handleMenteeChipClick() {
 .tw-card-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -1942,15 +2409,47 @@ function handleMenteeChipClick() {
 }
 
 .tw-item-box.is-clickable {
+  position: relative;
   cursor: pointer;
   transition:
-    background-color 150ms var(--ease-out-quart),
-    border-color 150ms var(--ease-out-quart);
+    transform 180ms var(--ease-out-expo),
+    background-color 160ms var(--ease-editorial),
+    border-color 160ms var(--ease-editorial),
+    box-shadow 200ms var(--ease-out-expo);
+}
+
+.tw-item-box.is-clickable::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--tech-blue) 0%, var(--brass-bright) 100%);
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
 }
 
 .tw-item-box.is-clickable:hover {
-  background-color: var(--surface-hover);
-  border-color: var(--border-default);
+  transform: translateY(-1px);
+  background-color: var(--surface-elevated);
+  border-color: var(--border-shimmer-navy);
+  box-shadow: var(--shadow-inset-top), var(--shadow-sm);
+}
+
+.tw-item-box.is-clickable:hover::before {
+  opacity: 0.9;
+  transform: scaleX(1);
+}
+
+.tw-item-box.is-clickable:active {
+  transform: translateY(0) scale(0.99);
+  box-shadow: var(--shadow-inset-press);
 }
 
 .tw-act-meta {
@@ -1982,16 +2481,6 @@ function handleMenteeChipClick() {
     background-color 220ms var(--ease-editorial);
 }
 
-@keyframes tw-brow-shimmer {
-  0%,
-  100% {
-    background-position: 0% 50%;
-  }
-  50% {
-    background-position: 100% 50%;
-  }
-}
-
 @keyframes tw-bar-stretch {
   from {
     transform: scaleX(0);
@@ -2001,7 +2490,27 @@ function handleMenteeChipClick() {
   }
 }
 
+@media (max-width: 1180px) {
+  .tw-mentees-table thead th,
+  .tw-mentees-table tbody td {
+    padding: 10px 7px;
+  }
+
+  .tw-mentee-actions {
+    gap: 5px;
+  }
+
+  .tw-mentee-actions .wb-row-action {
+    padding: 0 8px;
+  }
+}
+
 @media (max-width: 1120px) {
+  .tw-controls-col {
+    align-items: flex-start;
+    width: 100%;
+  }
+
   .tw-approval-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2009,12 +2518,9 @@ function handleMenteeChipClick() {
   .tw-grades-grid {
     grid-template-columns: 1fr;
   }
-}
 
-@media (max-width: 960px) {
-  .tw-controls-col {
-    align-items: flex-start;
-    width: 100%;
+  .tw-kpi-value {
+    font-size: 17px;
   }
 }
 
@@ -2041,15 +2547,60 @@ function handleMenteeChipClick() {
   }
 }
 
+@media (max-width: 560px) {
+  .tw-budget-row-top {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 6px 10px;
+  }
+
+  .tw-budget-title-wrap {
+    display: contents;
+  }
+
+  .tw-budget-title-wrap > .wb-row-title {
+    grid-column: 1 / -1;
+    width: 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: unset;
+    line-height: 1.4;
+  }
+
+  .tw-budget-title-wrap > .wb-badge {
+    grid-column: 1;
+    justify-self: start;
+  }
+
+  .tw-budget-row-top > .tw-item-nums {
+    grid-column: 2;
+    justify-self: end;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tw-hero-spotlight {
     display: none;
   }
 
+  .tw-stagger-item,
+  .tw-row-stagger {
+    animation: none;
+  }
+
+  .tw-panel,
+  .tw-panel::before,
+  .tw-overdue-pill,
+  .tw-coverage-btn,
+  .tw-coverage-btn::before,
+  .tw-mentor-manage-btn,
+  .tw-mentor-manage-btn::before,
   .tw-mentee-chip,
   .tw-chip-arrow,
   .tw-cohort-pill,
   .tw-approval-card,
+  .tw-approval-card::before,
   .tw-ac-cta,
   .tw-grade-card,
   .tw-grade-card::before,
@@ -2058,17 +2609,28 @@ function handleMenteeChipClick() {
   .tw-mentee-leave-btn,
   .tw-att-fill,
   .tw-progress-fill,
-  .tw-item-box.is-clickable {
+  .tw-item-box.is-clickable,
+  .tw-item-box.is-clickable::before {
     transition: none;
     animation: none;
   }
 
+  .tw-panel:hover,
+  .tw-coverage-btn:hover,
+  .tw-coverage-btn:active,
+  .tw-mentor-manage-btn:hover,
+  .tw-mentor-manage-btn:active,
   .tw-grade-card.is-active,
   .tw-grade-card:hover:not(.is-active):not(:disabled),
+  .tw-grade-card:active:not(.is-active):not(:disabled),
   .tw-grade-card:hover:not(.is-active):not(:disabled) .tw-grade-action,
   .tw-approval-card:hover,
+  .tw-approval-card:focus-visible,
+  .tw-approval-card:active,
   .tw-approval-card:hover .tw-ac-cta,
-  .tw-mentee-chip:hover .tw-chip-arrow {
+  .tw-mentee-chip:hover .tw-chip-arrow,
+  .tw-item-box.is-clickable:hover,
+  .tw-item-box.is-clickable:active {
     transform: none;
   }
 }

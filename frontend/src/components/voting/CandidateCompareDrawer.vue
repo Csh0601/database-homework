@@ -292,7 +292,7 @@ function isBusy(candidateId) {
 }
 
 .compare-notice-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
-.compare-pill { padding: 2px 7px; background-color: var(--tech-blue); color: var(--ink-on-brand); font-weight: 700; font-size: 11px; white-space: nowrap; flex-shrink: 0; }
+.compare-pill { padding: 2px 7px; background-color: var(--tech-blue); color: var(--ink-on-brand); font-weight: 700; font-size: 11.5px; white-space: nowrap; flex-shrink: 0; }
 .compare-notice-hint { color: var(--brass); font-weight: 600; }
 .compare-notice-meta { color: var(--ink-muted); font-size: 11.5px; }
 .compare-quota-chip { padding: 2px 8px; border: 1px solid var(--accent-border); background-color: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: 11.5px; white-space: nowrap; flex-shrink: 0; }
@@ -322,7 +322,7 @@ function isBusy(candidateId) {
 }
 
 .matrix-label-title { font-size: 12.5px; font-weight: 700; color: var(--ink-primary); white-space: nowrap; }
-.matrix-label-sub { font-size: 11px; color: var(--ink-muted); overflow-wrap: anywhere; }
+.matrix-label-sub { font-size: 11.5px; color: var(--ink-muted); overflow-wrap: anywhere; }
 
 .matrix-cell {
   display: flex;
@@ -335,7 +335,7 @@ function isBusy(candidateId) {
 
 .matrix-identity-cell {
   background-color: var(--bg-canvas);
-  border-top: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
 }
 .matrix-identity-cell.is-slot-1 { border-top-color: var(--accent); }
 .matrix-identity-cell.is-slot-2 { border-top-color: var(--tech-blue); }
@@ -379,14 +379,14 @@ function isBusy(candidateId) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   flex-shrink: 0;
   border: 1px solid var(--border-default);
   background-color: var(--surface-card);
   color: var(--ink-muted);
   cursor: pointer;
-  transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap);
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 120ms var(--ease-editorial);
 }
 
 .matrix-icon-remove:hover,
@@ -394,6 +394,9 @@ function isBusy(candidateId) {
   background-color: var(--accent-soft);
   color: var(--accent);
   border-color: var(--accent-border);
+}
+.matrix-icon-remove:active {
+  transform: scale(0.94);
 }
 
 .mentor-line {
@@ -406,7 +409,7 @@ function isBusy(candidateId) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.mentor-sub { font-size: 11px; color: var(--ink-muted); overflow-wrap: anywhere; }
+.mentor-sub { font-size: 11.5px; color: var(--ink-muted); overflow-wrap: anywhere; }
 
 .matrix-milestone-cell { justify-content: center; }
 .matrix-milestone-cell.is-lead { background-color: var(--tech-blue-soft); }
@@ -424,14 +427,14 @@ function isBusy(candidateId) {
   padding: 1px 6px;
   background-color: var(--accent);
   color: var(--ink-on-brand);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 700;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .compare-bar-track { height: 7px; }
-.compare-bar-fill { background-color: var(--tech-blue-mid); transition: width 260ms var(--ease-expo); }
+.compare-bar-fill { background-color: var(--tech-blue-mid); transition: width 260ms var(--ease-editorial); }
 .compare-bar-fill.is-top { background-color: var(--accent); }
 
 .summary-tags { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
@@ -457,8 +460,9 @@ function isBusy(candidateId) {
 .summary-empty { font-size: 11.5px; color: var(--ink-muted); }
 
 .summary-prose {
-  padding-left: 10px;
-  border-left: 2px solid var(--border-brand-navy);
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-canvas);
   font-size: 12.5px;
   line-height: 1.65;
   color: var(--ink-secondary);
@@ -481,5 +485,6 @@ function isBusy(candidateId) {
 
 @media (prefers-reduced-motion: reduce) {
   .matrix-icon-remove, .compare-bar-fill { transition: none; }
+  .matrix-icon-remove:active { transform: none; }
 }
 </style>

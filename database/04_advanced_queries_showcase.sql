@@ -1,12 +1,13 @@
 -- 深圳大学人工智能学院（IEEE荣誉班）班级事务与活动管理平台
--- Lab 04 高阶 SQL 验收演示脚本（15 条纯只读查询，幂等可重复执行，0 写库操作）
+-- Lab 04 高阶 SQL 验收演示脚本（v12.0：18 条纯只读查询，幂等可重复执行，0 写库操作）
 -- 文件位置：database/04_advanced_queries_showcase.sql
 -- 目标引擎：MySQL 8.0 / InnoDB / utf8mb4_0900_ai_ci（class_affairs_db）
 -- 覆盖考点：多表 INNER/LEFT JOIN、嵌套标量与 IN 子查询、相关 NOT EXISTS 关系除法、
 --           GROUP BY WITH ROLLUP + GROUPING()、WITH RECURSIVE 递归日历、多级 CTE、
---           DENSE_RANK/PERCENT_RANK/NTILE/LAG/滚动窗口帧、LEFT JOIN LATERAL Top-N、
+--           DENSE_RANK/PERCENT_RANK/NTILE/LAG/ROW_NUMBER/滚动窗口帧、LEFT JOIN LATERAL Top-N、
 --           UNION ALL 多轨汇聚、JSON_EXTRACT + JSON_TABLE、SHA-256 链式防篡改自检、
---           3 大自定义存储函数协同、3 组 EXPLAIN ANALYZE 索引/连接序/LATERAL A/B 实测对比
+--           3 大自定义存储函数协同、活动候补队列顺位与转正转化率、跨三届导师约谈覆盖率与满意度、
+--           4 组 EXPLAIN ANALYZE 索引/连接序/LATERAL/FULLTEXT ngram/STORED 生成列覆盖索引 A/B 实测对比
 
 SET NAMES utf8mb4;
 USE class_affairs_db;
@@ -600,8 +601,7 @@ WITH financial_cdc AS (
     ) jt ON TRUE
     WHERE l.table_name IN ('fund_budget', 'expense_claim')
     GROUP BY
-        l.audit_id, l.table_name, l.record_pk, l.actor_desc, l.created_at,
-        l.old_row_json, l.new_row_json
+        l.audit_id
 )
 SELECT
     audit_id,
@@ -621,7 +621,7 @@ ORDER BY audit_disallowed_diff DESC, audit_id DESC
 LIMIT 30;
 
 -- Q11：单语句防篡改自检 —— LAG(entry_hash) + SHA2(..., 256) 全库 CDC 哈希链 0 断点校验
--- 考点：与 02_views_triggers_procs.sql 中 4 个 CDC 触发器摘要配方保持一致
+-- 考点：与 02_views_triggers_procs.sql 中 5 个 CDC 触发器摘要配方保持一致
 WITH cdc_chain_check AS (
     SELECT
         audit_id,
@@ -902,3 +902,246 @@ FROM student
 WHERE mentor_teacher_id = 3
   AND account_status = 'ACTIVE'
 ORDER BY class_id ASC, activity_points DESC;
+
+-- Q16：活动满员候补队列实时窗口顺位 + 各活动历史候补转正转化率分析（v12.0 新增）
+-- 考点：ROW_NUMBER() OVER (PARTITION BY activity_id ORDER BY joined_at ASC, waitlist_id ASC) 实时 FIFO 排位
+--       叠加历史候补转正转化率与平均候补等待时长统计
+
+-- Q16-A：当前满员活动在排候补队列实时顺位明细
+WITH activity_waitlist_stats AS (
+    SELECT
+        aw.activity_id,
+        COUNT(*) AS total_waitlist_entries,
+        SUM(CASE WHEN aw.waitlist_status = 'WAITING'   THEN 1 ELSE 0 END) AS waiting_cnt,
+        SUM(CASE WHEN aw.waitlist_status = 'PROMOTED'  THEN 1 ELSE 0 END) AS promoted_cnt,
+        SUM(CASE WHEN aw.waitlist_status = 'CANCELLED' THEN 1 ELSE 0 END) AS cancelled_cnt,
+        SUM(CASE WHEN aw.waitlist_status = 'EXPIRED'   THEN 1 ELSE 0 END) AS expired_cnt,
+        ROUND(
+            SUM(CASE WHEN aw.waitlist_status = 'PROMOTED' THEN 1 ELSE 0 END) * 100.0
+            / NULLIF(COUNT(*), 0),
+            2
+        ) AS overall_promote_rate_pct
+    FROM activity_waitlist aw
+    GROUP BY aw.activity_id
+),
+live_waiting_queue AS (
+    SELECT
+        aw.waitlist_id,
+        aw.activity_id,
+        aw.student_id,
+        aw.joined_at,
+        aw.queue_note,
+        ROW_NUMBER() OVER (
+            PARTITION BY aw.activity_id
+            ORDER BY aw.joined_at ASC, aw.waitlist_id ASC
+        ) AS queue_position,
+        COUNT(*) OVER (PARTITION BY aw.activity_id) AS activity_waiting_total
+    FROM activity_waitlist aw
+    WHERE aw.waitlist_status = 'WAITING'
+)
+SELECT
+    ci.class_code,
+    a.activity_id,
+    a.title AS activity_title,
+    a.activity_status,
+    CONCAT(a.current_participants, '/', a.max_participants) AS capacity_ratio,
+    lq.queue_position,
+    lq.activity_waiting_total,
+    s.student_no,
+    s.real_name AS waiting_student,
+    lq.joined_at,
+    aws.total_waitlist_entries,
+    aws.promoted_cnt,
+    aws.cancelled_cnt,
+    aws.expired_cnt,
+    aws.overall_promote_rate_pct
+FROM live_waiting_queue lq
+INNER JOIN activity a ON a.activity_id = lq.activity_id
+INNER JOIN class_info ci ON ci.class_id = a.class_id
+INNER JOIN student s ON s.student_id = lq.student_id
+INNER JOIN activity_waitlist_stats aws ON aws.activity_id = lq.activity_id
+ORDER BY a.activity_id ASC, lq.queue_position ASC;
+
+-- Q16-B：各活动历史候补转正转化率与平均候补等待时长排行
+SELECT
+    ci.class_code,
+    a.activity_id,
+    a.title AS activity_title,
+    a.activity_status,
+    COUNT(aw.waitlist_id) AS total_waitlist_entries,
+    SUM(CASE WHEN aw.waitlist_status = 'WAITING'   THEN 1 ELSE 0 END) AS waiting_cnt,
+    SUM(CASE WHEN aw.waitlist_status = 'PROMOTED'  THEN 1 ELSE 0 END) AS promoted_cnt,
+    SUM(CASE WHEN aw.waitlist_status = 'CANCELLED' THEN 1 ELSE 0 END) AS cancelled_cnt,
+    SUM(CASE WHEN aw.waitlist_status = 'EXPIRED'   THEN 1 ELSE 0 END) AS expired_cnt,
+    ROUND(
+        SUM(CASE WHEN aw.waitlist_status = 'PROMOTED' THEN 1 ELSE 0 END) * 100.0
+        / NULLIF(COUNT(aw.waitlist_id), 0),
+        2
+    ) AS promote_conversion_rate_pct,
+    ROUND(
+        AVG(
+            CASE
+                WHEN aw.waitlist_status = 'PROMOTED' AND aw.promoted_at IS NOT NULL
+                THEN TIMESTAMPDIFF(MINUTE, aw.joined_at, aw.promoted_at)
+            END
+        ),
+        1
+    ) AS avg_promote_wait_minutes
+FROM activity_waitlist aw
+INNER JOIN activity a ON a.activity_id = aw.activity_id
+INNER JOIN class_info ci ON ci.class_id = a.class_id
+GROUP BY ci.class_code, ci.grade_year, a.activity_id, a.title, a.activity_status
+ORDER BY promoted_cnt DESC, total_waitlist_entries DESC, a.activity_id ASC
+LIMIT 20;
+
+-- Q17：跨三届学业导师一对一指导覆盖率与平均满意度统计（v12.0 新增）
+-- 考点：按导师聚合跨 2024/2025/2026 三届名下在籍学生约谈覆盖率、已完结约谈完成率、
+--       AVG(student_rating) 满意度均分与 GROUP_CONCAT(DISTINCT ...) 覆盖年级分布
+WITH mentor_mentees AS (
+    SELECT
+        s.mentor_teacher_id,
+        COUNT(*) AS total_mentees,
+        COUNT(DISTINCT ci.grade_year) AS covered_cohort_cnt,
+        GROUP_CONCAT(DISTINCT CONCAT(ci.grade_year, '级') ORDER BY ci.grade_year ASC SEPARATOR ' / ') AS covered_cohorts
+    FROM student s
+    INNER JOIN class_info ci ON ci.class_id = s.class_id
+    WHERE s.mentor_teacher_id IS NOT NULL
+      AND s.account_status = 'ACTIVE'
+    GROUP BY s.mentor_teacher_id
+),
+mentor_consult_stats AS (
+    SELECT
+        mc.mentor_teacher_id,
+        COUNT(*) AS total_consultations,
+        COUNT(DISTINCT CASE WHEN mc.consultation_status = 'COMPLETED' THEN mc.student_id END) AS completed_mentee_cnt,
+        SUM(CASE WHEN mc.consultation_status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed_cnt,
+        SUM(CASE WHEN mc.consultation_status IN ('REQUESTED', 'CONFIRMED') THEN 1 ELSE 0 END) AS upcoming_cnt,
+        SUM(CASE WHEN mc.consultation_status = 'CANCELLED' THEN 1 ELSE 0 END) AS cancelled_cnt,
+        SUM(CASE WHEN mc.consultation_status = 'NO_SHOW' THEN 1 ELSE 0 END) AS no_show_cnt,
+        ROUND(AVG(CASE WHEN mc.consultation_status = 'COMPLETED' THEN mc.student_rating END), 2) AS avg_student_rating,
+        COUNT(CASE WHEN mc.consultation_status = 'COMPLETED' AND mc.student_rating IS NOT NULL THEN 1 END) AS rated_cnt
+    FROM mentor_consultation mc
+    GROUP BY mc.mentor_teacher_id
+)
+SELECT
+    t.teacher_no,
+    t.real_name AS mentor_name,
+    t.title_name,
+    mm.covered_cohort_cnt,
+    mm.covered_cohorts,
+    mm.total_mentees,
+    COALESCE(mcs.total_consultations, 0) AS total_consultations,
+    COALESCE(mcs.completed_cnt, 0) AS completed_cnt,
+    COALESCE(mcs.upcoming_cnt, 0) AS upcoming_cnt,
+    COALESCE(mcs.completed_mentee_cnt, 0) AS covered_mentee_cnt,
+    ROUND(
+        COALESCE(mcs.completed_mentee_cnt, 0) * 100.0 / NULLIF(mm.total_mentees, 0),
+        2
+    ) AS mentee_coverage_rate_pct,
+    ROUND(
+        COALESCE(mcs.completed_cnt, 0) * 100.0
+        / NULLIF(COALESCE(mcs.completed_cnt, 0) + COALESCE(mcs.cancelled_cnt, 0) + COALESCE(mcs.no_show_cnt, 0), 0),
+        2
+    ) AS closed_completion_rate_pct,
+    mcs.avg_student_rating,
+    COALESCE(mcs.rated_cnt, 0) AS rated_cnt
+FROM teacher t
+INNER JOIN mentor_mentees mm ON mm.mentor_teacher_id = t.teacher_id
+LEFT JOIN mentor_consult_stats mcs ON mcs.mentor_teacher_id = t.teacher_id
+WHERE t.role_type = 'ACADEMIC_ADVISOR'
+ORDER BY mentee_coverage_rate_pct DESC, avg_student_rating DESC, completed_cnt DESC, t.teacher_id ASC;
+
+-- Q18：EXPLAIN ANALYZE 实战 A/B 对比 4 —— MySQL 8.0 FULLTEXT ngram 与 STORED 生成列覆盖索引（v12.0 新增）
+-- 考点：[1A LIKE '%科研%' 无法走 B-Tree 导致全表扫描] vs [1B FULLTEXT ngram 倒排索引 ft_activity_search 精准检索]；
+--       [2A DATE_FORMAT(trans_time,'%Y-%m') 全表扫+临时表排序] vs [2B STORED 生成列 trans_ym 覆盖索引 idx_fund_trans_acc_ym_type_amt 月度滚存汇总]
+
+-- Q18-1A（对照组：前后模糊通配 LIKE '%科研%' 退化为全表扫描 activity 全部 135 行）
+EXPLAIN ANALYZE
+SELECT
+    activity_id,
+    title,
+    location,
+    activity_status
+FROM activity
+WHERE title LIKE '%科研%'
+   OR subtitle LIKE '%科研%'
+   OR location LIKE '%科研%'
+   OR description LIKE '%科研%';
+
+-- Q18-1B（优化组：命中 FULLTEXT ngram 中文倒排索引 ft_activity_search，直达 25 条相关活动并输出相关性评分）
+EXPLAIN ANALYZE
+SELECT
+    activity_id,
+    title,
+    location,
+    activity_status,
+    ROUND(
+        MATCH(title, subtitle, location, description) AGAINST('科研' IN NATURAL LANGUAGE MODE),
+        4
+    ) AS ft_relevance
+FROM activity
+WHERE MATCH(title, subtitle, location, description) AGAINST('科研' IN NATURAL LANGUAGE MODE);
+
+-- Q18-2A（对照组：对 trans_time 套用 DATE_FORMAT() 函数并忽略生成列覆盖索引，被迫全表扫描 863 行 + 临时表分组排序）
+EXPLAIN ANALYZE
+SELECT
+    account_id,
+    DATE_FORMAT(trans_time, '%Y-%m') AS ym,
+    COUNT(*) AS tx_cnt,
+    ROUND(SUM(CASE WHEN trans_type = 'INCOME'  THEN amount ELSE 0.00 END), 2) AS monthly_income,
+    ROUND(SUM(CASE WHEN trans_type = 'EXPENSE' THEN amount ELSE 0.00 END), 2) AS monthly_expense,
+    ROUND(
+        SUM(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE -amount END)) OVER (
+            PARTITION BY account_id
+            ORDER BY DATE_FORMAT(trans_time, '%Y-%m') ASC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ),
+        2
+    ) AS rolling_balance
+FROM fund_transaction IGNORE INDEX (idx_fund_trans_acc_ym_type_amt)
+WHERE account_id = 1
+  AND trans_time >= '2025-01-01 00:00:00'
+  AND trans_time <  '2027-01-01 00:00:00'
+GROUP BY account_id, DATE_FORMAT(trans_time, '%Y-%m')
+ORDER BY ym ASC;
+
+-- Q18-2B（优化组：基于 STORED 生成列 trans_ym 命中 Covering index range scan idx_fund_trans_acc_ym_type_amt 零回表完成月度滚存汇总）
+EXPLAIN ANALYZE
+WITH ym_type_agg AS (
+    SELECT
+        account_id,
+        trans_ym,
+        trans_type,
+        COUNT(*) AS tx_cnt,
+        SUM(amount) AS type_amt
+    FROM fund_transaction
+    WHERE account_id = 1
+      AND trans_ym BETWEEN '2025-01' AND '2026-12'
+    GROUP BY account_id, trans_ym, trans_type
+),
+monthly_agg AS (
+    SELECT
+        account_id,
+        trans_ym,
+        SUM(tx_cnt) AS tx_cnt,
+        ROUND(SUM(CASE WHEN trans_type = 'INCOME'  THEN type_amt ELSE 0.00 END), 2) AS monthly_income,
+        ROUND(SUM(CASE WHEN trans_type = 'EXPENSE' THEN type_amt ELSE 0.00 END), 2) AS monthly_expense
+    FROM ym_type_agg
+    GROUP BY account_id, trans_ym
+)
+SELECT
+    account_id,
+    trans_ym,
+    tx_cnt,
+    monthly_income,
+    monthly_expense,
+    ROUND(
+        SUM(monthly_income - monthly_expense) OVER (
+            PARTITION BY account_id
+            ORDER BY trans_ym ASC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ),
+        2
+    ) AS rolling_balance
+FROM monthly_agg
+ORDER BY trans_ym ASC;

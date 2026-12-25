@@ -1,8 +1,9 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ShieldCheck, ShieldAlert, RotateCcw, Search, CheckCircle2, Copy, Check } from 'lucide-vue-next'
-import api, { pushToast } from '../../api/client'
-import { copyToClipboard, extractErrorMessage, formatDateTime } from '../../utils/format'
+import api from '../../api/client'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
+import { extractErrorMessage, formatDateTime } from '../../utils/format'
 import { SZU_BRAND, formatJointClassName } from '../../utils/brandMeta'
 import { buildMatrixCells } from '../../utils/svgQrGenerator'
 import BaseModal from '../ui/BaseModal.vue'
@@ -23,11 +24,14 @@ const verifiedRecord = ref(null)
 const failMessage = ref('')
 const lastQueriedCode = ref('')
 const resultAnimKey = ref(0)
-const copiedVerifiedCode = ref(false)
-const copyAnnouncement = ref('')
 let verifySeq = 0
-let copyResetTimer = null
-let isUnmounted = false
+
+const {
+  copied: copiedVerifiedCode,
+  announcement: copyAnnouncement,
+  copy: copyText,
+  reset: clearCopyState,
+} = useCopyFeedback({ duration: 2000 })
 
 const normalizedInput = computed(() => String(codeInput.value || '').trim().toUpperCase())
 
@@ -163,15 +167,6 @@ function normalizeVerifyResponse(res, queriedCode) {
   }
 }
 
-function clearCopyState() {
-  if (copyResetTimer) {
-    clearTimeout(copyResetTimer)
-    copyResetTimer = null
-  }
-  copiedVerifiedCode.value = false
-  copyAnnouncement.value = ''
-}
-
 async function handleVerify() {
   if (loading.value) return
   const code = normalizedInput.value
@@ -220,21 +215,13 @@ async function handleVerify() {
 async function handleCopyCode() {
   const code = verifiedRecord.value?.code
   if (!code) return
-  const ok = await copyToClipboard(code)
-  if (isUnmounted || !props.modelValue) return
-  if (ok) {
-    if (copyResetTimer) clearTimeout(copyResetTimer)
-    copiedVerifiedCode.value = true
-    copyAnnouncement.value = `已复制核验编号 ${code}`
-    copyResetTimer = setTimeout(() => {
-      copiedVerifiedCode.value = false
-      copyAnnouncement.value = ''
-      copyResetTimer = null
-    }, 2000)
-    pushToast({ type: 'success', title: '核验编号已复制', message: code })
-  } else {
-    pushToast({ type: 'warning', title: '复制失败', message: '未能自动复制，请手动选中复制' })
-  }
+  await copyText(code, {
+    key: 'verify-code',
+    announcementText: `已复制核验编号 ${code}`,
+    shouldCommit: () => props.modelValue,
+    successToast: { title: '核验编号已复制', message: code },
+    errorToast: { type: 'warning', title: '复制失败', message: '未能自动复制，请手动选中复制' },
+  })
 }
 
 function handleClearAndRetry() {
@@ -286,9 +273,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  isUnmounted = true
   verifySeq += 1
-  clearCopyState()
 })
 </script>
 
@@ -495,7 +480,7 @@ onBeforeUnmount(() => {
   border-bottom: 2px solid var(--brass);
 }
 .verify-cert-title { min-width: 0; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; }
-.verify-cert-code { font-size: 10px; letter-spacing: 0.08em; color: var(--brass-bright); white-space: nowrap; flex-shrink: 0; }
+.verify-cert-code { font-size: 11.5px; letter-spacing: 0.05em; color: var(--brass-bright); white-space: nowrap; flex-shrink: 0; }
 
 @keyframes verifyCardReveal {
   from { opacity: 0; transform: translateY(6px); }
@@ -535,7 +520,7 @@ onBeforeUnmount(() => {
   animation: sealStampDrop 300ms var(--ease-expo) both;
 }
 .verify-seal-note { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 500; color: var(--jade); }
-.verify-class-tag { flex: 0 1 auto; min-width: 0; max-width: 48%; padding: 2px 8px; border: 1px solid var(--brass-border); background-color: var(--brass-soft); color: var(--brass); font-size: 11px; white-space: nowrap; }
+.verify-class-tag { flex: 0 1 auto; min-width: 0; max-width: 48%; padding: 2px 8px; border: 1px solid var(--brass-border); background-color: var(--brass-soft); color: var(--brass); font-size: 11.5px; white-space: nowrap; }
 
 .verify-identity-bar { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 16px; border-bottom: 1px solid var(--border-default); }
 .verify-student-main { gap: 5px; flex: 1 1 auto; }
@@ -553,7 +538,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-default);
   background-color: var(--surface-card);
   color: var(--ink-secondary);
-  font-size: 11px;
+  font-size: 11.5px;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -574,7 +559,7 @@ onBeforeUnmount(() => {
 .verify-kpi-badge { display: flex; align-items: center; min-height: 22px; }
 .verify-card-foot { min-width: 0; overflow-wrap: anywhere; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 9px 16px; background-color: var(--bg-subtle); font-size: 12px; color: var(--ink-secondary); }
 
-.verify-fail-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border: 1px solid var(--accent); border-left: 3px solid var(--accent); background-color: var(--accent-soft); }
+.verify-fail-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border: 1px solid var(--accent-border); border-top: 2px solid var(--accent); background-color: var(--accent-soft); }
 .verify-fail-body { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .verify-fail-icon { color: var(--accent); flex-shrink: 0; margin-top: 2px; }
 .verify-fail-text { gap: 3px; }
@@ -583,7 +568,7 @@ onBeforeUnmount(() => {
 .verify-reset-btn { flex-shrink: 0; border-color: var(--accent); color: var(--accent); background-color: var(--surface-card); }
 .verify-reset-btn:hover:not(:disabled) { background-color: var(--accent); border-color: var(--accent); color: var(--ink-on-brand); }
 
-.verify-guide-box { padding: 12px 14px; border: 1px solid var(--tech-blue-border); border-left: 3px solid var(--brass); background-color: var(--bg-subtle); }
+.verify-guide-box { padding: 12px 14px; border: 1px solid var(--tech-blue-border); border-top: 2px solid var(--brass); background-color: var(--bg-subtle); }
 .verify-guide-text { font-size: 12.5px; line-height: 1.6; color: var(--ink-secondary); }
 
 @media (max-height: 800px) {
@@ -609,7 +594,7 @@ onBeforeUnmount(() => {
   .verify-stack { -webkit-print-color-adjust: exact; print-color-adjust: exact; color: #141C26; }
   .verify-submit-btn, .verify-reset-btn, .verify-copy-btn, .verify-stack:has(.verify-result-card) .verify-form { display: none !important; }
   .verify-result-card { background-color: #FFFFFF; color: #141C26; border: 1px solid #182F53; border-top: 2px solid #7A0C35; box-shadow: none; animation: none; break-inside: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  .verify-cert-banner { background-color: #EFF1F4; color: #182F53; border-bottom: 2px solid #7A0C35; }
+  .verify-cert-banner { background-color: var(--bg-subtle); color: #182F53; border-bottom: 2px solid #7A0C35; }
   .verify-cert-code { color: #7A0C35; }
   .verify-result-head { background-color: #EDF5F2; border-bottom-color: rgba(31, 106, 88, 0.28); }
   .verify-seal-stamp { background-color: #EDF5F2; color: #1F6A58; border: 1.5px solid #1F6A58; animation: none; }
@@ -618,16 +603,16 @@ onBeforeUnmount(() => {
   .verify-identity-bar { background-color: #FFFFFF; border-bottom-color: rgba(24, 47, 83, 0.22); }
   .verify-student-name { color: #141C26; }
   .verify-student-meta, .verify-kpi-label { color: #425063; }
-  .verify-code-echo { color: #182F53; background-color: #EFF1F4; border-color: #182F53; }
+  .verify-code-echo { color: #182F53; background-color: var(--bg-subtle); border-color: #182F53; }
   .verify-qr-frame { border-color: #182F53; background-color: #FFFFFF; }
   .verify-kpi-grid { background-color: rgba(24, 47, 83, 0.22); border-bottom-color: rgba(24, 47, 83, 0.22); }
   .verify-kpi-cell { background-color: #FFFFFF; }
   .verify-kpi-val { color: #182F53; }
-  .verify-card-foot { background-color: #EFF1F4; color: #141C26; }
+  .verify-card-foot { background-color: var(--bg-subtle); color: #141C26; }
   .verify-fail-bar { background-color: #F6EFF2; border-color: #7A0C35; color: #141C26; }
   .verify-fail-title { color: #7A0C35; }
   .verify-fail-desc, .verify-guide-text { color: #141C26; }
-  .verify-guide-box { background-color: #EFF1F4; border-color: rgba(24, 47, 83, 0.24); border-left-color: #8A6A2F; }
+  .verify-guide-box { background-color: var(--bg-subtle); border-color: rgba(24, 47, 83, 0.24); border-top-color: #8A6A2F; }
 }
 </style>
 

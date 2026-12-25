@@ -1,10 +1,11 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted } from 'vue'
-import { Plus, Printer, ArrowRight, ShieldCheck } from 'lucide-vue-next'
-import { api, authState, pushToast } from '../api/client'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
+import { Plus, Printer, ArrowRight, ShieldCheck, RefreshCw } from 'lucide-vue-next'
+import { api, authState, pushToast, withdrawExpenseClaim, getFinanceOlapRollup } from '../api/client'
 import { useCurrentUser } from '../composables/useCurrentUser'
-import { useCountUp, useValuePulse, useEscapeKey, useRoleRefresh } from '../composables/useMotion'
+import { useCountUp, useValuePulse, useEscapeKey, useRoleRefresh, getCappedStaggerMs } from '../composables/useMotion'
 import { useDraftingSpotlight } from '../composables/useDraftingSpotlight'
+import { readUrlParams, syncUrlParams } from '../composables/useUrlState'
 import {
   formatMoney,
   formatMoneyCompact,
@@ -13,12 +14,10 @@ import {
   toIsoDate,
   extractErrorMessage,
 } from '../utils/format'
-import { resolveLedgerSourceLabel, formatFinanceAccountName } from '../utils/financeExport'
 import { SZU_BRAND } from '../utils/brandMeta'
 import EditorialTabs from '../components/ui/EditorialTabs.vue'
-import SzuJointBrand from '../components/ui/SzuJointBrand.vue'
+import EmptyState from '../components/ui/EmptyState.vue'
 import SkeletonLoader from '../components/ui/SkeletonLoader.vue'
-import BudgetMatrixPanel from '../components/finance/BudgetMatrixPanel.vue'
 import ClaimAuditPanel from '../components/finance/ClaimAuditPanel.vue'
 import FeeRosterPanel from '../components/finance/FeeRosterPanel.vue'
 import LedgerStreamPanel from '../components/finance/LedgerStreamPanel.vue'
@@ -26,10 +25,17 @@ import FinanceActionModals from '../components/finance/FinanceActionModals.vue'
 import FinanceVoucherDrawer from '../components/finance/FinanceVoucherDrawer.vue'
 import LedgerAuditVerifyModal from '../components/finance/LedgerAuditVerifyModal.vue'
 import TreasuryEquilibriumBar from '../components/finance/TreasuryEquilibriumBar.vue'
-import MonthlyCashflowChart from '../components/finance/MonthlyCashflowChart.vue'
 import StudentFeeApplyWorkspace from '../components/finance/StudentFeeApplyWorkspace.vue'
+import FinancePrintStatement from '../components/finance/FinancePrintStatement.vue'
 
-const props = defineProps({ currentUser: { type: Object, default: null } })
+const BudgetMatrixPanel = defineAsyncComponent(() => import('../components/finance/BudgetMatrixPanel.vue'))
+const MonthlyCashflowChart = defineAsyncComponent(() => import('../components/finance/MonthlyCashflowChart.vue'))
+const FinanceOlapRollupPanel = defineAsyncComponent(() => import('../components/finance/FinanceOlapRollupPanel.vue'))
+
+const props = defineProps({
+  currentUser: { type: Object, default: null },
+  initialContext: { type: Object, default: null },
+})
 const emit = defineEmits(['refresh-user'])
 const { isStudent, isTeacher, isCommittee, isStudentOrCommittee, myStudentId, myDisplayName } =
   useCurrentUser(() => props.currentUser)
@@ -42,6 +48,7 @@ const loadingOverview = ref(true)
 const loadingPayments = ref(false)
 const switchingGrade = ref(false)
 const hasLoadedOverview = ref(false)
+const loadError = ref(null)
 const overview = ref(null)
 const accountData = ref({})
 const identityCheck = ref({})
@@ -68,13 +75,55 @@ const claimForm = reactive({ budget_id: '', claim_title: '', claim_amount: '', i
 const rejectModal = reactive({ visible: false, targetType: 'CLAIM', record: null, reason: '', submitting: false })
 const voucherDrawer = reactive({ visible: false, type: 'ledger', record: null })
 const auditVerifyModal = reactive({ visible: false, loading: false, error: '', checkedAt: '', chainData: null })
+const olapData = ref(null)
+const loadingOlap = ref(false)
+const olapError = ref('')
+const selectedOlapMonth = ref('')
 const ledgerRefreshTick = ref(0)
+const contextSearchQuery = ref('')
+const contextBudgetStatus = ref('')
+const studentContextStatus = ref('')
+const pendingFinanceTarget = ref(null)
+const hasExplicitContextTab = ref(false)
 const stageHostRef = ref(null)
 const spotOverlayRef = ref(null)
 useDraftingSpotlight(stageHostRef, spotOverlayRef, { damping: 0.15, activeOpacity: 1 })
 let overviewSeq = 0
 let paymentSeq = 0
+let olapSeq = 0
+let verifySeq = 0
 let hasAppliedSmartDefaultTab = false
+let urlSyncReady = false
+let suppressUrlSyncDepth = 0
+
+function runWithoutUrlSync(fn) {
+  suppressUrlSyncDepth += 1
+  try {
+    return fn()
+  } finally {
+    nextTick(() => {
+      suppressUrlSyncDepth = Math.max(0, suppressUrlSyncDepth - 1)
+    })
+  }
+}
+
+function buildLoadError(err, fallback) {
+  const message = extractErrorMessage(err, fallback) || fallback
+  const requestId = String(err?.requestId || err?.data?.request_id || err?.data?.requestId || '').trim()
+  const status = Number(err?.status || 0) || 0
+  const codeLabel = requestId
+    ? `REQ ${requestId}`
+    : status >= 400
+      ? `HTTP ${status}`
+      : err?.code === 'REQUEST_TIMEOUT'
+        ? 'TIMEOUT'
+        : 'NETWORK'
+  return { message, requestId, status, codeLabel }
+}
+
+const showLoadErrorState = computed(
+  () => Boolean(loadError.value) && !hasLoadedOverview.value && !switchingGrade.value,
+)
 
 watch(isStudent, (stu) => {
   if (!stu) return
@@ -84,6 +133,17 @@ watch(isStudent, (stu) => {
   rejectModal.visible = false
   voucherDrawer.visible = false
   auditVerifyModal.visible = false
+  olapSeq += 1
+  verifySeq += 1
+  olapData.value = null
+  olapError.value = ''
+  selectedOlapMonth.value = ''
+  loadingOlap.value = false
+  contextBudgetStatus.value = ''
+  hasExplicitContextTab.value = false
+  if (urlSyncReady) {
+    syncUrlParams({ tab: null }, { isTeacher: false })
+  }
 })
 
 watch([isTeacher, isCommittee], ([teacherNow]) => {
@@ -93,8 +153,14 @@ watch([isTeacher, isCommittee], ([teacherNow]) => {
     showClaimModal.value = false
   }
   hasAppliedSmartDefaultTab = false
+  hasExplicitContextTab.value = false
   claimFilter.value = 'ALL'
-  if (hasLoadedOverview.value) applySmartDefaultTab()
+  contextBudgetStatus.value = ''
+  if (props.initialContext) {
+    applyInitialContext(props.initialContext)
+  } else if (hasLoadedOverview.value) {
+    applySmartDefaultTab()
+  }
 })
 
 function normalizeBudget(b) {
@@ -198,6 +264,99 @@ const studentMyClaims = computed(() => {
   return claims.value.filter((c) => Number(c?.applicant_id) === sid)
 })
 
+const displayedStudentMyClaims = computed(() => {
+  const kw = contextSearchQuery.value.trim().toLowerCase()
+  const st = studentContextStatus.value
+  return studentMyClaims.value.filter((c) => {
+    if (st && String(c?.audit_status || 'PENDING').toUpperCase() !== st) return false
+    if (!kw) return true
+    const hay = [c.claim_title, c.claim_no, c.budget_title, c.vendor_name, c.claim_reason, c.audit_opinion]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const displayedBudgets = computed(() => {
+  const kw = contextSearchQuery.value.trim().toLowerCase()
+  const st = contextBudgetStatus.value
+  return budgets.value.filter((b) => {
+    if (st && b.approval_status !== st) return false
+    if (!kw) return true
+    const hay = [b.budget_title, b.budget_category, b.applicant_name, b.budget_desc, b.term_name]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const displayedClaims = computed(() => {
+  const kw = contextSearchQuery.value.trim().toLowerCase()
+  if (!kw) return claims.value
+  return claims.value.filter((c) => {
+    const hay = [
+      c.claim_title,
+      c.claim_no,
+      c.budget_title,
+      c.budget_category,
+      c.vendor_name,
+      c.invoice_no,
+      c.applicant_name,
+      c.claim_reason,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const displayedBatchPayments = computed(() => {
+  const kw = contextSearchQuery.value.trim().toLowerCase()
+  if (!kw) return batchPayments.value
+  return batchPayments.value.filter((p) => {
+    const hay = [p.real_name, p.student_name, p.student_no, p.pay_channel]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const displayedTransactions = computed(() => {
+  const kw = contextSearchQuery.value.trim().toLowerCase()
+  if (!kw) return transactions.value
+  return transactions.value.filter((t) => {
+    const hay = [t.summary, t.trans_no, t.operator_name, t.counterparty]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const hasAdminContextFilter = computed(
+  () => Boolean(contextSearchQuery.value.trim()) || (activeSubTab.value === 'budgets' && Boolean(contextBudgetStatus.value)),
+)
+
+const hasStudentContextFilter = computed(
+  () => Boolean(contextSearchQuery.value.trim()) || Boolean(studentContextStatus.value),
+)
+
+const FINANCE_STATUS_LABELS = {
+  PENDING: '待审核',
+  APPROVED: '已通过',
+  REJECTED: '已驳回',
+}
+
+function clearFinanceContextFilter() {
+  contextSearchQuery.value = ''
+  contextBudgetStatus.value = ''
+  studentContextStatus.value = ''
+}
+
 const studentCategories = computed(() => {
   const source = approvedBudgetsForClaim.value.length > 0 ? approvedBudgetsForClaim.value : budgets.value
   return source.map((b) => ({
@@ -238,13 +397,96 @@ const animCollectionRate = useCountUp(() => collectionRatePct.value, { duration:
 const balancePulsing = useValuePulse(() => `${ledgerSummary.value.currentBalance}|${ledgerRefreshTick.value}`, 280)
 const pendingClaimPulsing = useValuePulse(() => `${pendingClaimCount.value}|${ledgerRefreshTick.value}`, 280)
 
+const activeClassInfo = computed(() => {
+  const info = overview.value?.class_info || (!isStudent.value ? olapData.value?.class_info : null) || null
+  const gradeYear = Number(info?.grade_year || props.currentUser?.grade_year || 0)
+  const rawCode = String(info?.class_code || props.currentUser?.class_code || '').trim()
+  const rawName = String(info?.class_name || props.currentUser?.class_name || '').trim()
+  const accCodeMatch = String(accountData.value?.account_name || '').match(/[A-Za-z]{2,}[0-9]{4,}/)
+  const classCode = (rawCode || (accCodeMatch ? accCodeMatch[0] : '') || SZU_BRAND.classCode).toUpperCase()
+  const className =
+    rawName || (gradeYear > 0 ? `${gradeYear}级${SZU_BRAND.classDisplay}` : SZU_BRAND.classDisplay)
+  return {
+    class_id: Number(info?.class_id || authState.activeClassId || 1),
+    class_code: classCode,
+    class_name: className,
+    grade_year: gradeYear,
+  }
+})
+
+const olapAvailableMonths = computed(() => {
+  const raw = Array.isArray(olapData.value?.available_months) ? olapData.value.available_months : []
+  return [...raw].filter(Boolean).sort((a, b) => String(b).localeCompare(String(a)))
+})
+
+const OLAP_STATUS_LABEL = {
+  APPROVED: '已核销',
+  PENDING: '待审核',
+  REJECTED: '已驳回',
+}
+
+const olapPeriodSummary = computed(() => {
+  const ps = olapData.value?.period_summary || null
+  const isSingleMonth = Boolean(selectedOlapMonth.value)
+  const openingCarryover = Number(ps?.opening_carryover ?? ledgerSummary.value.openingAmount ?? 0)
+  const openingAmount = isSingleMonth
+    ? Number(ps?.opening_balance ?? 0)
+    : openingCarryover
+  const incomeTotal = Number(ps?.income_total ?? ledgerSummary.value.totalIncome ?? 0)
+  const expenseTotal = Number(ps?.expense_total ?? ledgerSummary.value.totalExpense ?? 0)
+  const netCashflow = Number(ps?.net_cashflow ?? (incomeTotal - expenseTotal))
+  const closingBalance = Number(ps?.closing_balance ?? ledgerSummary.value.currentBalance ?? 0)
+  const transCount = Number(ps?.trans_count ?? transactions.value.length ?? 0)
+  return {
+    isSingleMonth,
+    monthLabel: isSingleMonth ? selectedOlapMonth.value : '全部周期',
+    openingAmount,
+    openingSub: isSingleMonth ? '截至上月末账户结余' : '建账期初结转（含于累计收入）',
+    incomeTotal,
+    incomeSub: isSingleMonth ? `${selectedOlapMonth.value} 单月入账` : `含期初结转，共 ${transCount} 笔流水`,
+    expenseTotal,
+    expenseSub: isSingleMonth ? `${selectedOlapMonth.value} 单月核销支出` : '累计已核销报销支出',
+    closingBalance,
+    netCashflow,
+    transCount,
+  }
+})
+
+const olapCategoryRows = computed(() => {
+  const raw = Array.isArray(olapData.value?.category_rollup) ? olapData.value.category_rollup : []
+  return raw.map((row, idx) => {
+    const isGrand = Number(row.is_grand_total) === 1
+    const isSub = Number(row.is_subtotal) === 1 && !isGrand
+    const rawStatus = String(row.audit_status || '')
+    const statusLabel = isGrand
+      ? '全班决算总计'
+      : isSub
+        ? '科目小计'
+        : OLAP_STATUS_LABEL[rawStatus.toUpperCase()] || rawStatus || '—'
+    return {
+      key: `${row.budget_category || 'all'}-${rawStatus || 'sub'}-${idx}`,
+      category: String(row.budget_category || '未分类'),
+      statusLabel,
+      rawStatus: rawStatus.toUpperCase(),
+      isGrand,
+      isSub,
+      claimCount: Number(row.claim_count || 0),
+      totalAmount: Number(row.total_claim_amount || 0),
+      approvedAmount: Number(row.approved_amount || 0),
+      avgAmount: Number(row.avg_claim_amount || 0),
+    }
+  })
+})
+
 const tabItems = computed(() => {
+  const rollupCount = olapAvailableMonths.value.length
   if (isTeacher.value) {
     return [
       { key: 'budgets', label: '专项预算审批', count: pendingBudgetCount.value > 0 ? pendingBudgetCount.value : budgets.value.length },
       { key: 'claims', label: '报销单据终审', count: pendingClaimCount.value > 0 ? pendingClaimCount.value : claims.value.length },
       { key: 'batches', label: '班费收缴督导', count: batches.value.length },
       { key: 'ledger', label: '专户资金流水', count: transactions.value.length },
+      { key: 'rollup', label: '月度决算汇总', ...(rollupCount > 0 ? { count: rollupCount } : {}) },
     ]
   }
   return [
@@ -252,18 +494,217 @@ const tabItems = computed(() => {
     { key: 'claims', label: '报销经办台账', count: pendingClaimCount.value > 0 ? pendingClaimCount.value : claims.value.length },
     { key: 'batches', label: '班费收缴确认', count: batches.value.length },
     { key: 'ledger', label: '专户流水对账', count: transactions.value.length },
+    { key: 'rollup', label: '月度决算汇总', ...(rollupCount > 0 ? { count: rollupCount } : {}) },
   ]
 })
 
-function applySmartDefaultTab() {
+const FINANCE_TAB_ALIASES = {
+  claims: 'claims',
+  claim: 'claims',
+  budgets: 'budgets',
+  budget: 'budgets',
+  olap: 'rollup',
+  rollup: 'rollup',
+  fees: 'batches',
+  fee: 'batches',
+  batches: 'batches',
+  batch: 'batches',
+  ledger: 'ledger',
+  transactions: 'ledger',
+}
+const VALID_CLAIM_STATUSES = new Set(['ALL', 'PENDING', 'APPROVED', 'REJECTED'])
+const VALID_PAYMENT_STATUSES = new Set(['ALL', 'PAID', 'UNPAID'])
+const VALID_LEDGER_TYPES = new Set(['ALL', 'INCOME', 'EXPENSE'])
+
+function resolvePendingFinanceTarget() {
+  const target = pendingFinanceTarget.value
+  if (!target || !hasLoadedOverview.value) return
+  pendingFinanceTarget.value = null
+
   if (isStudent.value) return
-  if (isTeacher.value && pendingClaimCount.value > 0 && pendingBudgetCount.value === 0) {
-    activeSubTab.value = 'claims'
-    claimFilter.value = 'PENDING'
-  } else {
-    activeSubTab.value = 'budgets'
-    claimFilter.value = 'ALL'
+
+  if (target.batchId && batches.value.some((b) => Number(b.batch_id) === Number(target.batchId))) {
+    if (Number(selectedBatchId.value) !== Number(target.batchId)) {
+      loadBatchPayments(Number(target.batchId))
+    }
   }
+  if (target.claimId) {
+    const matchedClaim = claims.value.find((c) => Number(c.claim_id) === Number(target.claimId))
+    if (matchedClaim) openClaimVoucher(matchedClaim)
+  }
+}
+
+function applyInitialContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return
+
+  runWithoutUrlSync(() => {
+    const rawQuery = ctx.q ?? ctx.search ?? ctx.keyword
+    if (typeof rawQuery === 'string') {
+      contextSearchQuery.value = rawQuery.trim()
+    }
+
+    const rawStatus = typeof ctx.status === 'string' ? ctx.status.trim().toUpperCase() : ''
+
+    if (isStudent.value || (!isCommittee.value && !isTeacher.value)) {
+      if (rawStatus && ['PENDING', 'APPROVED', 'REJECTED'].includes(rawStatus)) {
+        studentContextStatus.value = rawStatus
+      } else if (rawStatus === 'ALL') {
+        studentContextStatus.value = ''
+      }
+      return
+    }
+
+    const rawTab = String(ctx.tab || '').trim().toLowerCase()
+    const rawClaimId = Number(ctx.claimId ?? ctx.claim_id)
+    const claimId = Number.isInteger(rawClaimId) && rawClaimId > 0 ? rawClaimId : null
+    const rawBudgetId = Number(ctx.budgetId ?? ctx.budget_id)
+    const budgetId = Number.isInteger(rawBudgetId) && rawBudgetId > 0 ? rawBudgetId : null
+    const rawBatchId = Number(ctx.batchId ?? ctx.batch_id)
+    const batchId = Number.isInteger(rawBatchId) && rawBatchId > 0 ? rawBatchId : null
+
+    let resolvedTab = rawTab && rawTab in FINANCE_TAB_ALIASES ? FINANCE_TAB_ALIASES[rawTab] : ''
+    if (!resolvedTab) {
+      if (claimId) resolvedTab = 'claims'
+      else if (budgetId) resolvedTab = 'budgets'
+      else if (batchId) resolvedTab = 'batches'
+    }
+
+    if (resolvedTab) {
+      activeSubTab.value = resolvedTab
+      hasExplicitContextTab.value = true
+      hasAppliedSmartDefaultTab = true
+      if (resolvedTab === 'rollup' && !olapData.value && !loadingOlap.value) {
+        loadOlapRollup()
+      }
+    }
+
+    const effectiveTab = resolvedTab || activeSubTab.value
+    if (rawStatus) {
+      if (effectiveTab === 'claims' || (!resolvedTab && VALID_CLAIM_STATUSES.has(rawStatus) && !budgetId)) {
+        if (VALID_CLAIM_STATUSES.has(rawStatus)) {
+          if (!resolvedTab) {
+            activeSubTab.value = 'claims'
+            hasExplicitContextTab.value = true
+            hasAppliedSmartDefaultTab = true
+          }
+          claimFilter.value = rawStatus
+        }
+      } else if (effectiveTab === 'batches') {
+        if (VALID_PAYMENT_STATUSES.has(rawStatus)) paymentFilter.value = rawStatus
+      } else if (effectiveTab === 'ledger') {
+        if (VALID_LEDGER_TYPES.has(rawStatus)) ledgerTypeFilter.value = rawStatus
+      } else if (effectiveTab === 'budgets') {
+        contextBudgetStatus.value = ['PENDING', 'APPROVED', 'REJECTED'].includes(rawStatus) ? rawStatus : ''
+      }
+    }
+
+    if (claimId || batchId) {
+      pendingFinanceTarget.value = { claimId, batchId }
+      if (hasLoadedOverview.value) {
+        resolvePendingFinanceTarget()
+      }
+    }
+  })
+}
+
+function restoreFinanceFromUrl() {
+  const snap = readUrlParams({ isTeacher: isTeacher.value })
+  if (snap.hasExplicitModule && snap.module !== 'finance') return
+
+  const isAdmin = !isStudent.value && (isCommittee.value || isTeacher.value)
+  let strippedUnauthorizedTab = false
+
+  runWithoutUrlSync(() => {
+    if (snap.q) {
+      contextSearchQuery.value = snap.q
+    }
+
+    if (!isAdmin) {
+      // 非管理角色严格忽略管理 Tab 参数，防止越权混淆
+      if (snap.tab) strippedUnauthorizedTab = true
+      if (snap.status && ['PENDING', 'APPROVED', 'REJECTED'].includes(snap.status)) {
+        studentContextStatus.value = snap.status
+      }
+      return
+    }
+
+    const rawTab = String(snap.tab || '').trim().toLowerCase()
+    const resolvedTab = rawTab && rawTab in FINANCE_TAB_ALIASES ? FINANCE_TAB_ALIASES[rawTab] : ''
+    if (resolvedTab) {
+      activeSubTab.value = resolvedTab
+      hasExplicitContextTab.value = true
+      hasAppliedSmartDefaultTab = true
+    }
+
+    const effectiveTab = resolvedTab || activeSubTab.value
+    if (snap.status) {
+      if (effectiveTab === 'claims' && VALID_CLAIM_STATUSES.has(snap.status)) {
+        claimFilter.value = snap.status
+      } else if (effectiveTab === 'batches' && VALID_PAYMENT_STATUSES.has(snap.status)) {
+        paymentFilter.value = snap.status
+      } else if (effectiveTab === 'ledger' && VALID_LEDGER_TYPES.has(snap.status)) {
+        ledgerTypeFilter.value = snap.status
+      } else if (effectiveTab === 'budgets' && ['PENDING', 'APPROVED', 'REJECTED'].includes(snap.status)) {
+        contextBudgetStatus.value = snap.status
+      }
+    }
+  })
+
+  if (strippedUnauthorizedTab) {
+    syncUrlParams({ tab: null }, { isTeacher: false })
+  }
+}
+
+function syncFinanceUrl() {
+  if (!urlSyncReady || suppressUrlSyncDepth > 0) return
+  const currentSnap = readUrlParams({ isTeacher: isTeacher.value })
+  if (currentSnap.hasExplicitModule && currentSnap.module !== 'finance') return
+
+  const isAdmin = !isStudent.value && (isCommittee.value || isTeacher.value)
+  if (!isAdmin) {
+    syncUrlParams(
+      {
+        tab: null,
+        status: studentContextStatus.value || null,
+        q: contextSearchQuery.value.trim() || null,
+      },
+      { isTeacher: false },
+    )
+    return
+  }
+
+  let statusParam = null
+  if (activeSubTab.value === 'claims' && claimFilter.value !== 'ALL') {
+    statusParam = claimFilter.value
+  } else if (activeSubTab.value === 'batches' && paymentFilter.value !== 'ALL') {
+    statusParam = paymentFilter.value
+  } else if (activeSubTab.value === 'ledger' && ledgerTypeFilter.value !== 'ALL') {
+    statusParam = ledgerTypeFilter.value
+  } else if (activeSubTab.value === 'budgets' && contextBudgetStatus.value) {
+    statusParam = contextBudgetStatus.value
+  }
+
+  syncUrlParams(
+    {
+      tab: activeSubTab.value || null,
+      status: statusParam,
+      q: contextSearchQuery.value.trim() || null,
+    },
+    { isTeacher: isTeacher.value },
+  )
+}
+
+function applySmartDefaultTab() {
+  if (isStudent.value || hasExplicitContextTab.value) return
+  runWithoutUrlSync(() => {
+    if (isTeacher.value && pendingClaimCount.value > 0 && pendingBudgetCount.value === 0) {
+      activeSubTab.value = 'claims'
+      claimFilter.value = 'PENDING'
+    } else {
+      activeSubTab.value = 'budgets'
+      claimFilter.value = 'ALL'
+    }
+  })
   hasAppliedSmartDefaultTab = true
 }
 
@@ -303,12 +744,45 @@ async function loadBatchPayments(batchId) {
   }
 }
 
+async function loadOlapRollup(monthOverride = undefined) {
+  if (isStudent.value || (!isCommittee.value && !isTeacher.value)) return
+  const targetMonth = monthOverride !== undefined ? String(monthOverride || '').trim() : selectedOlapMonth.value
+  const seq = ++olapSeq
+  loadingOlap.value = true
+  olapError.value = ''
+  try {
+    const params = targetMonth ? { month: targetMonth } : {}
+    const res = await getFinanceOlapRollup(params)
+    if (seq !== olapSeq || isStudent.value) return
+    olapData.value = res || null
+    const avail = Array.isArray(res?.available_months) ? res.available_months : []
+    if (targetMonth && avail.length > 0 && !avail.includes(targetMonth)) {
+      selectedOlapMonth.value = ''
+      await loadOlapRollup('')
+    }
+  } catch (err) {
+    if (seq === olapSeq && !isStudent.value) {
+      olapError.value = extractErrorMessage(err, '读取 OLAP 决算汇总失败，请稍后重试')
+    }
+  } finally {
+    if (seq === olapSeq) loadingOlap.value = false
+  }
+}
+
+function handleSelectOlapMonth(month) {
+  if (isStudent.value) return
+  const nextMonth = String(month || '').trim()
+  selectedOlapMonth.value = nextMonth
+  loadOlapRollup(nextMonth)
+}
+
 async function loadFinanceOverview() {
   const seq = ++overviewSeq
   loadingOverview.value = true
   try {
     const res = await api.get('/finance/overview')
     if (seq !== overviewSeq) return
+    loadError.value = null
     overview.value = res || null
     accountData.value = res?.account || {}
     identityCheck.value = res?.identity_check || {}
@@ -323,6 +797,9 @@ async function loadFinanceOverview() {
     if (hasLoadedOverview.value) ledgerRefreshTick.value += 1
     else hasLoadedOverview.value = true
     if (!hasAppliedSmartDefaultTab) applySmartDefaultTab()
+    if (!isStudent.value && (isCommittee.value || isTeacher.value)) {
+      loadOlapRollup()
+    }
     if (batches.value.length > 0) {
       const keep = batches.value.some((b) => Number(b.batch_id) === Number(selectedBatchId.value))
       const targetBatchId = keep ? selectedBatchId.value : batches.value[0].batch_id
@@ -344,14 +821,23 @@ async function loadFinanceOverview() {
     if (!claimForm.budget_id && approvedBudgetsForClaim.value.length > 0) {
       claimForm.budget_id = String(approvedBudgetsForClaim.value[0].budget_id)
     }
+    resolvePendingFinanceTarget()
   } catch (err) {
-    if (seq === overviewSeq) handleApiError(err, '读取班费数据失败')
+    if (seq === overviewSeq && err?.code !== 'REQUEST_ABORTED') {
+      loadError.value = buildLoadError(err, '读取班费数据失败，请检查网络连接或稍后重试')
+      handleApiError(err, '读取班费数据失败')
+    }
   } finally {
     if (seq === overviewSeq) {
       loadingOverview.value = false
       switchingGrade.value = false
     }
   }
+}
+
+function retryLoadFinanceOverview() {
+  if (loadingOverview.value) return
+  loadFinanceOverview()
 }
 
 const openCreateBudgetModal = () => {
@@ -455,12 +941,16 @@ function handleSubmitStudentApplication(payload = {}) {
   const title = String(payload.claim_title || '').trim()
   const amt = Number(payload.claim_amount)
   const reason = String(payload.claim_reason || '').trim()
-  const rawReceipt = String(payload.receipt_no || '').trim()
+  const rawReceipt = String(payload.invoice_no || payload.receipt_no || '').trim()
+  const rawVendor = String(payload.vendor_name || '').trim()
   if (!budgetId || title.length < 2 || !Number.isFinite(amt) || amt <= 0 || reason.length < 2) {
     return pushToast({ type: 'warning', title: '请完善申请信息', message: '请选择所属活动方向并完整填写事项名称、申请金额与用途说明' })
   }
   const invoiceNo = rawReceipt.length >= 2 ? rawReceipt.slice(0, 60) : rawReceipt.length === 1 ? `凭证-${rawReceipt}` : '线上支付电子凭证'
-  const vendorName = `${myDisplayName.value || '本班学生'}（学生班费申请）`
+  const vendorName =
+    rawVendor.length >= 2
+      ? rawVendor.slice(0, 120)
+      : `${myDisplayName.value || '本班学生'}（学生班费申请）`
   return runWrite({
     flag: submittingClaim,
     errTitle: '提交班费申请失败',
@@ -478,6 +968,63 @@ function handleSubmitStudentApplication(payload = {}) {
       studentClaimSuccessTick.value += 1
       pushToast({ type: 'success', title: '班费申请已提交', message: `《${title}》（${formatMoney(amt)}）已送达指导教师审核` })
     },
+  })
+}
+
+const handleWithdrawClaim = (c) => {
+  if (!c?.claim_id) return
+  return runWrite({
+    key: `clm_wd_${c.claim_id}`,
+    errTitle: '撤回报销失败',
+    run: () => withdrawExpenseClaim(c.claim_id),
+    onOk: (res) => {
+      if (
+        voucherDrawer.visible &&
+        voucherDrawer.type === 'claim' &&
+        Number(voucherDrawer.record?.claim_id) === Number(c.claim_id)
+      ) {
+        voucherDrawer.visible = false
+      }
+      pushToast({
+        type: 'success',
+        title: '报销申请已撤回',
+        message: res?.message || `《${c.claim_title}》已从待审队列撤回`,
+      })
+    },
+  })
+}
+
+function openResubmitClaimModal(claim) {
+  if (!isCommittee.value || !claim) return
+  voucherDrawer.visible = false
+  const hasMatchedBudget = approvedBudgetsForClaim.value.some(
+    (b) => Number(b.budget_id) === Number(claim.budget_id),
+  )
+  const fallbackBudgetId = approvedBudgetsForClaim.value[0]?.budget_id
+  const cleanInvoice = claim.invoice_no && claim.invoice_no !== '—' ? String(claim.invoice_no).trim() : ''
+  const cleanVendor = claim.vendor_name && claim.vendor_name !== '—' ? String(claim.vendor_name).trim() : ''
+  const amtNum = Number(claim.claim_amount)
+  Object.assign(claimForm, {
+    budget_id: hasMatchedBudget
+      ? String(claim.budget_id)
+      : fallbackBudgetId
+        ? String(fallbackBudgetId)
+        : '',
+    claim_title: String(claim.claim_title || '').trim(),
+    claim_amount: Number.isFinite(amtNum) && amtNum > 0 ? String(Number(amtNum.toFixed(2))) : '',
+    invoice_no: cleanInvoice,
+    vendor_name: cleanVendor,
+    expense_date: claim.expense_date ? String(claim.expense_date).slice(0, 10) : toIsoDate(),
+    claim_reason: String(claim.claim_reason || '').trim(),
+  })
+  showClaimModal.value = true
+  const rejectNote = String(claim.audit_opinion || '').trim()
+  pushToast({
+    type: 'info',
+    title: '已基于原驳回单回填字段',
+    message: rejectNote
+      ? `原驳回意见：${rejectNote}，请核对修改后重新提交`
+      : '已回填原报销申请要素，请修改完善后重新提交',
   })
 }
 
@@ -506,7 +1053,7 @@ const openRejectModal = (targetType, record) =>
   })
 
 async function handleConfirmReject(overrideReason) {
-  if (!rejectModal.record) return
+  if (!rejectModal.record || rejectModal.submitting) return
   rejectModal.submitting = true
   try {
     const text = (typeof overrideReason === 'string' ? overrideReason : rejectModal.reason).trim()
@@ -583,101 +1130,49 @@ function openLedgerVoucher(tx) {
 }
 
 function handleJumpTab(tabKey, filterValue = null) {
-  if (['budgets', 'claims', 'batches', 'ledger'].includes(tabKey)) {
+  if (['budgets', 'claims', 'batches', 'ledger', 'rollup'].includes(tabKey)) {
     activeSubTab.value = tabKey
     if (tabKey === 'claims' && filterValue) claimFilter.value = filterValue
   }
 }
 
-const BUDGET_STATUS_LABEL = { APPROVED: '已立项', PENDING: '待审批', REJECTED: '已驳回' }
 const printStamp = ref(new Date())
 
-const printMeta = computed(() => {
-  const acc = accountData.value || {}
-  const rawAccName = String(acc.account_name || '').trim()
-  const codeMatch = rawAccName.match(/[A-Za-z]{2,}[0-9]{4,}/)
-  const classCode = codeMatch ? codeMatch[0].toUpperCase() : 'IEEE202401'
-  const compactDate = toIsoDate(printStamp.value).replace(/-/g, '')
-  const managerName = String(acc.manager_name || '').trim()
-  const managerPosition = String(acc.manager_position || '生活委员').trim()
-  return {
-    classCode,
-    termName: budgets.value[0]?.term_name || batches.value[0]?.term_name || TERM,
-    accountName: formatFinanceAccountName(rawAccName),
-    channel: acc.bank_or_channel || '支付宝班级小荷包双签专户',
-    managerLabel: managerName ? `${managerName}（${managerPosition}）` : managerPosition,
-    statementNo: `FIN-${classCode}-${compactDate}`,
-    printedAt: formatDateTime(printStamp.value, ''),
+function clearFinancePrintBodyClass() {
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.remove('is-printing-finance-statement')
   }
-})
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('afterprint', clearFinancePrintBodyClass)
+  }
+}
 
-const printBudgetSummary = computed(() => {
-  const rows = budgets.value.map((b, idx) => ({
-    index: idx + 1,
-    budget_id: b.budget_id,
-    title: b.budget_title,
-    category: b.budget_category,
-    statusLabel: BUDGET_STATUS_LABEL[b.approval_status] || b.approval_status,
-    isApproved: b.approval_status === 'APPROVED',
-    planned: Number(b.planned_amount || 0),
-    used: Number(b.used_amount || 0),
-    remaining: Number(b.remaining_budget || 0),
-    ratePct: Number(b.execution_rate_pct || 0),
-  }))
-  const approved = rows.filter((r) => r.isApproved)
-  const approvedPlanned = approved.reduce((s, r) => s + r.planned, 0)
-  const approvedUsed = approved.reduce((s, r) => s + r.used, 0)
-  const approvedRemaining = Number((approvedPlanned - approvedUsed).toFixed(2))
-  const approvedRatePct = approvedPlanned > 0 ? Number(((approvedUsed * 100) / approvedPlanned).toFixed(1)) : 0
-  return { rows, approvedCount: approved.length, approvedPlanned, approvedUsed, approvedRemaining, approvedRatePct }
-})
-
-const printLedgerData = computed(() => {
-  const sorted = [...transactions.value].sort((a, b) => {
-    const idA = Number(a?.trans_id ?? 0)
-    const idB = Number(b?.trans_id ?? 0)
-    if (Number.isFinite(idA) && Number.isFinite(idB) && idA !== idB) return idA - idB
-    return String(a?.trans_time || '').localeCompare(String(b?.trans_time || ''))
-  })
-
-  let totalIncome = 0
-  let totalExpense = 0
-  const rows = sorted.map((tx, idx) => {
-    const isIncome = String(tx?.trans_type || '').toUpperCase() === 'INCOME'
-    const amt = Math.abs(Number(tx?.amount || 0))
-    const safeAmt = Number.isFinite(amt) ? amt : 0
-    if (isIncome) totalIncome += safeAmt
-    else totalExpense += safeAmt
-    return {
-      index: idx + 1,
-      key: tx?.trans_id || tx?.trans_no || idx,
-      timeText: formatDateTime(tx?.trans_time),
-      transNo: tx?.trans_no || '—',
-      sourceLabel: resolveLedgerSourceLabel(tx),
-      incomeText: isIncome ? formatMoney(safeAmt) : '—',
-      expenseText: !isIncome ? formatMoney(safeAmt) : '—',
-      balanceText: formatMoney(tx?.balance_after ?? 0),
-      counterparty: tx?.counterparty || tx?.operator_name || '系统记账',
-      summary: tx?.summary || '资金变动',
-    }
-  })
-
-  return { rows, count: rows.length, totalIncome: Number(totalIncome.toFixed(2)), totalExpense: Number(totalExpense.toFixed(2)) }
-})
-
-function handlePrintStatement() {
+async function handlePrintStatement() {
   if (isStudent.value) return
   printStamp.value = new Date()
-  if (typeof window !== 'undefined' && typeof window.print === 'function') window.print()
+  await nextTick()
+  if (typeof window === 'undefined' || typeof window.print !== 'function') return
+  clearFinancePrintBodyClass()
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.add('is-printing-finance-statement')
+  }
+  window.addEventListener('afterprint', clearFinancePrintBodyClass, { once: true })
+  try {
+    window.print()
+  } finally {
+    clearFinancePrintBodyClass()
+  }
 }
 
 async function handleVerifyLedgerAndChain() {
   if (isStudent.value) return
+  const seq = ++verifySeq
   auditVerifyModal.visible = true
   auditVerifyModal.loading = true
   auditVerifyModal.error = ''
   try {
     const [overviewRes, chainRes] = await Promise.allSettled([api.get('/finance/overview'), api.get('/kernel/cdc-audit')])
+    if (seq !== verifySeq || isStudent.value) return
     if (overviewRes.status === 'fulfilled' && overviewRes.value) {
       accountData.value = overviewRes.value.account || accountData.value
       identityCheck.value = overviewRes.value.identity_check || identityCheck.value
@@ -690,9 +1185,26 @@ async function handleVerifyLedgerAndChain() {
     }
     auditVerifyModal.checkedAt = formatDateTime(new Date())
   } finally {
-    auditVerifyModal.loading = false
+    if (seq === verifySeq) auditVerifyModal.loading = false
   }
 }
+
+watch(
+  () => auditVerifyModal.visible,
+  (open) => {
+    if (!open) {
+      verifySeq += 1
+      auditVerifyModal.loading = false
+    }
+  },
+)
+
+watch(
+  [activeSubTab, claimFilter, paymentFilter, ledgerTypeFilter, contextBudgetStatus, studentContextStatus, contextSearchQuery],
+  () => {
+    syncFinanceUrl()
+  },
+)
 
 useEscapeKey(() => rejectModal.visible || showClaimModal.value || showBatchModal.value || showBudgetModal.value, () => {
   if (rejectModal.visible) rejectModal.visible = false
@@ -707,6 +1219,7 @@ watch(
     if (nextCid === prevCid) return
     switchingGrade.value = true
     hasLoadedOverview.value = false
+    loadError.value = null
     overview.value = null
     accountData.value = {}
     identityCheck.value = {}
@@ -716,6 +1229,12 @@ watch(
     transactions.value = []
     batchPayments.value = []
     selectedBatchId.value = null
+    paymentSeq += 1
+    olapSeq += 1
+    verifySeq += 1
+    olapData.value = null
+    olapError.value = ''
+    selectedOlapMonth.value = ''
     showBudgetModal.value = false
     showBatchModal.value = false
     showClaimModal.value = false
@@ -725,39 +1244,102 @@ watch(
     loadFinanceOverview()
   },
 )
+watch(
+  () => props.initialContext,
+  (ctx) => {
+    if (ctx) applyInitialContext(ctx)
+  },
+  { deep: true },
+)
 useRoleRefresh(() => props.currentUser, loadFinanceOverview, { delay: 80 })
-onMounted(loadFinanceOverview)
+onMounted(() => {
+  if (props.initialContext) applyInitialContext(props.initialContext)
+  else restoreFinanceFromUrl()
+  urlSyncReady = true
+  loadFinanceOverview()
+})
+onBeforeUnmount(() => {
+  clearFinancePrintBodyClass()
+  urlSyncReady = false
+  overviewSeq += 1
+  paymentSeq += 1
+  olapSeq += 1
+  verifySeq += 1
+})
 </script>
 
 <template>
   <div class="finance-page" :class="{ 'finance-page--admin': !isStudent }">
-    <StudentFeeApplyWorkspace
-      v-if="isStudent"
-      :batches="studentBatches"
-      :my-claims="studentMyClaims"
-      :categories="studentCategories"
-      :my-student-id="myStudentId"
-      :my-display-name="myDisplayName"
-      :loading="loadingOverview"
-      :busy-key="busyKey"
-      :submitting-claim="submittingClaim"
-      :submitted-tick="studentClaimSuccessTick"
-      @pay-my-fee="handlePayMyFee"
-      @submit-application="handleSubmitStudentApplication"
-      @refresh="loadFinanceOverview"
-    />
+    <template v-if="isStudent">
+      <div v-if="showLoadErrorState" class="fin-error-frame">
+        <EmptyState
+          variant="ledger"
+          bordered
+          :code="loadError.codeLabel"
+          title="班费数据加载失败"
+          :description="loadError.message"
+        >
+          <template v-if="loadError.requestId">
+            {{ loadError.message }}
+            <span class="load-error-req mono-meta">请求追踪号：{{ loadError.requestId }}</span>
+          </template>
+          <template #action>
+            <button
+              type="button"
+              class="ed-btn ed-btn--accent ed-btn--sm"
+              :disabled="loadingOverview"
+              :aria-busy="loadingOverview"
+              @click="retryLoadFinanceOverview"
+            >
+              <RefreshCw :size="14" :class="{ 'is-spinning': loadingOverview }" aria-hidden="true" />
+              <span>{{ loadingOverview ? '重新加载中…' : '重新加载' }}</span>
+            </button>
+          </template>
+        </EmptyState>
+      </div>
+      <template v-else>
+        <div v-if="hasStudentContextFilter" class="fin-context-strip" role="status">
+          <span class="fin-context-copy mono-meta">
+            当前直达筛选：
+            <strong v-if="studentContextStatus">{{ FINANCE_STATUS_LABELS[studentContextStatus] || studentContextStatus }}</strong>
+            <template v-if="studentContextStatus && contextSearchQuery"> · </template>
+            <strong v-if="contextSearchQuery">关键词「{{ contextSearchQuery }}」</strong>
+          </span>
+          <button type="button" class="ed-btn ed-btn--outline ed-btn--sm" @click="clearFinanceContextFilter">
+            清除筛选
+          </button>
+        </div>
+        <StudentFeeApplyWorkspace
+          :batches="studentBatches"
+          :my-claims="displayedStudentMyClaims"
+          :categories="studentCategories"
+          :my-student-id="myStudentId"
+          :my-display-name="myDisplayName"
+          :loading="loadingOverview"
+          :busy-key="busyKey"
+          :submitting-claim="submittingClaim"
+          :submitted-tick="studentClaimSuccessTick"
+          @pay-my-fee="handlePayMyFee"
+          @submit-application="handleSubmitStudentApplication"
+          @refresh="loadFinanceOverview"
+        />
+      </template>
+    </template>
 
     <template v-else>
-      <header class="fin-head clip-reveal" style="--i: 0">
-        <div class="fin-head-left">
+      <header
+        class="ed-page-head fin-head clip-reveal"
+        :class="{ 'ed-page-head--navy': !isTeacher }"
+        style="--i: 0"
+      >
+        <div class="ed-page-head-main fin-head-left">
           <div class="fin-head-title-group">
-            <span class="fin-brand-bar" :class="isTeacher ? 'is-teacher' : 'is-committee'" aria-hidden="true" />
-            <h1 class="fin-title">{{ isTeacher ? '经费预算与报销审批' : '班费管理' }}</h1>
+            <h1 class="ed-page-title fin-title">{{ isTeacher ? '经费预算与报销审批' : '班费管理' }}</h1>
             <span class="ed-tag" :class="isTeacher ? 'is-accent' : 'is-tech'">
               {{ isTeacher ? '经费审批督导台' : '班费管理与收缴经办台' }}
             </span>
           </div>
-          <p class="fin-subtitle">
+          <p class="ed-page-sub fin-subtitle">
             {{
               isTeacher
                 ? '审定本班专项经费预算、终审核销报销票据并监督专户收支流水'
@@ -765,7 +1347,7 @@ onMounted(loadFinanceOverview)
             }}
           </p>
         </div>
-        <div class="fin-actions">
+        <div class="ed-page-head-actions fin-actions">
           <button
             type="button"
             class="ed-btn ed-btn--outline ed-btn--sm"
@@ -789,6 +1371,34 @@ onMounted(loadFinanceOverview)
         </div>
       </header>
 
+      <div v-if="showLoadErrorState" class="fin-error-frame">
+        <EmptyState
+          variant="ledger"
+          bordered
+          :code="loadError.codeLabel"
+          title="班费数据加载失败"
+          :description="loadError.message"
+        >
+          <template v-if="loadError.requestId">
+            {{ loadError.message }}
+            <span class="load-error-req mono-meta">请求追踪号：{{ loadError.requestId }}</span>
+          </template>
+          <template #action>
+            <button
+              type="button"
+              class="ed-btn ed-btn--accent ed-btn--sm"
+              :disabled="loadingOverview"
+              :aria-busy="loadingOverview"
+              @click="retryLoadFinanceOverview"
+            >
+              <RefreshCw :size="14" :class="{ 'is-spinning': loadingOverview }" aria-hidden="true" />
+              <span>{{ loadingOverview ? '重新加载中…' : '重新加载' }}</span>
+            </button>
+          </template>
+        </EmptyState>
+      </div>
+
+      <template v-else>
       <section
         v-if="!(loadingOverview && (!hasLoadedOverview || switchingGrade)) && (pendingBudgetCount > 0 || pendingClaimCount > 0 || (isCommittee && unpaidStudentCount > 0))"
         class="fin-pending-banner"
@@ -830,8 +1440,8 @@ onMounted(loadFinanceOverview)
         <div ref="spotOverlayRef" class="stage-spotlight-layer" aria-hidden="true" />
         <div class="ledger-top">
           <div class="ledger-left">
-            <div class="ledger-kicker-row">
-              <span class="ledger-kicker">班级班费专户实时结余</span>
+            <div class="ledger-head-row">
+              <span class="ledger-label">班级班费专户实时结余</span>
               <span class="balance-stamp" :class="ledgerSummary.isBalanced ? 'is-ok' : 'is-warn'">
                 {{ ledgerSummary.isBalanced ? '✓ 收支账实对齐' : '存在待核对差额' }}
               </span>
@@ -886,6 +1496,7 @@ onMounted(loadFinanceOverview)
             <button
               type="button"
               class="kpi-bento kpi-bento--claims"
+              :style="{ '--kpi-delay': `${getCappedStaggerMs(0, 55, 220)}ms` }"
               @click="handleJumpTab('claims', pendingClaimCount > 0 ? 'PENDING' : 'ALL')"
             >
               <div class="kpi-bento-head">
@@ -905,7 +1516,12 @@ onMounted(loadFinanceOverview)
               </div>
             </button>
 
-            <button type="button" class="kpi-bento kpi-bento--budgets" @click="handleJumpTab('budgets')">
+            <button
+              type="button"
+              class="kpi-bento kpi-bento--budgets"
+              :style="{ '--kpi-delay': `${getCappedStaggerMs(1, 55, 220)}ms` }"
+              @click="handleJumpTab('budgets')"
+            >
               <div class="kpi-bento-head">
                 <span class="kpi-bento-title">已批专项预算</span>
                 <span class="kpi-bento-sub-jump">{{ isTeacher && pendingBudgetCount > 0 ? `${pendingBudgetCount} 项待批` : `${approvedBudgetsForClaim.length} 项生效` }}</span>
@@ -915,7 +1531,12 @@ onMounted(loadFinanceOverview)
               </span>
             </button>
 
-            <button type="button" class="kpi-bento kpi-bento--batches" @click="handleJumpTab('batches')">
+            <button
+              type="button"
+              class="kpi-bento kpi-bento--batches"
+              :style="{ '--kpi-delay': `${getCappedStaggerMs(2, 55, 220)}ms` }"
+              @click="handleJumpTab('batches')"
+            >
               <div class="kpi-bento-head">
                 <span class="kpi-bento-title">当前收缴率</span>
                 <span class="kpi-bento-sub-jump">{{ batches.length }} 期收缴</span>
@@ -942,11 +1563,25 @@ onMounted(loadFinanceOverview)
 
       <EditorialTabs v-model="activeSubTab" :items="tabItems" size="lg" class="fin-tabs clip-reveal" style="--i: 2" />
 
+      <div v-if="hasAdminContextFilter" class="fin-context-strip" role="status">
+        <span class="fin-context-copy mono-meta">
+          当前直达筛选：
+          <strong v-if="activeSubTab === 'budgets' && contextBudgetStatus">
+            预算状态「{{ FINANCE_STATUS_LABELS[contextBudgetStatus] || contextBudgetStatus }}」
+          </strong>
+          <template v-if="activeSubTab === 'budgets' && contextBudgetStatus && contextSearchQuery"> · </template>
+          <strong v-if="contextSearchQuery">关键词「{{ contextSearchQuery }}」</strong>
+        </span>
+        <button type="button" class="ed-btn ed-btn--outline ed-btn--sm" @click="clearFinanceContextFilter">
+          清除筛选
+        </button>
+      </div>
+
       <Transition name="fin-panel" mode="out-in">
         <BudgetMatrixPanel
           v-if="activeSubTab === 'budgets'"
           key="budgets"
-          :budgets="budgets"
+          :budgets="displayedBudgets"
           :is-teacher="isTeacher"
           :busy-key="busyKey"
           :summary="ledgerSummary"
@@ -959,12 +1594,16 @@ onMounted(loadFinanceOverview)
         <ClaimAuditPanel
           v-else-if="activeSubTab === 'claims'"
           key="claims"
-          :claims="claims"
+          :claims="displayedClaims"
           :is-teacher="isTeacher"
+          :is-committee="isCommittee"
+          :my-student-id="myStudentId"
           :busy-key="busyKey"
           v-model:filter="claimFilter"
           @approve-claim="handleApproveClaim"
           @reject-claim="openRejectModal('CLAIM', $event)"
+          @withdraw-claim="handleWithdrawClaim"
+          @resubmit-claim="openResubmitClaimModal"
           @select-claim="openClaimVoucher"
         />
         <FeeRosterPanel
@@ -972,7 +1611,7 @@ onMounted(loadFinanceOverview)
           key="batches"
           :batches="batches"
           :selected-batch-id="selectedBatchId"
-          :payments="batchPayments"
+          :payments="displayedBatchPayments"
           :loading-payments="loadingPayments"
           v-model:filter="paymentFilter"
           v-model:pay-channel="selectedPayChannel"
@@ -983,16 +1622,32 @@ onMounted(loadFinanceOverview)
           @pay-fee="handleStudentPay"
         />
         <LedgerStreamPanel
-          v-else
+          v-else-if="activeSubTab === 'ledger'"
           key="ledger"
-          :transactions="transactions"
+          :transactions="displayedTransactions"
           v-model:type-filter="ledgerTypeFilter"
           :busy-key="busyKey"
           :identity-check="identityCheck"
           :account="accountData"
+          :class-info="activeClassInfo"
           @select-transaction="openLedgerVoucher"
         />
+        <FinanceOlapRollupPanel
+          v-else
+          key="rollup"
+          :olap-data="olapData"
+          :loading="loadingOlap"
+          :error="olapError"
+          :selected-month="selectedOlapMonth"
+          :class-info="activeClassInfo"
+          :period-summary="olapPeriodSummary"
+          :category-rows="olapCategoryRows"
+          :available-months="olapAvailableMonths"
+          @select-month="handleSelectOlapMonth"
+          @refresh="loadOlapRollup()"
+        />
       </Transition>
+      </template>
 
       <FinanceActionModals
         :show-budget="showBudgetModal"
@@ -1021,10 +1676,15 @@ onMounted(loadFinanceOverview)
         :type="voucherDrawer.type"
         :record="activeVoucherRecord"
         :account="accountData"
+        :class-info="activeClassInfo"
         :is-teacher="isTeacher"
+        :is-committee="isCommittee"
+        :my-student-id="myStudentId"
         :busy-key="busyKey"
         @approve-claim="handleApproveClaim"
         @reject-claim="openRejectModal('CLAIM', $event)"
+        @withdraw-claim="handleWithdrawClaim"
+        @resubmit-claim="openResubmitClaimModal"
       />
 
       <LedgerAuditVerifyModal
@@ -1038,213 +1698,53 @@ onMounted(loadFinanceOverview)
         @reverify="handleVerifyLedgerAndChain"
       />
 
-      <section class="print-statement" aria-hidden="true">
-        <header class="ps-masthead">
-          <div class="ps-brand-banner">
-            <SzuJointBrand variant="print" size="md" :full-university-logo="true" />
-            <div class="ps-brand-badge">{{ SZU_BRAND.classDisplay }} · 深圳大学人工智能学院学工办备案</div>
-          </div>
-          <div class="ps-masthead-top">
-            <div class="ps-brand-col">
-              <div class="ps-kicker">{{ SZU_BRAND.jointTitle }}</div>
-              <h1 class="ps-title">班级班费学期收支与流水对账单</h1>
-            </div>
-            <div class="ps-doc-meta">
-              <div><span class="ps-meta-label">对账单编号：</span><span class="ps-mono">{{ printMeta.statementNo }}</span></div>
-              <div><span class="ps-meta-label">制表时间：</span><span class="ps-mono">{{ printMeta.printedAt }}</span></div>
-            </div>
-          </div>
-          <div class="ps-meta-strip">
-            <div class="ps-meta-item"><span class="ps-meta-label">所属学期</span><span>{{ printMeta.termName }}</span></div>
-            <div class="ps-meta-item"><span class="ps-meta-label">共管专户</span><span>{{ printMeta.accountName }}</span></div>
-            <div class="ps-meta-item"><span class="ps-meta-label">托管渠道</span><span>{{ printMeta.channel }}</span></div>
-            <div class="ps-meta-item"><span class="ps-meta-label">账本主管</span><span>{{ printMeta.managerLabel }}</span></div>
-          </div>
-        </header>
-
-        <section class="ps-section">
-          <h2 class="ps-section-title">表一、班费收支汇总与对账结果</h2>
-          <table class="ps-table ps-summary-table">
-            <thead>
-              <tr>
-                <th>期初结转余额</th>
-                <th>本学期班费实收</th>
-                <th>累计入账总收入</th>
-                <th>本学期核销总支出</th>
-                <th>当前专户实时结余</th>
-                <th>对账结果</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td class="ps-num">{{ formatMoney(ledgerSummary.openingAmount) }}</td>
-                <td class="ps-num">{{ formatMoney(ledgerSummary.feeIncome) }}</td>
-                <td class="ps-num">{{ formatMoney(ledgerSummary.totalIncome) }}</td>
-                <td class="ps-num">{{ formatMoney(ledgerSummary.totalExpense) }}</td>
-                <td class="ps-num ps-strong">{{ formatMoney(ledgerSummary.currentBalance) }}</td>
-                <td class="ps-center">
-                  <span class="ps-audit-stamp">{{ ledgerSummary.isBalanced ? '收支完全对齐' : '待核对差额' }}</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          <div class="ps-equation-bar">
-            <span>收支核对：期初 {{ formatMoney(ledgerSummary.openingAmount) }} + 班费收入 {{ formatMoney(ledgerSummary.feeIncome) }}（累计收入 {{ formatMoney(ledgerSummary.totalIncome) }}） - 核销支出 {{ formatMoney(ledgerSummary.totalExpense) }} = 实时结余 {{ formatMoney(ledgerSummary.currentBalance) }}</span>
-            <span class="ps-mono">共 {{ printLedgerData.count }} 笔明细流水 · 收缴完成率 {{ formatPercent(collectionRatePct) }}</span>
-          </div>
-        </section>
-
-        <section class="ps-section">
-          <h2 class="ps-section-title">表二、专项预算立项与执行情况表</h2>
-          <table class="ps-table">
-            <thead>
-              <tr>
-                <th class="ps-col-idx">序号</th>
-                <th>预算项目名称</th>
-                <th class="ps-col-cat">科目类别</th>
-                <th class="ps-col-status">审批状态</th>
-                <th class="ps-num">核定额度</th>
-                <th class="ps-num">已执行金额</th>
-                <th class="ps-num">剩余额度</th>
-                <th class="ps-num">执行率</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="printBudgetSummary.rows.length === 0">
-                <td colspan="8" class="ps-empty">本学期暂未编制专项预算记录</td>
-              </tr>
-              <tr v-for="b in printBudgetSummary.rows" :key="b.budget_id">
-                <td class="ps-col-idx ps-mono">{{ b.index }}</td>
-                <td>{{ b.title }}</td>
-                <td class="ps-col-cat">{{ b.category }}</td>
-                <td class="ps-col-status">{{ b.statusLabel }}</td>
-                <td class="ps-num">{{ formatMoney(b.planned) }}</td>
-                <td class="ps-num">{{ formatMoney(b.used) }}</td>
-                <td class="ps-num">{{ formatMoney(b.remaining) }}</td>
-                <td class="ps-num">{{ formatPercent(b.ratePct) }}</td>
-              </tr>
-            </tbody>
-            <tfoot v-if="printBudgetSummary.rows.length > 0">
-              <tr class="ps-total-row">
-                <td colspan="4">已批立项预算合计（共 {{ printBudgetSummary.approvedCount }} 项生效）</td>
-                <td class="ps-num">{{ formatMoney(printBudgetSummary.approvedPlanned) }}</td>
-                <td class="ps-num">{{ formatMoney(printBudgetSummary.approvedUsed) }}</td>
-                <td class="ps-num">{{ formatMoney(printBudgetSummary.approvedRemaining) }}</td>
-                <td class="ps-num">{{ formatPercent(printBudgetSummary.approvedRatePct) }}</td>
-              </tr>
-            </tfoot>
-          </table>
-        </section>
-
-        <section class="ps-section">
-          <h2 class="ps-section-title">表三、班费资金流水明细（按记账顺序）</h2>
-          <table class="ps-table ps-ledger-table">
-            <thead>
-              <tr>
-                <th class="ps-col-idx">序号</th>
-                <th class="ps-col-time">记账时间</th>
-                <th class="ps-col-no">流水单号</th>
-                <th class="ps-col-src">业务来源</th>
-                <th class="ps-num">收入</th>
-                <th class="ps-num">支出</th>
-                <th class="ps-num">交易后结余</th>
-                <th>交易对手方与摘要</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="printLedgerData.rows.length === 0">
-                <td colspan="8" class="ps-empty">当前账本尚无资金流水记录</td>
-              </tr>
-              <tr v-for="tx in printLedgerData.rows" :key="tx.key">
-                <td class="ps-col-idx ps-mono">{{ tx.index }}</td>
-                <td class="ps-col-time ps-mono">{{ tx.timeText }}</td>
-                <td class="ps-col-no ps-mono">{{ tx.transNo }}</td>
-                <td class="ps-col-src">{{ tx.sourceLabel }}</td>
-                <td class="ps-num">{{ tx.incomeText }}</td>
-                <td class="ps-num">{{ tx.expenseText }}</td>
-                <td class="ps-num ps-strong">{{ tx.balanceText }}</td>
-                <td class="ps-col-desc">
-                  <span class="ps-counterparty">{{ tx.counterparty }}</span>
-                  <span class="ps-sep">·</span>
-                  <span>{{ tx.summary }}</span>
-                </td>
-              </tr>
-            </tbody>
-            <tfoot v-if="printLedgerData.rows.length > 0">
-              <tr class="ps-total-row">
-                <td colspan="4">本期发生额合计（共 {{ printLedgerData.count }} 笔）</td>
-                <td class="ps-num">{{ formatMoney(printLedgerData.totalIncome) }}</td>
-                <td class="ps-num">{{ formatMoney(printLedgerData.totalExpense) }}</td>
-                <td class="ps-num">{{ formatMoney(ledgerSummary.currentBalance) }}</td>
-                <td>对账结果：{{ ledgerSummary.isBalanced ? '收支完全对齐' : '待复核' }}</td>
-              </tr>
-            </tfoot>
-          </table>
-        </section>
-
-        <footer class="ps-sign-section">
-          <div class="ps-sign-grid">
-            <div class="ps-sign-box">
-              <div class="ps-sign-role">生活委员</div>
-              <div class="ps-sign-sub">制表 / 班费专户管理</div>
-              <div class="ps-sign-line">签字：</div>
-              <div class="ps-sign-date">日期：&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;年&nbsp;&nbsp;&nbsp;&nbsp;月&nbsp;&nbsp;&nbsp;&nbsp;日</div>
-            </div>
-            <div class="ps-sign-box">
-              <div class="ps-sign-role">班长</div>
-              <div class="ps-sign-sub">班委核对 / 班务公示复核</div>
-              <div class="ps-sign-line">签字：</div>
-              <div class="ps-sign-date">日期：&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;年&nbsp;&nbsp;&nbsp;&nbsp;月&nbsp;&nbsp;&nbsp;&nbsp;日</div>
-            </div>
-            <div class="ps-sign-box">
-              <div class="ps-sign-role">指导教师</div>
-              <div class="ps-sign-sub">财务终审 / 深圳大学人工智能学院学工办备案</div>
-              <div class="ps-sign-line">签字：</div>
-              <div class="ps-sign-date">日期：&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;年&nbsp;&nbsp;&nbsp;&nbsp;月&nbsp;&nbsp;&nbsp;&nbsp;日</div>
-            </div>
-          </div>
-          <div class="ps-footnote">
-            说明：本对账单由 {{ SZU_BRAND.jointTitle }}（{{ printMeta.classCode }} 荣誉特色班）班级事务与活动治理平台自动生成，流水记录受防篡改保护，供全班公示与深圳大学人工智能学院学工办备案存档使用。
-          </div>
-        </footer>
-      </section>
+      <FinancePrintStatement
+        v-if="!isStudent"
+        :account-data="accountData"
+        :class-info="activeClassInfo"
+        :ledger-summary="ledgerSummary"
+        :budgets="budgets"
+        :batches="batches"
+        :transactions="transactions"
+        :collection-rate-pct="collectionRatePct"
+        :olap-period-summary="olapPeriodSummary"
+        :olap-category-rows="olapCategoryRows"
+        :print-stamp="printStamp"
+        :term-name="TERM"
+      />
     </template>
   </div>
 </template>
 
 <style scoped>
-.finance-page { display: flex; flex-direction: column; gap: 22px; min-width: 0; max-width: 100%; }
-.fin-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-bottom: 14px; border-bottom: 2px solid var(--tech-blue); }
-.fin-head-left { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.finance-page { display: flex; flex-direction: column; gap: 26px; min-width: 0; max-width: 100%; }
 .fin-head-title-group, .fin-actions, .fin-pending-copy, .fin-pending-actions { display: inline-flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; min-width: 0; }
 .fin-head-title-group { gap: 12px; }
 .fin-head-title-group .ed-tag, .fin-pending-copy .ed-tag, .kpi-bento .ed-tag { white-space: nowrap; flex-shrink: 0; }
 .fin-actions .ed-btn { white-space: nowrap; flex-shrink: 0; }
-.fin-brand-bar { width: 5px; height: 28px; background: linear-gradient(180deg, var(--accent) 0 52%, var(--tech-blue) 52% 100%); flex-shrink: 0; }
-.fin-brand-bar.is-teacher { background: linear-gradient(180deg, var(--accent) 0 68%, var(--tech-blue) 68% 100%); }
-.fin-title { margin: 0; font-size: 28px; line-height: 1.16; }
-.fin-subtitle { margin: 0; padding-left: 17px; font-size: 13.5px; line-height: 1.5; color: var(--ink-secondary); }
-.fin-pending-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap; padding: 11px 16px; background-color: var(--surface-card); border: 1px solid var(--border-default); border-left: 3px solid var(--tech-blue); box-shadow: var(--shadow-xs); }
-.fin-pending-banner.is-teacher { border-left-color: var(--accent); }
+.fin-title { margin: 0; }
+.fin-subtitle { margin: 0; }
+.fin-pending-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px 16px; flex-wrap: wrap; padding: 12px 16px; background-color: var(--surface-card); border: 1px solid var(--tech-blue-border); border-top: 2px solid var(--tech-blue); box-shadow: var(--shadow-inset-top), var(--shadow-xs); }
+.fin-pending-banner.is-teacher { background-color: var(--accent-soft); border-color: var(--accent-border); border-top-color: var(--accent); }
 .fin-pending-text { font-size: 13.5px; color: var(--ink-secondary); min-width: 0; }
 .fin-pending-text strong { font-family: var(--font-mono); color: var(--ink-primary); white-space: nowrap; }
 .fin-pending-jump { display: inline-flex; align-items: center; gap: 5px; padding: 5px 11px; font-size: 12.5px; font-weight: 600; color: var(--tech-blue); background-color: var(--bg-subtle); border: 1px solid var(--border-default); cursor: pointer; white-space: nowrap; flex-shrink: 0; transition: background-color 140ms var(--ease-snap), border-color 140ms var(--ease-snap), color 140ms var(--ease-snap); }
 .fin-pending-jump:hover { background-color: var(--tech-blue-soft); border-color: var(--tech-blue); }
 .fin-pending-jump.is-primary { color: var(--accent); background-color: var(--accent-soft); border-color: var(--accent-border); }
 .fin-pending-jump.is-primary:hover { background-color: var(--accent-soft-hover); border-color: var(--accent); }
-.ledger-band { position: relative; overflow: hidden; background-color: var(--stage-dark); border: 1px solid var(--hairline-strong); border-top: 3px solid var(--accent); box-shadow: var(--shadow-inset-dark), var(--shadow-md); padding: 24px 26px 20px; display: flex; flex-direction: column; gap: 18px; min-width: 0; max-width: 100%; }
+.ledger-band { position: relative; overflow: hidden; background-color: var(--stage-dark); border: 1px solid var(--hairline-strong); border-top: 2px solid var(--accent); box-shadow: var(--shadow-inset-dark), var(--shadow-md); padding: 24px 26px 20px; display: flex; flex-direction: column; gap: 18px; min-width: 0; max-width: 100%; }
 .stage-spotlight-layer { position: absolute; inset: 0; pointer-events: none; contain: strict; opacity: var(--spot-opacity, 0); background: radial-gradient(540px circle at var(--mx, -999px) var(--my, -999px), var(--spotlight-on-dark), rgba(107, 179, 160, 0.06) 38%, var(--spotlight-on-dark-wine) 58%, transparent 74%); transition: opacity 240ms var(--ease-editorial); }
 .ledger-top { position: relative; z-index: 1; display: grid; grid-template-columns: 1.15fr 0.85fr; align-items: stretch; gap: 22px; min-width: 0; }
 .ledger-left { display: flex; flex-direction: column; justify-content: space-between; gap: 12px; min-width: 0; }
-.ledger-kicker-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.ledger-kicker { font-size: 15px; font-weight: 700; color: var(--brass-bright); letter-spacing: 0.02em; white-space: nowrap; }
+.ledger-head-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ledger-label { font-size: 15px; font-weight: 700; color: var(--brass-bright); letter-spacing: 0.02em; white-space: nowrap; }
 .balance-stamp { padding: 3px 10px; font-size: 12px; font-weight: 700; border: 1px solid currentColor; white-space: nowrap; flex-shrink: 0; }
 .balance-stamp.is-ok { color: var(--jade-bright); background-color: rgba(107, 179, 160, 0.14); border-color: rgba(107, 179, 160, 0.42); }
 .balance-stamp.is-warn { color: var(--brass-bright); background-color: rgba(207, 175, 112, 0.14); border-color: rgba(207, 175, 112, 0.44); }
 .ledger-balance { display: inline-block; align-self: flex-start; font-size: clamp(2.4rem, 4vw, 3.2rem); color: var(--stage-ink); --num-pulse-accent: var(--jade-bright); white-space: nowrap; }
 .ledger-flow-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background-color: var(--stage-hairline); border: 1px solid var(--stage-hairline); min-width: 0; }
 .flow-metric { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 8px 11px; background-color: rgba(10, 20, 36, 0.56); }
-.flow-metric-label { font-size: 11px; font-weight: 600; color: var(--stage-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-metric-label { font-size: 11.5px; font-weight: 600; color: var(--stage-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .flow-metric-val { font-size: 14.5px; font-weight: 700; color: var(--stage-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .flow-metric-val.is-income { color: var(--jade-bright); }
 .flow-metric-val.is-expense { color: #DF96AA; }
@@ -1253,22 +1753,39 @@ onMounted(loadFinanceOverview)
 .formula-chip strong { font-family: var(--font-mono); color: var(--stage-ink); margin-left: 4px; white-space: nowrap; }
 .formula-chip--exp strong { color: #DF96AA; }
 .formula-op { font-family: var(--font-mono); font-weight: 700; color: var(--brass-bright); white-space: nowrap; flex-shrink: 0; }
-.ledger-bento-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; min-width: 0; }
-.kpi-bento { display: flex; flex-direction: column; justify-content: space-between; gap: 8px; padding: 14px 16px; text-align: left; cursor: pointer; min-width: 0; background-color: var(--surface-card); color: var(--ink-primary); border: 1px solid var(--border-default); border-top: 2px solid var(--tech-blue); box-shadow: var(--shadow-inset-top), var(--shadow-xs); transition: transform 180ms var(--ease-editorial), background-color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), box-shadow 200ms var(--ease-editorial); }
-.kpi-bento:hover { transform: translateY(-2px); background-color: var(--surface-hover); border-color: var(--border-strong); box-shadow: var(--shadow-inset-top), var(--shadow-card-lift); }
-.kpi-bento:active { transform: translateY(-1px); }
-.kpi-bento--claims { grid-column: 1 / -1; border-top-color: var(--accent); }
-.kpi-bento--batches { border-top-color: var(--jade); }
+@keyframes kpiGlassReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+.ledger-bento-kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
+.kpi-bento { position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; gap: 10px; padding: 15px 17px; text-align: left; cursor: pointer; min-width: 0; background: linear-gradient(165deg, rgba(26, 46, 78, 0.84) 0%, rgba(15, 29, 51, 0.80) 100%); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); color: var(--stage-ink); border: 1px solid rgba(255, 255, 255, 0.14); border-top: 2px solid var(--kpi-top-accent, var(--brass-bright)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 14px -4px rgba(5, 12, 24, 0.44); animation: kpiGlassReveal 360ms var(--ease-out-expo) var(--kpi-delay, 0ms) both; transition: transform 200ms var(--ease-out-expo), background-color 180ms var(--ease-editorial), border-color 180ms var(--ease-editorial), box-shadow 220ms var(--ease-out-expo); }
+.kpi-bento::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; pointer-events: none; background: linear-gradient(90deg, rgba(255, 255, 255, 0.08) 0%, var(--kpi-sheen-color, rgba(207, 175, 112, 0.92)) 48%, rgba(255, 255, 255, 0.08) 100%); opacity: 0; transform: scaleX(0.32); transform-origin: center center; transition: opacity 220ms var(--ease-editorial), transform 300ms var(--ease-out-expo); }
+.kpi-bento:hover, .kpi-bento:focus-visible { transform: translate3d(0, -2px, 0); background: linear-gradient(165deg, rgba(34, 58, 96, 0.90) 0%, rgba(19, 36, 62, 0.88) 100%); border-color: rgba(255, 255, 255, 0.26); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 10px 24px -6px rgba(5, 12, 24, 0.58); }
+.kpi-bento:hover::before, .kpi-bento:focus-visible::before { opacity: 1; transform: scaleX(1); }
+.kpi-bento:active { transform: translate3d(0, -1px, 0); }
+.kpi-bento--claims { grid-column: 1 / -1; --kpi-top-accent: var(--accent-bright); --kpi-sheen-color: rgba(242, 168, 188, 0.95); }
+.kpi-bento--budgets { --kpi-top-accent: var(--brass-bright); --kpi-sheen-color: rgba(236, 212, 158, 0.95); }
+.kpi-bento--batches { --kpi-top-accent: var(--jade-bright); --kpi-sheen-color: rgba(145, 214, 196, 0.95); }
 .kpi-bento-head, .kpi-bento-main { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .kpi-bento-main { align-items: baseline; }
-.kpi-bento-title { font-size: 13px; font-weight: 700; color: var(--ink-secondary); white-space: nowrap; flex-shrink: 0; }
-.kpi-bento-jump { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 700; color: var(--accent); white-space: nowrap; flex-shrink: 0; }
-.kpi-bento-sub-jump { font-size: 12px; font-weight: 600; color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
-.kpi-bento-num { font-size: 27px; color: var(--ink-primary); white-space: nowrap; flex-shrink: 0; }
-.kpi-bento-num.is-pending { color: var(--accent); --num-pulse-accent: var(--accent-bright); }
-.kpi-bento-val { font-size: 23px; color: var(--ink-primary); white-space: nowrap; flex-shrink: 0; }
-.kpi-bento--budgets .kpi-bento-val { color: var(--tech-blue); }
-.kpi-bento--batches .kpi-bento-val { color: var(--jade); }
+.kpi-bento-title { font-size: 13px; font-weight: 600; color: rgba(244, 246, 250, 0.84); white-space: nowrap; flex-shrink: 0; }
+.kpi-bento-jump { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; color: var(--brass-bright); white-space: nowrap; flex-shrink: 0; }
+.kpi-bento-jump svg { transition: transform 180ms var(--ease-out-expo); }
+.kpi-bento:hover .kpi-bento-jump svg, .kpi-bento:focus-visible .kpi-bento-jump svg { transform: translateX(3px); }
+.kpi-bento-sub-jump { font-size: 12px; font-weight: 500; color: var(--stage-muted); white-space: nowrap; flex-shrink: 0; }
+.kpi-bento-num { font-size: 28px; color: var(--stage-ink); white-space: nowrap; flex-shrink: 0; }
+.kpi-bento-num.is-pending { color: var(--brass-bright); --num-pulse-accent: var(--brass-bright); }
+.kpi-bento-val { font-size: 24px; color: var(--stage-ink); white-space: nowrap; flex-shrink: 0; }
+.kpi-bento--budgets .kpi-bento-val { color: var(--brass-bright); }
+.kpi-bento--batches .kpi-bento-val { color: var(--jade-bright); }
+.kpi-bento .ed-tag.is-accent { color: #F2A8BC; background-color: rgba(200, 90, 124, 0.16); border-color: rgba(200, 90, 124, 0.42); }
+.kpi-bento .ed-tag.is-jade { color: var(--jade-bright); background-color: rgba(107, 179, 160, 0.14); border-color: rgba(107, 179, 160, 0.4); }
 .ledger-equilibrium { position: relative; z-index: 1; }
 .ledger-band :deep(.eq-bar) { background-color: rgba(10, 20, 36, 0.36); padding: 15px 18px 14px; border: 1px solid var(--stage-hairline); }
 .fin-tabs { margin-bottom: -4px; }
@@ -1284,8 +1801,7 @@ onMounted(loadFinanceOverview)
   .ledger-top { grid-template-columns: minmax(0, 1fr); gap: 18px; }
 }
 @media (max-width: 768px) {
-  .finance-page { gap: 18px; }
-  .fin-title { font-size: 25px; }
+  .finance-page { gap: 20px; }
   .ledger-band { padding: 18px; }
 }
 @media (max-width: 520px) {
@@ -1294,63 +1810,37 @@ onMounted(loadFinanceOverview)
   .ledger-flow-strip, .ledger-bento-kpis { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .stage-spotlight-layer, .fin-pending-jump, .kpi-bento, .fin-panel-enter-active, .fin-panel-leave-active { transition: none; }
-  .kpi-bento:hover, .kpi-bento:active, .fin-panel-enter-from, .fin-panel-leave-to { transform: none; }
+  .stage-spotlight-layer, .fin-pending-jump, .kpi-bento, .kpi-bento::before, .kpi-bento-jump svg, .fin-panel-enter-active, .fin-panel-leave-active { transition: none; }
+  .kpi-bento { animation: none; opacity: 1; }
+  .kpi-bento:hover, .kpi-bento:focus-visible, .kpi-bento:active, .kpi-bento:hover .kpi-bento-jump svg, .kpi-bento:focus-visible .kpi-bento-jump svg, .fin-panel-enter-from, .fin-panel-leave-to { transform: none; }
 }
-.print-statement { display: none; }
-@page { size: A4 portrait; margin: 14mm 14mm 16mm 14mm; }
-@media print {
-  :global(html), :global(body) { background: #ffffff !important; color: #000000 !important; margin: 0 !important; padding: 0 !important; overflow: visible !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  :global(.masthead), :global(.skip-link), :global(.mobile-backdrop), :global(.editorial-footer), :global(.toast-stack), :global(.modal-overlay), :global(.ed-modal-overlay), :global(.ed-drawer-overlay), :global(.intercept-overlay), :global(.telemetry-backdrop), :global(.telemetry-drawer), :global(.cmd-overlay) { display: none !important; }
-  :global(.editorial-shell) { min-height: auto !important; background: #ffffff !important; color: #000000 !important; }
-  :global(.editorial-main) { max-width: none !important; width: 100% !important; margin: 0 !important; padding: 0 !important; background: #ffffff !important; }
-  .finance-page--admin { display: block !important; gap: 0 !important; background: #ffffff !important; color: #000000 !important; }
-  .finance-page--admin > :not(.print-statement) { display: none !important; }
-  .print-statement { display: block !important; width: 100%; background: #ffffff; color: #000000; font-family: 'Noto Serif SC', 'Songti SC', 'SimSun', Georgia, serif; font-size: 9pt; line-height: 1.45; }
-  .ps-masthead { border-top: 2.2pt solid #000000; border-bottom: 1.2pt solid #000000; padding: 4pt 0 8pt; margin-bottom: 12pt; }
-  .ps-brand-banner { display: flex; align-items: center; justify-content: space-between; gap: 10pt; padding-bottom: 6pt; border-bottom: 0.6pt solid #000000; }
-  .ps-brand-badge { font-family: var(--font-sans); font-size: 7.5pt; font-weight: 600; letter-spacing: 0.04em; color: #111111; padding: 2pt 6pt; border: 0.6pt solid #000000; white-space: nowrap; }
-  .ps-masthead-top { padding-top: 7pt; display: flex; align-items: flex-end; justify-content: space-between; gap: 12pt; }
-  .ps-kicker { font-family: var(--font-sans); font-size: 8pt; font-weight: 600; letter-spacing: 0.08em; color: #222222; margin-bottom: 3pt; }
-  .ps-title { margin: 0; font-size: 16.5pt; font-weight: 700; line-height: 1.2; letter-spacing: 0.04em; color: #000000; }
-  .ps-doc-meta { text-align: right; font-size: 8pt; line-height: 1.55; color: #222222; white-space: nowrap; }
-  .ps-meta-strip { margin-top: 8pt; padding-top: 6pt; border-top: 0.6pt solid #000000; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8pt; font-size: 8pt; }
-  .ps-meta-item { display: flex; flex-direction: column; gap: 1.5pt; }
-  .ps-meta-label { font-family: var(--font-sans); font-size: 7.5pt; font-weight: 600; color: #444444; }
-  .ps-section { margin-bottom: 13pt; }
-  .ps-section-title { margin: 0 0 5pt; padding-left: 6pt; border-left: 2.2pt solid #000000; font-size: 10.5pt; font-weight: 700; line-height: 1.3; break-after: avoid; page-break-after: avoid; }
-  .ps-table { width: 100%; border-collapse: collapse; border-top: 1.2pt solid #000000; border-bottom: 1.2pt solid #000000; font-size: 8.2pt; }
-  .ps-table thead { display: table-header-group; }
-  .ps-table tfoot { display: table-row-group; }
-  .ps-table tr { break-inside: avoid; page-break-inside: avoid; }
-  .ps-table th, .ps-table td { padding: 4.5pt 5pt; border-bottom: 0.5pt solid #888888; border-left: 0.5pt solid #cccccc; border-right: 0.5pt solid #cccccc; color: #000000; vertical-align: top; text-align: left; }
-  .ps-table th:first-child, .ps-table td:first-child { border-left: none; }
-  .ps-table th:last-child, .ps-table td:last-child { border-right: none; }
-  .ps-table thead th { font-family: var(--font-sans); font-size: 7.8pt; font-weight: 700; background-color: #f4f4f4; border-bottom: 0.9pt solid #000000; white-space: nowrap; }
-  .ps-summary-table th, .ps-summary-table td { text-align: center; padding: 6pt 5pt; }
-  .ps-summary-table td.ps-num { text-align: right; }
-  .ps-total-row td { font-weight: 700; background-color: #f4f4f4; border-top: 0.9pt solid #000000; border-bottom: none; }
-  .ps-num { text-align: right !important; font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .ps-mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-  .ps-strong { font-weight: 700; }
-  .ps-center { text-align: center !important; }
-  .ps-audit-stamp { display: inline-block; padding: 1pt 5pt; border: 0.9pt solid #000000; font-family: var(--font-sans); font-size: 7.8pt; font-weight: 700; letter-spacing: 0.04em; }
-  .ps-equation-bar { margin-top: 4pt; padding: 4pt 6pt; border: 0.6pt solid #000000; display: flex; align-items: center; justify-content: space-between; gap: 8pt; flex-wrap: wrap; font-size: 7.6pt; color: #111111; }
-  .ps-col-idx { width: 24pt; text-align: center !important; }
-  .ps-col-cat, .ps-col-status, .ps-col-src { white-space: nowrap; }
-  .ps-col-time { width: 78pt; white-space: nowrap; }
-  .ps-col-no { width: 82pt; white-space: nowrap; font-size: 7.5pt; }
-  .ps-col-desc { word-break: break-word; }
-  .ps-counterparty { font-weight: 600; }
-  .ps-sep { margin: 0 3pt; color: #555555; }
-  .ps-empty { text-align: center !important; color: #444444; padding: 10pt 6pt !important; }
-  .ps-sign-section { margin-top: 16pt; break-inside: avoid; page-break-inside: avoid; }
-  .ps-sign-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10pt; }
-  .ps-sign-box { border: 0.8pt solid #000000; padding: 8pt 10pt; display: flex; flex-direction: column; gap: 4pt; }
-  .ps-sign-role { font-size: 10pt; font-weight: 700; color: #000000; }
-  .ps-sign-sub { font-family: var(--font-sans); font-size: 7.5pt; color: #444444; padding-bottom: 4pt; border-bottom: 0.5pt solid #888888; }
-  .ps-sign-line { padding-top: 4pt; min-height: 26pt; border-bottom: 0.6pt solid #000000; font-size: 8pt; color: #222222; }
-  .ps-sign-date { padding-top: 3pt; font-size: 7.8pt; color: #333333; text-align: right; }
-  .ps-footnote { margin-top: 8pt; padding-top: 5pt; border-top: 0.6pt solid #000000; font-size: 7.5pt; color: #333333; }
+.fin-context-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--tech-blue-border);
+  border-top: 2px solid var(--tech-blue);
+  background-color: var(--tech-blue-soft);
+}
+.fin-context-copy {
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+.fin-context-copy strong {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+.fin-error-frame {
+  width: 100%;
+}
+.load-error-req {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  word-break: break-all;
 }
 </style>

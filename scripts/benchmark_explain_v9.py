@@ -4,7 +4,7 @@
 scripts/benchmark_explain_v9.py
 MySQL 8.0 EXPLAIN FORMAT=JSON + EXPLAIN ANALYZE 基准对比脚本。
 
-针对 live MySQL `class_affairs_db` 对 21 条核心查询（19 条 v9.0 历史基线变体 + Q13/Q14）执行
+针对 live MySQL `class_affairs_db` 对 23 条核心查询（19 条 v9.0 历史基线变体 + Q13/Q14 + v12 Q22/Q23）执行
 `EXPLAIN FORMAT=JSON` 与 `EXPLAIN ANALYZE`，同时在当前扩容库上对 `v_mentor_mentee_overview`
 （`LATERAL + NO_BNL`）、`Q10`（`STRAIGHT_JOIN`）等结构性优化执行同库 A/B 实测对比，
 输出对比表与全表扫描/慢查询检测，并支持 `--output <path>` 导出 `.md` 或 `.json` 报告。
@@ -43,7 +43,7 @@ if str(PROJECT_ROOT) not in sys.path:
 DEFAULT_BASELINE_PATH = os.environ.get("BENCHMARK_BASELINE_PATH", "")
 HISTORICAL_BASELINE_VERSION = "v9.0"
 HISTORICAL_BASELINE_ROWS = 4014
-CURRENT_DATASET_VERSION = "v11.0"
+CURRENT_DATASET_VERSION = "v12.0"
 BUILTIN_BASELINE_LABEL = (
     f"builtin-{HISTORICAL_BASELINE_VERSION}-baseline ({HISTORICAL_BASELINE_ROWS:,} rows)"
 )
@@ -57,6 +57,7 @@ _ACCESS_TYPE_SEVERITY: Dict[str, int] = {
     "unique_subquery": 55,
     "ref_or_null": 50,
     "ref": 40,
+    "fulltext": 35,
     "eq_ref": 30,
     "const": 20,
     "system": 10,
@@ -516,6 +517,32 @@ NEW_V9_QUERIES: List[Dict[str, str]] = [
         "id": "Q14",
         "title": "fn_student_attendance_rate(7) scalar function benchmark",
         "sql": "SELECT fn_student_attendance_rate(7)",
+    },
+    {
+        "id": "Q22",
+        "title": "activity FULLTEXT ngram Chinese inverted-index search (ft_activity_search)",
+        "sql": (
+            "SELECT activity_id, class_id, title, activity_status, start_time "
+            "FROM activity "
+            "WHERE class_id = 1 "
+            "AND MATCH(title, subtitle, location, description) AGAINST('算法' IN BOOLEAN MODE)"
+        ),
+    },
+    {
+        "id": "Q23",
+        "title": "fund_transaction.trans_ym STORED generated-column covering index monthly rollup",
+        "sql": (
+            "SELECT "
+            "CASE WHEN GROUPING(ft.trans_ym) = 1 THEN '累计总计' ELSE ft.trans_ym END AS month_key, "
+            "GROUPING(ft.trans_ym) AS is_grand_total, "
+            "COUNT(*) AS trans_count, "
+            "ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE 0 END), 0), 2) AS income_total, "
+            "ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'EXPENSE' THEN ft.amount ELSE 0 END), 0), 2) AS expense_total, "
+            "ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE -ft.amount END), 0), 2) AS net_cashflow "
+            "FROM fund_transaction ft "
+            "WHERE ft.account_id = 1 "
+            "GROUP BY ft.trans_ym WITH ROLLUP"
+        ),
     },
 ]
 
@@ -1177,7 +1204,7 @@ def render_markdown_report(
         growth_ratio = live_rows / HISTORICAL_BASELINE_ROWS
         scale_summary = (
             f"历史基线 **{HISTORICAL_BASELINE_VERSION}** (`{HISTORICAL_BASELINE_ROWS:,}` 行) → "
-            f"当前 **{CURRENT_DATASET_VERSION}** (`{total_rows_str}` 行 / `{db_info.get('table_count', 24)}` 张基表，"
+            f"当前 **{CURRENT_DATASET_VERSION}** (`{total_rows_str}` 行 / `{db_info.get('table_count', 26)}` 张基表，"
             f"**规模增长 +{growth_pct:.1f}% / {growth_ratio:.2f}x**)"
         )
         growth_ratio_phrase = f"数据规模扩大至 {growth_ratio:.2f} 倍"
@@ -1206,9 +1233,9 @@ def render_markdown_report(
         f"- **Baseline Source**: `{baseline_source}`",
         f"- **Execution Summary**: `{len(rows)}` 条核心查询全部执行完毕（`{err_cnt}` 报错，中位耗时 `{med_lat_str}`，最大耗时 `{max_lat_str}`）",
         "",
-        f"> **口径说明**：下表 `Before ({HISTORICAL_BASELINE_VERSION})` 为扩容前 `{HISTORICAL_BASELINE_ROWS:,}` 行历史基线实测，`After ({CURRENT_DATASET_VERSION})` 为当前 `{total_rows_str}` 行扩容库实测（{growth_ratio_phrase}）。因单班活动、必读通知、评优选票及 CDC 审计流水同比大幅放大，涉及范围聚合/反连接的查询（如 `Q01`、`Q03`、`Q10b`、`Q11`、`Q12b`）绝对耗时随扫描行数线性微增属正常现象，且全部 21 条查询仍保持在低毫秒/亚毫秒级响应；**排除数据量干扰的同库结构性优化提速见第 2 部分 A/B 实测**。",
+        f"> **口径说明**：下表 `Before ({HISTORICAL_BASELINE_VERSION})` 为扩容前 `{HISTORICAL_BASELINE_ROWS:,}` 行历史基线实测，`After ({CURRENT_DATASET_VERSION})` 为当前 `{total_rows_str}` 行扩容库实测（{growth_ratio_phrase}）。因单班活动、必读通知、评优选票及 CDC 审计流水同比大幅放大，涉及范围聚合/反连接的查询（如 `Q01`、`Q03`、`Q10b`、`Q11`、`Q12b`）绝对耗时随扫描行数线性微增属正常现象，且全部 {len(rows)} 条查询仍保持在低毫秒/亚毫秒级响应；**排除数据量干扰的同库结构性优化提速见第 2 部分 A/B 实测**。",
         "",
-        f"## 1. 21 条核心查询基准对比（{HISTORICAL_BASELINE_VERSION} `{HISTORICAL_BASELINE_ROWS:,}` 行 → {CURRENT_DATASET_VERSION} `{total_rows_str}` 行）",
+        f"## 1. {len(rows)} 条核心查询基准对比（{HISTORICAL_BASELINE_VERSION} `{HISTORICAL_BASELINE_ROWS:,}` 行 → {CURRENT_DATASET_VERSION} `{total_rows_str}` 行）",
         "",
         "| ID | Before `access_type` | After `access_type` | Before `key` | After `key` | Rows (B → A) | Filesort (B → A) | Latency ms (B → A) | Delta |",
         "|---|---|---|---|---|---:|:---:|---:|---:|",
@@ -1297,7 +1324,7 @@ def render_markdown_report(
                 "高频视图 `v_mentor_mentee_overview`（`Q13`）已通过 `LATERAL + JOIN_ORDER(s, ci) + NO_BNL(ci)` 实现 **0 全表扫描**"
             )
             md_lines.append(
-                "- **说明**：" + "；".join(parts) + "。全库核心大业务表（考勤、通知已读、评优选票、班费流水、CDC 审计等）无异常全表扫描，且全部 21 条查询保持 `< 5 ms`（无任何 `>= 10 ms` 慢查询）。"
+                "- **说明**：" + "；".join(parts) + f"。全库核心大业务表（考勤、通知已读、评优选票、班费流水、CDC 审计等）无异常全表扫描，且全部 {len(rows)} 条查询保持 `< 5 ms`（无任何 `>= 10 ms` 慢查询）。"
             )
     else:
         md_lines.extend(
@@ -1305,7 +1332,7 @@ def render_markdown_report(
                 "",
                 f"## {sec_no}. 健康度总结（Health Summary）",
                 "",
-                "- 全部 21 条核心查询 0 报错执行通过，全部保持 `< 10 ms` 低延迟，无异常全表扫描。",
+                f"- 全部 {len(rows)} 条核心查询 0 报错执行通过，全部保持 `< 10 ms` 低延迟，无异常全表扫描。",
             ]
         )
 

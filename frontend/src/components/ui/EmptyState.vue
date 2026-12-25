@@ -1,8 +1,15 @@
 <script setup>
-defineProps({
+import { computed } from 'vue'
+
+const props = defineProps({
   title: { type: String, default: '暂无记录' },
   description: { type: String, default: '' },
   code: { type: String, default: '' },
+  tone: {
+    type: String,
+    default: 'auto',
+    validator: (val) => ['auto', 'default', 'error'].includes(val),
+  },
   variant: {
     type: String,
     default: 'frame',
@@ -11,14 +18,25 @@ defineProps({
   compact: { type: Boolean, default: false },
   bordered: { type: Boolean, default: false },
 })
+
+const isErrorTone = computed(() => {
+  if (props.tone === 'error') return true
+  if (props.tone === 'default') return false
+  const normalizedCode = String(props.code || '').trim().toUpperCase()
+  return /^(REQ\b|HTTP\b|ERR\b|TIMEOUT\b|NETWORK\b|[45]\d{2}\b)/.test(normalizedCode)
+})
 </script>
 
 <template>
   <div
     class="empty-state"
-    :class="{ 'is-compact': compact, 'is-bordered': bordered }"
-    role="status"
-    aria-live="polite"
+    :class="{
+      'is-compact': compact,
+      'is-bordered': bordered,
+      'is-error': isErrorTone,
+    }"
+    :role="isErrorTone ? 'alert' : 'status'"
+    :aria-live="isErrorTone ? 'assertive' : 'polite'"
   >
     <span class="empty-state__corners" aria-hidden="true">
       <i class="empty-state__corner is-tl" />
@@ -96,13 +114,13 @@ defineProps({
   border-radius: var(--radius-none);
   color: var(--ink-secondary);
   background: radial-gradient(
-    ellipse 72% 62% at 50% 34%,
-    rgba(255, 255, 255, 0.88) 0%,
-    rgba(248, 244, 236, 0.34) 48%,
-    rgba(239, 241, 244, 0) 100%
+    ellipse 74% 64% at 50% 30%,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(248, 244, 236, 0.42) 48%,
+    rgba(246, 247, 248, 0) 100%
   );
   isolation: isolate;
-  animation: emptyStateReveal 260ms var(--ease-out-quart) both;
+  animation: emptyStateReveal 260ms var(--ease-editorial) both;
 }
 
 .empty-state::before {
@@ -110,13 +128,13 @@ defineProps({
   position: absolute;
   top: 0;
   left: 50%;
-  width: 28px;
+  width: 32px;
   height: 1px;
   transform: translateX(-50%);
   background: linear-gradient(
     90deg,
     rgba(138, 106, 47, 0) 0%,
-    rgba(138, 106, 47, 0.55) 50%,
+    rgba(138, 106, 47, 0.6) 50%,
     rgba(138, 106, 47, 0) 100%
   );
   pointer-events: none;
@@ -124,18 +142,46 @@ defineProps({
 
 .empty-state.is-compact {
   gap: 10px;
-  padding: 28px 18px;
+  padding: 26px 18px;
+}
+
+.empty-state.is-error {
+  gap: 16px;
+}
+
+.empty-state.is-error::before {
+  width: 44px;
+  background: linear-gradient(
+    90deg,
+    rgba(122, 12, 53, 0) 0%,
+    rgba(122, 12, 53, 0.56) 50%,
+    rgba(122, 12, 53, 0) 100%
+  );
+}
+
+.empty-state.is-error .empty-state__corner {
+  border-color: rgba(122, 12, 53, 0.34);
+}
+
+.empty-state.is-error .empty-state__mark {
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--accent-soft) 100%);
+}
+
+.empty-state.is-error .empty-state__svg-accent {
+  fill: var(--accent);
 }
 
 .empty-state.is-bordered {
   background-color: var(--surface-card);
   background-image: radial-gradient(
-    ellipse 74% 64% at 50% 20%,
-    rgba(248, 244, 236, 0.68) 0%,
+    ellipse 76% 62% at 50% 18%,
+    rgba(248, 244, 236, 0.6) 0%,
     rgba(255, 255, 255, 0) 68%
   );
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-inset-top), var(--shadow-sm);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
 }
 
 .empty-state__corners {
@@ -154,7 +200,7 @@ defineProps({
   display: block;
   width: 10px;
   height: 10px;
-  border-color: rgba(138, 106, 47, 0.38);
+  border-color: rgba(138, 106, 47, 0.44);
   border-style: solid;
   border-width: 0;
 }
@@ -201,12 +247,12 @@ defineProps({
   width: 52px;
   height: 52px;
   padding: 10px;
-  background: linear-gradient(180deg, #FFFFFF 0%, var(--bg-subtle) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--bg-subtle) 100%);
   border: 1px solid var(--border-default);
   box-shadow:
     var(--shadow-inset-top),
     0 2px 6px rgba(20, 28, 38, 0.045);
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   flex-shrink: 0;
 }
 
@@ -214,7 +260,7 @@ defineProps({
   content: '';
   position: absolute;
   inset: 3px;
-  border: 1px solid rgba(20, 28, 38, 0.055);
+  border: 1px solid var(--border-subtle);
   pointer-events: none;
 }
 
@@ -240,23 +286,26 @@ defineProps({
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   width: 100%;
   min-width: 0;
-  max-width: 40ch;
+  max-width: 46ch;
 }
 
 .empty-state__code {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
+  max-width: 100%;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: 0.1em;
+  line-height: 1.35;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
   color: var(--brass);
 }
 
@@ -266,7 +315,22 @@ defineProps({
   display: block;
   width: 12px;
   height: 1px;
+  flex-shrink: 0;
   background-color: var(--brass-border);
+}
+
+.empty-state.is-error .empty-state__code {
+  padding: 3px 10px;
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-ink);
+  letter-spacing: 0.05em;
+  user-select: all;
+}
+
+.empty-state.is-error .empty-state__code::before,
+.empty-state.is-error .empty-state__code::after {
+  display: none;
 }
 
 .empty-state__title {
@@ -286,10 +350,26 @@ defineProps({
 
 .empty-state__desc {
   margin: 0;
+  width: 100%;
   font-size: 13.5px;
-  line-height: 1.58;
+  line-height: 1.64;
   text-wrap: pretty;
   color: var(--ink-secondary);
+}
+
+.empty-state__desc :deep(.load-error-req) {
+  display: inline-block;
+  margin-top: 10px;
+  padding: 4px 10px;
+  max-width: 100%;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  letter-spacing: 0.02em;
+  word-break: break-all;
+  user-select: all;
 }
 
 .empty-state.is-compact .empty-state__desc {
@@ -299,18 +379,29 @@ defineProps({
 .empty-state__action {
   position: relative;
   z-index: 1;
-  margin-top: 6px;
+  margin-top: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.empty-state.is-error .empty-state__action {
+  margin-top: 4px;
+  padding-top: 14px;
+  min-width: 184px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.empty-state:not(.is-compact) .empty-state__action :deep(.ed-btn) {
+  min-width: 116px;
 }
 
 @keyframes emptyStateReveal {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0);
+    transform: translate3d(0, 5px, 0);
   }
   to {
     opacity: 1;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台
+# 深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台 (v12.0.0)
 # macOS / Linux / WSL 跨平台一键启动脚本 (严格 LF 行尾)
 #
 # 用法:
@@ -79,8 +79,8 @@ log_err()  { printf "      ${C_RED}[FAIL]${C_RESET} %s\n" "$1" >&2; }
 print_banner() {
     printf "${C_CYAN}============================================================================${C_RESET}\n"
     printf "${C_BOLD}  深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台${C_RESET}\n"
-    printf "  SZU School of AI x BDSC · IEEE Honors Class Affairs Platform (v11.0)\n"
-    printf "  MySQL 8.0 InnoDB (24 Tables / 5 Views / 15 Triggers / 5 Procs / 3 Funcs)\n"
+    printf "  SZU School of AI x BDSC · IEEE Honors Class Affairs Platform (v12.0.0)\n"
+    printf "  MySQL 8.0 InnoDB · 26 表 / 23,689 行 / 27 复合 + 5 全文索引 / 848 CDC 链\n"
     printf "${C_CYAN}============================================================================${C_RESET}\n\n"
 }
 
@@ -125,21 +125,55 @@ print_access_summary() {
     local listen_host="$2"
     local listen_port="$3"
     printf "\n${C_GREEN}============================================================================${C_RESET}\n"
-    printf "${C_BOLD}  服务访问入口与 4 类演示账号速查（统一初始测试密码：123456）${C_RESET}\n"
+    printf "${C_BOLD}  v12.0.0 服务访问入口与 4 类演示账号速查（统一初始测试密码：123456）${C_RESET}\n"
+    printf "  数据底座：26 表 / 23,689 行 / 27 复合 + 5 全文索引 / 848 CDC 链\n"
     printf "----------------------------------------------------------------------------\n"
     printf "  平台首页       : ${C_CYAN}%s${C_RESET}\n" "$access_url"
     printf "  Swagger 文档   : ${C_CYAN}%s/docs${C_RESET}\n" "$access_url"
-    printf "  健康自检接口   : ${C_CYAN}%s/api/health${C_RESET}\n" "$access_url"
+    printf "  就绪探针接口   : ${C_CYAN}%s/api/health/ready${C_RESET}\n" "$access_url"
+    printf "  存活自检接口   : ${C_CYAN}%s/api/health${C_RESET}\n" "$access_url"
     if [[ "$listen_host" == "0.0.0.0" || "$listen_host" == "::" ]]; then
         printf "  监听地址       : %s:%s（已对局域网开放）\n" "$listen_host" "$listen_port"
     fi
     printf "----------------------------------------------------------------------------\n"
     printf "  [1] 普通学生         : 2024150065  (许明川 · 2024级学生)             / 123456\n"
-    printf "  [2] 班委干部         : 2024401016  (顾景行 · 2024级班长)           / 123456\n"
-    printf "                         2025681126  (林书瑶 · 2025级班长)           / 123456\n"
-    printf "  [3] 专职辅导员       : T2024001    (陆承安 · 跨三届统筹)     / 123456\n"
+    printf "  [2] 班委干部         : 2024401016  (顾景行 · 2024级班长)             / 123456\n"
+    printf "                         2025681126  (林书瑶 · 2025级班长)             / 123456\n"
+    printf "  [3] 专职辅导员       : T2024001    (陆承安 · 跨三届统筹)             / 123456\n"
     printf "  [4] 学业导师         : T2024007    (程砚秋 · 跨三届指导学生视图)     / 123456\n"
     printf "${C_GREEN}============================================================================${C_RESET}\n\n"
+}
+
+probe_service_ready() {
+    local py="$1"
+    local ready_url="$2"
+    local health_url="$3"
+    "$py" - "$ready_url" "$health_url" <<'PYEOF'
+import json
+import sys
+import urllib.request
+
+ready_url, health_url = sys.argv[1], sys.argv[2]
+
+try:
+    with urllib.request.urlopen(ready_url, timeout=2) as resp:
+        if resp.status == 200:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if data.get("status") == "ready":
+                sys.exit(0)
+except Exception:
+    pass
+
+try:
+    with urllib.request.urlopen(health_url, timeout=2) as resp:
+        body = resp.read().decode("utf-8", errors="ignore")
+        if resp.status == 200 and "mysql_online" in body:
+            sys.exit(0)
+except Exception:
+    pass
+
+sys.exit(1)
+PYEOF
 }
 
 open_browser_if_possible() {
@@ -261,6 +295,7 @@ if [[ "$DISPLAY_HOST" == "0.0.0.0" || "$DISPLAY_HOST" == "::" ]]; then
     DISPLAY_HOST="127.0.0.1"
 fi
 ACCESS_URL="http://${DISPLAY_HOST}:${APP_PORT}"
+READY_URL="${ACCESS_URL}/api/health/ready"
 HEALTH_URL="${ACCESS_URL}/api/health"
 printf "\n"
 
@@ -313,13 +348,13 @@ try:
         )
         tables = int(cur.fetchone()[0] or 0)
         students = 0
-        if tables >= 24:
+        if tables >= 26:
             try:
                 cur.execute(f"SELECT COUNT(*) FROM `{db_name}`.`student`")
                 students = int(cur.fetchone()[0] or 0)
             except Exception:
                 students = 0
-        if tables >= 24 and students > 0:
+        if tables >= 26 and students > 0:
             print(f"OK_READY|{host}|{port}|{user}|{db_name}|{tables}|{students}")
         else:
             print(f"NEED_INIT|{host}|{port}|{user}|{db_name}|{tables}|{students}")
@@ -355,9 +390,9 @@ if [[ "$INIT_DB" -eq 1 ]]; then
     log_ok "数据库 '$DB_NAME' 强制初始化完成。"
 elif [[ "$DB_STATE" == "NEED_INIT" ]]; then
     if [[ "$SKIP_DB_INIT" -eq 1 ]]; then
-        log_warn "数据库 '$DB_NAME' 尚未完整初始化（当前表数：$DB_TABLES），因指定 --skip-db-init 已跳过自动建库。"
+        log_warn "数据库 '$DB_NAME' 尚未完整初始化（当前表数：$DB_TABLES，v12.0.0 标准 26 表），因指定 --skip-db-init 已跳过自动建库。"
     else
-        log_info "检测到数据库 '$DB_NAME' 尚未建库或为空（当前表数：$DB_TABLES），自动执行纯 Python 建库导入..."
+        log_info "检测到数据库 '$DB_NAME' 尚未建库或未升级至 26 表（当前表数：$DB_TABLES），自动执行纯 Python 建库导入..."
         if [[ ! -f "$INIT_SCRIPT" ]]; then
             log_err "未找到初始化脚本：$INIT_SCRIPT，请手动导入 database/01~03 SQL 文件。"
             exit 1
@@ -404,23 +439,12 @@ fi
 printf "\n"
 
 # ------------------------------------------------------------------------------
-# Step 5: 启动 FastAPI Uvicorn 服务
+# Step 5: 启动 FastAPI Uvicorn 服务并优先通过 /api/health/ready 探活
 # ------------------------------------------------------------------------------
-log_step "5/5" "启动 FastAPI + Vue 3 SPA 全栈服务 ($ACCESS_URL)..."
+log_step "5/5" "启动 FastAPI + Vue 3 SPA 全栈服务 v12.0.0 ($ACCESS_URL)..."
 
-if "$PYTHON_BIN" - "$HEALTH_URL" <<'PYEOF'
-import sys
-import urllib.request
-
-try:
-    with urllib.request.urlopen(sys.argv[1], timeout=2) as resp:
-        body = resp.read().decode("utf-8", errors="ignore")
-        sys.exit(0 if (resp.status == 200 and "mysql_online" in body) else 1)
-except Exception:
-    sys.exit(1)
-PYEOF
-then
-    log_ok "检测到服务已在 $ACCESS_URL 运行，无需重复启动！"
+if probe_service_ready "$PYTHON_BIN" "$READY_URL" "$HEALTH_URL"; then
+    log_ok "检测到服务已在 $ACCESS_URL 就绪运行（探针 /api/health/ready 或 /api/health 响应正常），无需重复启动！"
     print_access_summary "$ACCESS_URL" "$APP_HOST" "$APP_PORT"
     if [[ "$NO_BROWSER" -eq 0 ]]; then
         open_browser_if_possible "$ACCESS_URL"
@@ -435,17 +459,7 @@ printf "\n"
 if [[ "$NO_BROWSER" -eq 0 ]]; then
     (
         for _ in $(seq 1 35); do
-            if "$PYTHON_BIN" - "$HEALTH_URL" <<'PYEOF'
-import sys
-import urllib.request
-
-try:
-    with urllib.request.urlopen(sys.argv[1], timeout=1.5) as resp:
-        sys.exit(0 if resp.status == 200 else 1)
-except Exception:
-    sys.exit(1)
-PYEOF
-            then
+            if probe_service_ready "$PYTHON_BIN" "$READY_URL" "$HEALTH_URL"; then
                 open_browser_if_possible "$ACCESS_URL"
                 exit 0
             fi

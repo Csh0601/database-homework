@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 《深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台》
-数据库全链路完整性、三届阳光账本对账、零敏感词扫描与 15 项触发器/存储过程沙盒验证套件
+v12.0 数据库全链路完整性、三届阳光账本对账、零敏感词扫描与 18 项触发器/存储过程沙盒验证套件
 文件位置：database/verify_db_integrity.py
 支持环境变量（显式环境变量优先，其次读取可选 backend/.env，本地零配置开箱即用）：
   DB_HOST / DB_PORT / DB_USER / DB_PASSWORD / DB_NAME
@@ -176,7 +176,7 @@ def discover_mysql_bin(cfg: Dict[str, Any]) -> Optional[str]:
 
 DB_CONFIG = load_db_config()
 
-EXPECTED_24_TABLES: List[str] = [
+EXPECTED_26_TABLES: List[str] = [
     "class_info",
     "student",
     "teacher",
@@ -184,6 +184,7 @@ EXPECTED_24_TABLES: List[str] = [
     "activity_category",
     "activity",
     "activity_registration",
+    "activity_waitlist",
     "checkin_session",
     "checkin_record",
     "activity_summary",
@@ -200,6 +201,7 @@ EXPECTED_24_TABLES: List[str] = [
     "award_candidate",
     "award_vote",
     "class_announcement",
+    "mentor_consultation",
     "sys_audit_change_log",
 ]
 
@@ -211,29 +213,66 @@ EXPECTED_5_VIEWS: List[str] = [
     "v_mentor_mentee_overview",
 ]
 
-EXPECTED_12_INDEXES = {
+EXPECTED_27_INDEXES = {
+    "idx_act_reg_act_status_stu",
+    "idx_act_reg_stu_status_act",
     "idx_activity_class_status_time",
     "idx_activity_status_endtime",
+    "idx_announce_class_feat_pub",
+    "idx_award_poll_class_status",
+    "idx_award_poll_status_endtime",
     "idx_award_vote_voter_cand",
     "idx_cdc_table_time",
+    "idx_chkrec_sess_status_stu",
+    "idx_chkrec_stu_status_sess",
+    "idx_consult_mentor_status_time",
+    "idx_consult_stu_time",
     "idx_expense_claim_bgt_status",
     "idx_expense_claim_status_created",
     "idx_fee_payment_batch_status",
+    "idx_feepay_stu_status_batch",
     "idx_fund_trans_acc_time_type",
+    "idx_fund_trans_acc_ym_type_amt",
+    "idx_leave_status_created",
     "idx_leave_stu_status_act",
     "idx_notice_class_pin_level_pub",
+    "idx_session_act_status_until",
     "idx_student_class_points_status",
     "idx_student_mentor_status_class_pts",
+    "idx_waitlist_act_status_join",
+    "idx_waitlist_stu_status",
 }
 
-EXPECTED_15_TRIGGERS = {
+EXPECTED_5_FULLTEXT_INDEXES = {
+    ("activity", "ft_activity_search"),
+    ("class_announcement", "ft_announce_search"),
+    ("expense_claim", "ft_claim_search"),
+    ("leave_request", "ft_leave_search"),
+    ("notice", "ft_notice_search"),
+}
+
+EXPECTED_4_GENERATED_COLS = {
+    ("activity", "remaining_slots"): "VIRTUAL GENERATED",
+    ("fund_budget", "remaining_amount"): "VIRTUAL GENERATED",
+    ("fund_transaction", "trans_ym"): "STORED GENERATED",
+    ("leave_request", "leave_hours"): "VIRTUAL GENERATED",
+}
+
+EXPECTED_23_TRIGGERS = {
     "trg_before_activity_reg_insert",
     "trg_after_activity_reg_insert",
     "trg_before_activity_reg_update",
     "trg_after_activity_reg_update",
+    "trg_after_activity_reg_delete",
+    "trg_before_activity_waitlist_insert",
+    "trg_before_activity_waitlist_update",
     "trg_before_activity_delete",
+    "trg_before_fund_budget_update",
     "trg_before_expense_claim_approve",
     "trg_after_expense_claim_approve",
+    "trg_before_leave_request_update",
+    "trg_before_mentor_consult_insert",
+    "trg_before_mentor_consult_update",
     "trg_before_award_vote_insert",
     "trg_after_award_vote_insert",
     "trg_before_fund_trans_update",
@@ -242,14 +281,18 @@ EXPECTED_15_TRIGGERS = {
     "trg_cdc_after_claim_update",
     "trg_cdc_after_leave_update",
     "trg_cdc_after_candidate_update",
+    "trg_cdc_after_consult_update",
 }
 
-EXPECTED_5_PROCS = {
+EXPECTED_8_PROCS = {
     "sp_register_activity_safe",
     "sp_settle_activity_attendance",
     "sp_confirm_fee_payment",
     "sp_student_engagement_ranking",
     "sp_auto_close_expired_activities",
+    "sp_promote_waitlist_safe",
+    "sp_report_back_leave_safe",
+    "sp_cancel_consultation_safe",
 }
 
 EXPECTED_3_FUNCS = {
@@ -258,7 +301,8 @@ EXPECTED_3_FUNCS = {
     "fn_student_attendance_rate",
 }
 
-MIN_TOTAL_ROWS = 22000
+MIN_TOTAL_ROWS = 23000
+EXPECTED_SEED_CDC_ROWS = 848
 
 # 使用 Unicode 转义声明 8 类违禁敏感词与遗留虚构词，保证源码自身零字面残留
 FORBIDDEN_GHOST_TOKENS: Tuple[str, ...] = (
@@ -321,10 +365,10 @@ def import_sql_files() -> None:
 
 
 def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
-    """校验 24 表(>=22,000行)、5 视图、12 复合索引、15 触发器、5 存储过程、3 存储函数、1 定时事件、46 外键与 3 RBAC 角色"""
+    """校验 26 表(>=23,000行)、5 视图、27 复合索引、5 FULLTEXT、4 生成列、23 触发器、8 存储过程、3 存储函数、1 定时事件、51 外键与 3 RBAC 角色"""
     schema_name = DB_CONFIG["database"]
     print("\n" + "=" * 78)
-    print("【阶段 2】24 表行数、46 外键零悬空与内核编程对象全景核验")
+    print("【阶段 2】26 表行数、51 外键零悬空与 v12.0 内核编程对象全景核验")
     print("=" * 78)
     row_counts = {}
     with conn.cursor() as cur:
@@ -337,13 +381,13 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
             (schema_name,),
         )
         actual_tables = {r["table_name"].lower() for r in cur.fetchall()}
-        missing = set(EXPECTED_24_TABLES) - actual_tables
-        extra = actual_tables - set(EXPECTED_24_TABLES)
-        assert not missing and not extra, f"24 张物理表集合不匹配! 缺失={missing}, 多余={extra}"
-        assert len(actual_tables) == 24, f"物理表数量应为 24，实际为 {len(actual_tables)}"
+        missing = set(EXPECTED_26_TABLES) - actual_tables
+        extra = actual_tables - set(EXPECTED_26_TABLES)
+        assert not missing and not extra, f"26 张物理表集合不匹配! 缺失={missing}, 多余={extra}"
+        assert len(actual_tables) == 26, f"物理表数量应为 26，实际为 {len(actual_tables)}"
 
         total_rows = 0
-        for idx, tname in enumerate(EXPECTED_24_TABLES, start=1):
+        for idx, tname in enumerate(EXPECTED_26_TABLES, start=1):
             cur.execute(f"SELECT COUNT(*) AS cnt FROM `{tname}`")
             cnt = cur.fetchone()["cnt"]
             assert cnt > 0, f"物理表 {tname} 不允许为空！"
@@ -351,7 +395,7 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
             total_rows += cnt
             print(f"  {idx:02d}. {tname:<24} : {cnt:>5} 行")
         assert total_rows >= MIN_TOTAL_ROWS, f"全库总行数应 >= {MIN_TOTAL_ROWS:,} 行，实际为 {total_rows:,} 行"
-        print(f"  --> 24 张物理表总计数据量: {total_rows:,} 行（全部非空，满足 >= {MIN_TOTAL_ROWS:,} 行规模契约）")
+        print(f"  --> 26 张物理表总计数据量: {total_rows:,} 行（全部非空，满足 >= {MIN_TOTAL_ROWS:,} 行规模契约）")
 
         # 2. 核验 5 个显式列名视图（含 v_mentor_mentee_overview 显式列与 171 行 × 3 届覆盖）
         cur.execute(
@@ -405,7 +449,7 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
         )
         print("  [VIEW] v_mentor_mentee_overview 显式 21 列（零敏感学业词）且覆盖 3 届 171 名学子！")
 
-        # 3. 核验 12 个复合索引（含 v9 新增 4 个复合/覆盖索引）
+        # 3. 核验 27 个复合索引、5 个 FULLTEXT ngram 倒排索引与 4 个 MySQL 8.0 生成列
         cur.execute(
             """
             SELECT INDEX_NAME AS index_name, COUNT(*) AS col_cnt
@@ -419,14 +463,52 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
         )
         idx_rows = cur.fetchall()
         idx_names = [r["index_name"] for r in idx_rows]
-        assert len(idx_names) == 12, f"预期 12 个复合索引，实际 {len(idx_names)}: {idx_names}"
-        assert set(idx_names) == EXPECTED_12_INDEXES, f"复合索引集合不匹配: {set(idx_names) ^ EXPECTED_12_INDEXES}"
-        assert "idx_activity_status_endtime" in idx_names, "缺失复合索引 idx_activity_status_endtime！"
+        assert len(idx_names) == 27, f"预期 27 个复合索引，实际 {len(idx_names)}: {idx_names}"
+        assert set(idx_names) == EXPECTED_27_INDEXES, f"复合索引集合不匹配: {set(idx_names) ^ EXPECTED_27_INDEXES}"
         for ir in idx_rows:
             assert ir["col_cnt"] >= 2, f"复合索引 {ir['index_name']} 列数不足 2 列: {ir['col_cnt']}"
-        print(f"  [INDEX] 12 个复合索引核验通过: {', '.join(idx_names)}")
+        print(f"  [INDEX] 27 个复合索引核验通过（含 idx_act_reg_act_status_stu / idx_chkrec_sess_status_stu / idx_fund_trans_acc_ym_type_amt 等）")
 
-        # 4. 核验 15 个触发器（含 trg_before_activity_delete 与 4 大 CDC 触发器）
+        cur.execute(
+            """
+            SELECT DISTINCT TABLE_NAME AS table_name, INDEX_NAME AS index_name
+            FROM information_schema.statistics
+            WHERE table_schema = %s
+              AND index_type = 'FULLTEXT'
+            ORDER BY INDEX_NAME
+            """,
+            (schema_name,),
+        )
+        ft_pairs = {(r["table_name"].lower(), r["index_name"]) for r in cur.fetchall()}
+        assert len(ft_pairs) == 5, f"预期 5 个 FULLTEXT 倒排索引，实际 {len(ft_pairs)}: {ft_pairs}"
+        assert ft_pairs == EXPECTED_5_FULLTEXT_INDEXES, f"FULLTEXT 索引集合不匹配: {ft_pairs ^ EXPECTED_5_FULLTEXT_INDEXES}"
+        print(
+            "  [FULLTEXT] 5 个 ngram 中文全文倒排索引核验通过: "
+            + ", ".join(f"{t}.{i}" for t, i in sorted(ft_pairs))
+        )
+
+        cur.execute(
+            """
+            SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, EXTRA AS extra
+            FROM information_schema.columns
+            WHERE table_schema = %s
+              AND (EXTRA LIKE '%%VIRTUAL GENERATED%%' OR EXTRA LIKE '%%STORED GENERATED%%')
+            ORDER BY TABLE_NAME, COLUMN_NAME
+            """,
+            (schema_name,),
+        )
+        gen_rows = cur.fetchall()
+        actual_gen_cols = {(r["table_name"].lower(), r["column_name"].lower()): r["extra"] for r in gen_rows}
+        assert len(actual_gen_cols) == 4, f"预期 4 个生成列，实际 {len(actual_gen_cols)}: {actual_gen_cols}"
+        assert actual_gen_cols == EXPECTED_4_GENERATED_COLS, (
+            f"生成列定义不匹配: actual={actual_gen_cols}, expected={EXPECTED_4_GENERATED_COLS}"
+        )
+        print(
+            "  [GENCOL] 4 个 MySQL 8.0 生成列核验通过: "
+            + ", ".join(f"{t}.{c}({e.split()[0]})" for (t, c), e in sorted(actual_gen_cols.items()))
+        )
+
+        # 4. 核验 23 个触发器（含 v12 候补/导师/请假状态机与 5 大 CDC 触发器）
         cur.execute(
             """
             SELECT TRIGGER_NAME AS trigger_name
@@ -437,12 +519,11 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
             (schema_name,),
         )
         trg_names = [r["trigger_name"] for r in cur.fetchall()]
-        assert len(trg_names) == 15, f"预期 15 个触发器，实际 {len(trg_names)}: {trg_names}"
-        assert set(trg_names) == EXPECTED_15_TRIGGERS, f"触发器集合不匹配: {set(trg_names) ^ EXPECTED_15_TRIGGERS}"
-        assert "trg_before_activity_delete" in trg_names, "缺失活动归档保护触发器 trg_before_activity_delete！"
-        print(f"  [TRIGGER] 共 15 个触发器就位: {', '.join(trg_names)}")
+        assert len(trg_names) == 23, f"预期 23 个触发器，实际 {len(trg_names)}: {trg_names}"
+        assert set(trg_names) == EXPECTED_23_TRIGGERS, f"触发器集合不匹配: {set(trg_names) ^ EXPECTED_23_TRIGGERS}"
+        print(f"  [TRIGGER] 共 23 个触发器就位（含 5 大 CDC 审计触发器与候补/导师/请假状态机守卫）")
 
-        # 5. 核验 5 个存储过程（含 sp_auto_close_expired_activities）
+        # 5. 核验 8 个存储过程（含 sp_promote_waitlist_safe / sp_report_back_leave_safe / sp_cancel_consultation_safe）
         cur.execute(
             """
             SELECT ROUTINE_NAME AS routine_name
@@ -454,10 +535,9 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
             (schema_name,),
         )
         proc_names = [r["routine_name"] for r in cur.fetchall()]
-        assert len(proc_names) == 5, f"预期 5 个存储过程，实际 {len(proc_names)}: {proc_names}"
-        assert set(proc_names) == EXPECTED_5_PROCS, f"存储过程集合不匹配: {set(proc_names) ^ EXPECTED_5_PROCS}"
-        assert "sp_auto_close_expired_activities" in proc_names
-        print(f"  [PROC] 5 个存储过程就位: {', '.join(proc_names)}")
+        assert len(proc_names) == 8, f"预期 8 个存储过程，实际 {len(proc_names)}: {proc_names}"
+        assert set(proc_names) == EXPECTED_8_PROCS, f"存储过程集合不匹配: {set(proc_names) ^ EXPECTED_8_PROCS}"
+        print(f"  [PROC] 8 个存储过程就位: {', '.join(proc_names)}")
 
         # 6. 核验 3 个存储函数并在 SQL 中实测调用与独立重算值 100% 精确相等
         cur.execute(
@@ -599,7 +679,7 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
         assert set(roles) == {"role_committee", "role_student", "role_teacher"}, f"RBAC 角色异常: {roles}"
         print(f"  [RBAC] 3 类数据库角色及列级授权就位: {', '.join(roles)}")
 
-        # 9. 全表 46 条外键引用孤儿扫描
+        # 9. 全表 51 条外键引用孤儿扫描
         cur.execute(
             """
             SELECT CONSTRAINT_NAME AS constraint_name,
@@ -615,7 +695,7 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
             (schema_name,),
         )
         fks = cur.fetchall()
-        assert len(fks) == 46, f"预期 46 条外键约束，实际为 {len(fks)}"
+        assert len(fks) == 51, f"预期 51 条外键约束，实际为 {len(fks)}"
         for fk in fks:
             sql = (
                 f"SELECT COUNT(*) AS orphan_cnt "
@@ -628,13 +708,13 @@ def verify_schema_and_counts(conn: pymysql.connections.Connection) -> dict:
             cur.execute(sql)
             orphan_cnt = cur.fetchone()["orphan_cnt"]
             assert orphan_cnt == 0, f"发现孤儿外键记录: {fk} -> {orphan_cnt}"
-        print(f"  [FK] 全库 46 条外键引用链逐一扫描完毕：0 孤儿记录，100% 引用完整！")
+        print(f"  [FK] 全库 51 条外键引用链逐一扫描完毕：0 孤儿记录，100% 引用完整！")
 
     return row_counts
 
 
 def verify_zero_banned_and_legacy_ghosts(cur: DictCursor) -> None:
-    """全库扫描 information_schema.columns/tables 及全部 24 张物理表所有字符/文本/JSON/ENUM 列，断言 0 敏感词与 0 遗留词"""
+    """全库扫描 information_schema.columns/tables 及全部 26 张物理表所有字符/文本/JSON/ENUM 列，断言 0 敏感词与 0 遗留词"""
     schema_name = DB_CONFIG["database"]
     # 1. 元数据字典扫描（表名、表注释、列名、列类型、列注释）
     for token in FORBIDDEN_GHOST_TOKENS:
@@ -906,7 +986,7 @@ def verify_financial_and_business_invariants(conn: pymysql.connections.Connectio
     return baseline_balances
 
 
-def verify_cdc_audit_chain(conn: pymysql.connections.Connection, min_rows: int = 10, quiet: bool = False) -> int:
+def verify_cdc_audit_chain(conn: pymysql.connections.Connection, min_rows: int = EXPECTED_SEED_CDC_ROWS, quiet: bool = False) -> int:
     """对 sys_audit_change_log 执行 MySQL SHA2 + Python hashlib 双引擎全链防篡改验真"""
     with conn.cursor() as cur:
         if not quiet:
@@ -980,9 +1060,9 @@ def run_sandbox_trigger_and_proc_tests(
     baseline_row_counts: Dict[str, int],
     baseline_balances: Dict[int, Decimal],
 ) -> None:
-    """在 autocommit=False 的 ROLLBACK 沙盒事务中实测 TEST 1 ~ TEST 15，回滚后断言零残留"""
+    """在 autocommit=False 的 ROLLBACK 沙盒事务中实测 TEST 1 ~ TEST 18，回滚后断言零残留"""
     print("\n" + "=" * 78)
-    print("【阶段 4】开启 ROLLBACK 沙盒事务：实测 TEST 1 ~ TEST 15 触发器 1644 硬拦截与存储过程")
+    print("【阶段 4】开启 ROLLBACK 沙盒事务：实测 TEST 1 ~ TEST 18 触发器 1644 硬拦截与存储过程")
     print("=" * 78)
 
     sandbox_conn = pymysql.connect(**DB_CONFIG, autocommit=False)
@@ -1429,13 +1509,316 @@ def run_sandbox_trigger_and_proc_tests(
                 f"  [TEST 15 PASS] 停用账号(SUSPENDED)报名全路径 1644 硬拦截通过："
                 f"直插({susp_insert_msg}) / 存储过程({susp_sp_msg}) / 重报({susp_rejoin_msg})"
             )
+            # 恢复沙盒内学生 #7 状态为 ACTIVE，供后续 TEST 16~18 复用（事务末尾仍统一 ROLLBACK 零污染）
+            cur.execute("UPDATE student SET account_status = 'ACTIVE' WHERE student_id = 7")
+            assert cur.rowcount == 1
+
+            # TEST 16: 满员活动 #5 许明川加入候补排队 -> 未置 @allow_waitlist_promote 直接 UPDATE PROMOTED 触发 1644 硬拦截
+            #          -> 已有报名学生退报后调用 sp_promote_waitlist_safe 严格按 FIFO 顺位自动递补
+            cur.execute(
+                """
+                SELECT waitlist_id, student_id
+                FROM activity_waitlist
+                WHERE activity_id = 5 AND waitlist_status = 'WAITING'
+                ORDER BY joined_at ASC, waitlist_id ASC
+                LIMIT 1
+                """
+            )
+            pre_wl_head = cur.fetchone()
+            assert pre_wl_head is not None, "满员活动 #5 未找到在排 WAITING 队首候补记录！"
+            cur.execute(
+                """
+                SELECT student_id
+                FROM activity_registration
+                WHERE activity_id = 5 AND reg_status = 'REGISTERED'
+                ORDER BY reg_id ASC
+                LIMIT 1
+                """
+            )
+            cancel_reg_stu = cur.fetchone()["student_id"]
+
+            cur.execute(
+                "INSERT INTO activity_waitlist (activity_id, student_id, queue_note) "
+                "VALUES (5, 7, '许明川沙盒测试加入满员活动#5候补队列')"
+            )
+            xu_wl_id = cur.lastrowid
+            assert xu_wl_id is not None and xu_wl_id > 0
+            cur.execute("SELECT waitlist_status FROM activity_waitlist WHERE waitlist_id = %s", (xu_wl_id,))
+            assert cur.fetchone()["waitlist_status"] == "WAITING", "许明川入队后初始状态应为 WAITING！"
+
+            # 负向核验：未设置 @allow_waitlist_promote 直接手工置 PROMOTED 必抛 1644
+            cur.execute("SET @allow_waitlist_promote = NULL")
+            caught_direct_promote = False
+            direct_promote_msg = ""
+            try:
+                cur.execute(
+                    "UPDATE activity_waitlist SET waitlist_status = 'PROMOTED' WHERE waitlist_id = %s",
+                    (xu_wl_id,),
+                )
+            except pymysql.err.OperationalError as e:
+                assert e.args[0] == 1644, f"预期手工直改 PROMOTED 抛 1644，实际 {e.args[0]}"
+                caught_direct_promote = True
+                direct_promote_msg = e.args[1]
+            assert caught_direct_promote, "未置 @allow_waitlist_promote 直接 UPDATE PROMOTED 竟然未被触发器拦截！"
+
+            # 已有报名学生退报 -> 活动 #5 自动由 15/15 FULL 转为 14/15 OPEN
+            cur.execute(
+                "UPDATE activity_registration SET reg_status = 'CANCELLED' "
+                "WHERE activity_id = 5 AND student_id = %s",
+                (cancel_reg_stu,),
+            )
+            cur.execute("SELECT current_participants, activity_status FROM activity WHERE activity_id = 5")
+            act5_after_cancel = cur.fetchone()
+            assert (
+                act5_after_cancel["current_participants"] == pre_act5["max_participants"] - 1
+                and act5_after_cancel["activity_status"] == "OPEN"
+            ), f"退报后活动 #5 应恢复 14/15 OPEN，实际: {act5_after_cancel}"
+
+            # 调用 sp_promote_waitlist_safe 自动按 FIFO 顺位递补队首候补，活动恢复 15/15 FULL
+            cur.execute("CALL sp_promote_waitlist_safe(5, @prom_stu_id, @prom_wl_id)")
+            cur.execute("SELECT @prom_stu_id AS prom_stu_id, @prom_wl_id AS prom_wl_id")
+            prom_res = cur.fetchone()
+            assert (
+                prom_res["prom_wl_id"] == pre_wl_head["waitlist_id"]
+                and prom_res["prom_stu_id"] == pre_wl_head["student_id"]
+            ), f"递补未严格遵循 FIFO 队首顺位: actual={prom_res}, expected_head={pre_wl_head}"
+            cur.execute(
+                "SELECT waitlist_status, promoted_at FROM activity_waitlist WHERE waitlist_id = %s",
+                (pre_wl_head["waitlist_id"],),
+            )
+            head_after = cur.fetchone()
+            assert head_after["waitlist_status"] == "PROMOTED" and head_after["promoted_at"] is not None
+            cur.execute(
+                "SELECT reg_status, apply_remark FROM activity_registration "
+                "WHERE activity_id = 5 AND student_id = %s",
+                (pre_wl_head["student_id"],),
+            )
+            prom_reg = cur.fetchone()
+            assert prom_reg and prom_reg["reg_status"] == "REGISTERED" and "候补自动递补" in (prom_reg["apply_remark"] or "")
+            cur.execute("SELECT current_participants, activity_status FROM activity WHERE activity_id = 5")
+            act5_after_prom = cur.fetchone()
+            assert (
+                act5_after_prom["current_participants"] == pre_act5["max_participants"]
+                and act5_after_prom["activity_status"] == "FULL"
+            ), f"递补后活动 #5 应自动恢复 FULL，实际: {act5_after_prom}"
+            print(
+                f"  [TEST 16 PASS] 满员活动#5候补入队(许明川wl#{xu_wl_id}) + 直改PROMOTED 1644拦截({direct_promote_msg}) "
+                f"+ 退报后 sp_promote_waitlist_safe 严格顺位递补(wl#{prom_res['prom_wl_id']}/stu#{prom_res['prom_stu_id']})并回满 FULL！"
+            )
+
+            # TEST 17: 跨导师越权预约拦截(1644) + 同导师时段冲突拦截(1644) + REQUESTED->CONFIRMED->COMPLETED 触发 CDC 连续链
+            cur.execute("SELECT mentor_teacher_id FROM student WHERE student_id = 7")
+            stu7_mentor_id = cur.fetchone()["mentor_teacher_id"]
+            assert stu7_mentor_id is not None, "学生 #7 应绑定学业导师！"
+            cur.execute(
+                """
+                SELECT teacher_id, real_name
+                FROM teacher
+                WHERE role_type = 'ACADEMIC_ADVISOR'
+                  AND teacher_id <> %s
+                ORDER BY teacher_id ASC
+                LIMIT 1
+                """,
+                (stu7_mentor_id,),
+            )
+            other_mentor = cur.fetchone()
+            assert other_mentor is not None, "未找到外部学业导师以测试跨导师越权预约！"
+
+            caught_cross_mentor = False
+            cross_mentor_msg = ""
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO mentor_consultation (
+                        consultation_no, student_id, mentor_teacher_id, topic_category,
+                        topic_title, student_agenda, scheduled_start, scheduled_end, meeting_location
+                    ) VALUES (
+                        'MC_SANDBOX_CROSS_01', 7, %s, 'RESEARCH_LAB',
+                        '沙盒测试跨导师越权预约', '尝试越权预约非本人绑定学业导师',
+                        '2027-05-10 10:00:00', '2027-05-10 10:45:00', '沧海校区致真楼10楼导师研究室'
+                    )
+                    """,
+                    (other_mentor["teacher_id"],),
+                )
+            except pymysql.err.OperationalError as e:
+                assert e.args[0] == 1644, f"预期跨导师越权预约抛 1644，实际 {e.args[0]}"
+                caught_cross_mentor = True
+                cross_mentor_msg = e.args[1]
+            assert caught_cross_mentor, "跨导师越权预约竟然未被 trg_before_mentor_consult_insert 拦截！"
+
+            cur.execute(
+                """
+                SELECT scheduled_start, scheduled_end
+                FROM mentor_consultation
+                WHERE mentor_teacher_id = %s
+                  AND consultation_status IN ('REQUESTED', 'CONFIRMED')
+                ORDER BY consultation_id ASC
+                LIMIT 1
+                """,
+                (stu7_mentor_id,),
+            )
+            existing_slot = cur.fetchone()
+            assert existing_slot is not None, f"导师 #{stu7_mentor_id} 未找到在约记录以测试时段冲突！"
+
+            caught_slot_conflict = False
+            slot_conflict_msg = ""
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO mentor_consultation (
+                        consultation_no, student_id, mentor_teacher_id, topic_category,
+                        topic_title, student_agenda, scheduled_start, scheduled_end, meeting_location
+                    ) VALUES (
+                        'MC_SANDBOX_CONFLICT_01', 7, %s, 'ACADEMIC_PLAN',
+                        '沙盒测试同导师重叠时段冲突', '刻意制造15分钟时段重叠验证排期互斥',
+                        DATE_ADD(%s, INTERVAL 15 MINUTE), DATE_ADD(%s, INTERVAL 15 MINUTE),
+                        '沧海校区致真楼10楼导师研究室'
+                    )
+                    """,
+                    (stu7_mentor_id, existing_slot["scheduled_start"], existing_slot["scheduled_end"]),
+                )
+            except pymysql.err.OperationalError as e:
+                assert e.args[0] == 1644, f"预期同导师时段冲突抛 1644，实际 {e.args[0]}"
+                caught_slot_conflict = True
+                slot_conflict_msg = e.args[1]
+            assert caught_slot_conflict, "同导师时间冲突预约竟然未被 trg_before_mentor_consult_insert 拦截！"
+
+            # 正常预约空闲时段并执行 REQUESTED -> CONFIRMED -> COMPLETED 状态机流转
+            cur.execute(
+                """
+                INSERT INTO mentor_consultation (
+                    consultation_no, student_id, mentor_teacher_id, topic_category,
+                    topic_title, student_agenda, scheduled_start, scheduled_end, meeting_location
+                ) VALUES (
+                    'MC_SANDBOX_FLOW_01', 7, %s, 'RESEARCH_LAB',
+                    '沙盒测试导师约谈完整闭环与CDC验真', '讨论本科科研实验基线对比与消融方案设计',
+                    '2027-05-18 14:00:00', '2027-05-18 14:45:00', '沧海校区致真楼10楼导师研究室'
+                )
+                """,
+                (stu7_mentor_id,),
+            )
+            sandbox_consult_id = cur.lastrowid
+            assert sandbox_consult_id is not None and sandbox_consult_id > 0
+
+            cur.execute(
+                "UPDATE mentor_consultation SET consultation_status = 'CONFIRMED' WHERE consultation_id = %s",
+                (sandbox_consult_id,),
+            )
+            cur.execute(
+                "SELECT consultation_status, confirmed_at FROM mentor_consultation WHERE consultation_id = %s",
+                (sandbox_consult_id,),
+            )
+            c_conf = cur.fetchone()
+            assert c_conf["consultation_status"] == "CONFIRMED" and c_conf["confirmed_at"] is not None
+
+            # 顺带校验无 mentor_minutes 强行置 COMPLETED 必抛 1644
+            caught_no_minutes = False
+            try:
+                cur.execute(
+                    "UPDATE mentor_consultation SET consultation_status = 'COMPLETED' WHERE consultation_id = %s",
+                    (sandbox_consult_id,),
+                )
+            except pymysql.err.OperationalError as e:
+                assert e.args[0] == 1644
+                caught_no_minutes = True
+            assert caught_no_minutes, "缺少 mentor_minutes 强行置 COMPLETED 竟然未被拦截！"
+
+            cur.execute(
+                """
+                UPDATE mentor_consultation
+                   SET consultation_status = 'COMPLETED',
+                       mentor_minutes = '沙盒实测纪要：明确对比实验指标与消融基线，建议下周提交实验日志。',
+                       follow_up_action = '两周内提交复现代码与消融表格'
+                 WHERE consultation_id = %s
+                """,
+                (sandbox_consult_id,),
+            )
+            cur.execute(
+                "SELECT consultation_status, completed_at FROM mentor_consultation WHERE consultation_id = %s",
+                (sandbox_consult_id,),
+            )
+            c_done = cur.fetchone()
+            assert c_done["consultation_status"] == "COMPLETED" and c_done["completed_at"] is not None
+
+            cur.execute(
+                "SELECT COUNT(*) AS cnt FROM sys_audit_change_log "
+                "WHERE table_name = 'mentor_consultation' AND record_pk = %s",
+                (str(sandbox_consult_id),),
+            )
+            assert cur.fetchone()["cnt"] == 2, "REQUESTED->CONFIRMED->COMPLETED 应写入 2 条 mentor_consultation CDC！"
+            cdc_after_t17 = verify_cdc_audit_chain(sandbox_conn, min_rows=initial_cdc_len + 6, quiet=True)
+            assert cdc_after_t17 == initial_cdc_len + 6
+            print(
+                f"  [TEST 17 PASS] 跨导师越权1644({cross_mentor_msg}) + 时段冲突1644({slot_conflict_msg}) "
+                f"+ REQUESTED->CONFIRMED->COMPLETED 状态机与 trg_cdc_after_consult_update 连续链({cdc_after_t17}条)全通过！"
+            )
+
+            # TEST 18: leave_request 跳审直转 REPORTED_BACK 硬拦截(1644) + 双通道 sp_report_back_leave_safe 销假与 CDC 写入
+            cur.execute("SELECT leave_id, approval_status FROM leave_request WHERE leave_id = 7")
+            lv7 = cur.fetchone()
+            assert lv7 and lv7["approval_status"] == "PENDING", f"预期请假单 #7 为 PENDING，实际: {lv7}"
+
+            caught_skip_approve = False
+            skip_approve_msg = ""
+            try:
+                cur.execute(
+                    "UPDATE leave_request SET approval_status = 'REPORTED_BACK' WHERE leave_id = 7"
+                )
+            except pymysql.err.OperationalError as e:
+                assert e.args[0] == 1644, f"预期请假跳审直转 REPORTED_BACK 抛 1644，实际 {e.args[0]}"
+                caught_skip_approve = True
+                skip_approve_msg = e.args[1]
+            assert caught_skip_approve, "PENDING 请假单跳审直转 REPORTED_BACK 竟然未被 trg_before_leave_request_update 拦截！"
+
+            # 通道 1：学生自助返校销假（leave_id=4, student_id=8, 原状态 APPROVED）
+            cur.execute("SELECT student_id, approval_status FROM leave_request WHERE leave_id = 4")
+            lv4 = cur.fetchone()
+            assert lv4 and lv4["approval_status"] == "APPROVED" and lv4["student_id"] == 8
+            cur.execute("CALL sp_report_back_leave_safe(4, 'STUDENT', 8, '沙盒实测：叶知微按时返校自助销假')")
+            cur.execute(
+                "SELECT approval_status, return_channel, return_confirm_by, report_back_time "
+                "FROM leave_request WHERE leave_id = 4"
+            )
+            lv4_after = cur.fetchone()
+            assert (
+                lv4_after["approval_status"] == "REPORTED_BACK"
+                and lv4_after["return_channel"] == "STUDENT_SELF"
+                and lv4_after["return_confirm_by"] is None
+                and lv4_after["report_back_time"] is not None
+            ), f"学生自助销假状态异常: {lv4_after}"
+
+            # 通道 2：教师核验确认销假（leave_id=3, student_id=19, 原状态 APPROVED）
+            cur.execute("SELECT student_id, approval_status FROM leave_request WHERE leave_id = 3")
+            lv3 = cur.fetchone()
+            assert lv3 and lv3["approval_status"] == "APPROVED"
+            cur.execute("CALL sp_report_back_leave_safe(3, 'TEACHER', 1, '沙盒实测：辅导员陆承安核验返校确认销假')")
+            cur.execute(
+                "SELECT approval_status, return_channel, return_confirm_by, report_back_time "
+                "FROM leave_request WHERE leave_id = 3"
+            )
+            lv3_after = cur.fetchone()
+            assert (
+                lv3_after["approval_status"] == "REPORTED_BACK"
+                and lv3_after["return_channel"] == "TEACHER_CONFIRM"
+                and lv3_after["return_confirm_by"] == 1
+                and lv3_after["report_back_time"] is not None
+            ), f"教师确认销假状态异常: {lv3_after}"
+
+            cdc_after_t18 = verify_cdc_audit_chain(sandbox_conn, min_rows=initial_cdc_len + 8, quiet=True)
+            assert cdc_after_t18 == initial_cdc_len + 8, (
+                f"预期 TEST 18 后沙盒 CDC 链共 {initial_cdc_len + 8} 条，实际 {cdc_after_t18}"
+            )
+            print(
+                f"  [TEST 18 PASS] 请假跳审直转 REPORTED_BACK 1644拦截({skip_approve_msg}) "
+                f"+ 双通道 sp_report_back_leave_safe(STUDENT_SELF#4 / TEACHER_CONFIRM#3) 与 CDC 闭合({cdc_after_t18}条)全通过！"
+            )
 
     finally:
         sandbox_conn.rollback()
         sandbox_conn.close()
         print("  [ROLLBACK] 沙盒事务已完整回滚，正在执行回滚后零污染复核...")
 
-    # 独立连接复核全部 24 表行数、三专户余额、关键记录与 CDC 链 100% 恢复基线
+    # 独立连接复核全部 26 表行数、三专户余额、关键记录与 CDC 链 100% 恢复基线
     check_conn = pymysql.connect(**DB_CONFIG, autocommit=True)
     try:
         with check_conn.cursor() as cur:
@@ -1488,13 +1871,19 @@ def run_sandbox_trigger_and_proc_tests(
                 (pre_suspended_act["activity_id"],),
             )
             assert cur.fetchone()["cnt"] == 0, "回滚后 activity_registration 存在 TEST 15 残留记录！"
+            cur.execute("SELECT COUNT(*) AS cnt FROM activity_waitlist WHERE activity_id = 5 AND student_id = 7")
+            assert cur.fetchone()["cnt"] == 0, "回滚后 activity_waitlist 存在 TEST 16 残留记录！"
+            cur.execute("SELECT COUNT(*) AS cnt FROM mentor_consultation WHERE consultation_no LIKE 'MC_SANDBOX_%'")
+            assert cur.fetchone()["cnt"] == 0, "回滚后 mentor_consultation 存在 TEST 17 残留记录！"
+            cur.execute("SELECT approval_status FROM leave_request WHERE leave_id IN (3, 4)")
+            assert all(r["approval_status"] == "APPROVED" for r in cur.fetchall()), "回滚后 TEST 18 请假单 #3/#4 未恢复 APPROVED！"
             post_cdc_len = verify_cdc_audit_chain(check_conn, min_rows=initial_cdc_len, quiet=True)
             assert post_cdc_len == initial_cdc_len, (
                 f"回滚后 CDC 审计链记录数应恢复为 {initial_cdc_len}，实际 {post_cdc_len}"
             )
             print(
-                f"  [CLEAN VERIFIED] 全库 24 表({sum(baseline_row_counts.values()):,} 行)、三大专户与 {initial_cdc_len} 条 CDC 链 "
-                f"100% 零残留恢复！全部 15 项沙盒校验满分通过！"
+                f"  [CLEAN VERIFIED] 全库 26 表({sum(baseline_row_counts.values()):,} 行)、三大专户与 {initial_cdc_len} 条 CDC 链 "
+                f"100% 零残留恢复！全部 18 项沙盒校验满分通过！"
             )
     finally:
         check_conn.close()

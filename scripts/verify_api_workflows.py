@@ -14,7 +14,8 @@ Executes end-to-end HTTP verification against a live FastAPI server
   8. Activities Check-In Countdown Metadata (`GET /api/activities`)
   9. Transparent PBKDF2-SHA256 Hash Compatibility (`POST /api/auth/login`)
  11. Profile Column-Level RBAC & Validation (`PUT /api/auth/profile` + exact restore)
- 10. Post-Test Zero-Pollution Gate (all 24 tables, CDC length & 3 fund balances conserved)
+ 12. v12 New Features Round-Trip (Waitlist / Leave & Claim Withdraw / Mentoring / OLAP / Live-Board / Password JWT Revocation)
+ 10. Post-Test Zero-Pollution Gate (all 26 tables, CDC length & 3 fund balances conserved)
 
 Usage:
     python scripts/verify_api_workflows.py [--base-url http://127.0.0.1:8000]
@@ -40,7 +41,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-EXPECTED_24_TABLES: List[str] = [
+EXPECTED_26_TABLES: List[str] = [
     "class_info",
     "student",
     "teacher",
@@ -48,6 +49,7 @@ EXPECTED_24_TABLES: List[str] = [
     "activity_category",
     "activity",
     "activity_registration",
+    "activity_waitlist",
     "checkin_session",
     "checkin_record",
     "activity_summary",
@@ -64,10 +66,11 @@ EXPECTED_24_TABLES: List[str] = [
     "award_candidate",
     "award_vote",
     "class_announcement",
+    "mentor_consultation",
     "sys_audit_change_log",
 ]
 
-MIN_TOTAL_ROWS = 10000
+MIN_TOTAL_ROWS = 20000
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -132,13 +135,13 @@ def _db_connect(*, autocommit: bool = True):
 
 
 def _snapshot_db_baseline() -> Dict[str, Any]:
-    """Capture 24-table row counts, CDC length, and 3 fund account balances directly from MySQL."""
+    """Capture 26-table row counts, CDC length, and 3 fund account balances directly from MySQL."""
     conn = _db_connect(autocommit=True)
     try:
         table_counts: Dict[str, int] = {}
         total_rows = 0
         with conn.cursor() as cur:
-            for tname in EXPECTED_24_TABLES:
+            for tname in EXPECTED_26_TABLES:
                 cur.execute(f"SELECT COUNT(*) FROM `{tname}`")
                 cnt = int(cur.fetchone()[0])
                 table_counts[tname] = cnt
@@ -1233,12 +1236,432 @@ class ApiWorkflowRunner:
                 + ("" if ok_restore else f" | after_db={after_db} | restore_body={raw_res[:120]}"),
             )
 
+    # ------------------------------------------------------------------
+    # 12. v12 New Features Full Round-Trip & Zero-Residue Cleanup
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _delete_waitlist_row_db(waitlist_id: int) -> None:
+        conn = _db_connect(autocommit=False)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM activity_waitlist WHERE waitlist_id = %s", (waitlist_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _delete_consultation_row_db(consultation_id: int) -> None:
+        conn = _db_connect(autocommit=False)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM mentor_consultation WHERE consultation_id = %s", (consultation_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _count_table_rows_db(table_name: str) -> int:
+        conn = _db_connect(autocommit=True)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT COUNT(*) FROM `{table_name}`")
+                return int(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    def verify_v12_new_features(self) -> None:
+        group = "12. v12 New Features Round-Trip"
+        stu_tok = self.tokens.get("student_c1")
+        com_tok = self.tokens.get("committee_c1")
+        coun_tok = self.tokens.get("teacher_counselor")
+        adv_tok = self.tokens.get("teacher_advisor")
+        if not (stu_tok and com_tok and coun_tok and adv_tok):
+            self._record(
+                group,
+                "Prerequisite tokens",
+                False,
+                f"stu={bool(stu_tok)}, com={bool(com_tok)}, coun={bool(coun_tok)}, adv={bool(adv_tok)}",
+            )
+            return
+
+        # 12a. Full activity #5: POST /waitlist -> GET rank -> DELETE /waitlist -> cleanup exact row
+        wl_baseline_cnt = int(self.pre_snap["table_counts"]["activity_waitlist"])
+        created_wl_id: Optional[int] = None
+        try:
+            st_j, raw_j, data_j = self._request(
+                "POST",
+                "/api/activities/5/waitlist",
+                token=stu_tok,
+                body={"queue_note": f"[AUTO_TEST_{self.run_tag}] 满员活动候补往返回归"},
+            )
+            created_wl_id = (data_j or {}).get("waitlist_id") if isinstance(data_j, dict) else None
+            q_pos = (data_j or {}).get("queue_position") if isinstance(data_j, dict) else None
+            ok_j = (
+                st_j == 200
+                and isinstance(created_wl_id, int)
+                and created_wl_id > 0
+                and (data_j or {}).get("waitlist_status") == "WAITING"
+                and isinstance(q_pos, int)
+                and q_pos >= 1
+            )
+            self._record(
+                group,
+                "STUDENT POST /api/activities/5/waitlist -> 200 WAITING & queue_position",
+                ok_j,
+                f"HTTP {st_j}, waitlist_id={created_wl_id}, queue_position={q_pos}"
+                + ("" if ok_j else f" | body={raw_j[:140]}"),
+            )
+
+            st_d5, raw_d5, data_d5 = self._request("GET", "/api/activities/5", token=stu_tok)
+            ok_pos = (
+                st_d5 == 200
+                and isinstance(data_d5, dict)
+                and data_d5.get("my_waitlist_status") == "WAITING"
+                and data_d5.get("my_waitlist_position") == q_pos
+                and data_d5.get("waitlist_roster") == []
+            )
+            self._record(
+                group,
+                "STUDENT GET /api/activities/5 -> verifies queue rank & empty waitlist_roster",
+                ok_pos,
+                f"HTTP {st_d5}, my_waitlist_status={(data_d5 or {}).get('my_waitlist_status')}, "
+                f"my_waitlist_position={(data_d5 or {}).get('my_waitlist_position')}"
+                + ("" if ok_pos else f" | body={raw_d5[:140]}"),
+            )
+
+            st_l, raw_l, data_l = self._request("DELETE", "/api/activities/5/waitlist", token=stu_tok)
+            ok_l = (
+                st_l == 200
+                and isinstance(data_l, dict)
+                and data_l.get("waitlist_status") == "CANCELLED"
+            )
+            self._record(
+                group,
+                "STUDENT DELETE /api/activities/5/waitlist -> 200 CANCELLED",
+                ok_l,
+                f"HTTP {st_l}, waitlist_status={(data_l or {}).get('waitlist_status')}"
+                + ("" if ok_l else f" | body={raw_l[:140]}"),
+            )
+        finally:
+            if created_wl_id is not None:
+                self._delete_waitlist_row_db(created_wl_id)
+
+        wl_after_cnt = self._count_table_rows_db("activity_waitlist")
+        self._record(
+            group,
+            f"activity_waitlist cleanup restored to exact baseline ({wl_baseline_cnt})",
+            wl_after_cnt == wl_baseline_cnt,
+            f"activity_waitlist_rows={wl_after_cnt}/{wl_baseline_cnt}",
+        )
+
+        # 12b. Leave create -> DELETE /api/governance/leaves/{new_id} withdraw round-trip
+        created_leave_id: Optional[int] = None
+        try:
+            st_lc, raw_lc, data_lc = self._request(
+                "POST",
+                "/api/governance/leaves",
+                token=stu_tok,
+                body={
+                    "leave_type": "PERSONAL",
+                    "start_time": "2027-07-10 09:00:00",
+                    "end_time": "2027-07-10 18:00:00",
+                    "destination": "深圳市南山区粤海街道",
+                    "emergency_contact": "许家长 13800138000",
+                    "reason": f"[AUTO_TEST_{self.run_tag}] 待审请假撤回往返测试",
+                },
+            )
+            created_leave_id = (data_lc or {}).get("leave_id") if isinstance(data_lc, dict) else None
+            ok_lc = (
+                st_lc == 200
+                and isinstance(created_leave_id, int)
+                and created_leave_id > 0
+                and (data_lc or {}).get("approval_status") == "PENDING"
+            )
+            self._record(
+                group,
+                "STUDENT POST /api/governance/leaves create PENDING -> 200",
+                ok_lc,
+                f"HTTP {st_lc}, leave_id={created_leave_id}"
+                + ("" if ok_lc else f" | body={raw_lc[:140]}"),
+            )
+
+            if created_leave_id is not None:
+                st_ld, raw_ld, data_ld = self._request(
+                    "DELETE",
+                    f"/api/governance/leaves/{created_leave_id}",
+                    token=stu_tok,
+                )
+                st_ld2, _, _ = self._request(
+                    "DELETE",
+                    f"/api/governance/leaves/{created_leave_id}",
+                    token=stu_tok,
+                )
+                ok_ld = (
+                    st_ld == 200
+                    and isinstance(data_ld, dict)
+                    and data_ld.get("ok") is True
+                    and st_ld2 == 404
+                )
+                if st_ld == 200:
+                    created_leave_id = None
+                self._record(
+                    group,
+                    "STUDENT DELETE /api/governance/leaves/{new_id} withdraw -> 200 & 404 after",
+                    ok_ld,
+                    f"DELETE HTTP {st_ld}, second DELETE HTTP {st_ld2}"
+                    + ("" if ok_ld else f" | body={raw_ld[:140]}"),
+                )
+        finally:
+            if created_leave_id is not None:
+                self._request("DELETE", f"/api/governance/leaves/{created_leave_id}", token=stu_tok)
+
+        # 12c. Expense claim create -> DELETE /api/finance/claims/{new_id} withdraw round-trip
+        created_claim_id: Optional[int] = None
+        try:
+            st_cc, raw_cc, data_cc = self._request(
+                "POST",
+                "/api/finance/claims",
+                token=stu_tok,
+                body={
+                    "budget_id": 1,
+                    "claim_title": f"[AUTO_TEST_{self.run_tag}] 待审报销撤回测试",
+                    "claim_amount": 25.50,
+                    "expense_date": "2026-12-20",
+                    "claim_reason": "自动化回归验证待审报销撤回闭环",
+                },
+            )
+            created_claim_id = (data_cc or {}).get("claim_id") if isinstance(data_cc, dict) else None
+            ok_cc = (
+                st_cc == 200
+                and isinstance(created_claim_id, int)
+                and created_claim_id > 0
+                and (data_cc or {}).get("audit_status") == "PENDING"
+            )
+            self._record(
+                group,
+                "STUDENT POST /api/finance/claims create PENDING -> 200",
+                ok_cc,
+                f"HTTP {st_cc}, claim_id={created_claim_id}"
+                + ("" if ok_cc else f" | body={raw_cc[:140]}"),
+            )
+
+            if created_claim_id is not None:
+                st_cd, raw_cd, data_cd = self._request(
+                    "DELETE",
+                    f"/api/finance/claims/{created_claim_id}",
+                    token=stu_tok,
+                )
+                st_cd2, _, _ = self._request(
+                    "DELETE",
+                    f"/api/finance/claims/{created_claim_id}",
+                    token=stu_tok,
+                )
+                ok_cd = (
+                    st_cd == 200
+                    and isinstance(data_cd, dict)
+                    and data_cd.get("ok") is True
+                    and st_cd2 == 404
+                )
+                if st_cd == 200:
+                    created_claim_id = None
+                self._record(
+                    group,
+                    "STUDENT DELETE /api/finance/claims/{new_id} withdraw -> 200 & 404 after",
+                    ok_cd,
+                    f"DELETE HTTP {st_cd}, second DELETE HTTP {st_cd2}"
+                    + ("" if ok_cd else f" | body={raw_cd[:140]}"),
+                )
+        finally:
+            if created_claim_id is not None:
+                self._request("DELETE", f"/api/finance/claims/{created_claim_id}", token=stu_tok)
+
+        # 12d. Mentoring consultations (POST REQUESTED + GET verify + zero-CDC cleanup), OLAP rollup, live-board
+        mc_baseline_cnt = int(self.pre_snap["table_counts"]["mentor_consultation"])
+        created_mc_id: Optional[int] = None
+        try:
+            st_mc_post, raw_mcp, data_mcp = self._request(
+                "POST",
+                "/api/mentoring/consultations",
+                token=stu_tok,
+                body={
+                    "topic_category": "RESEARCH_LAB",
+                    "topic_title": f"[AUTO_TEST_{self.run_tag}] 导师约谈预约回归验证",
+                    "student_agenda": "自动化测试预约提纲：验证触发器时段冲突检查与服务端权威导师绑定，测完即时清理。",
+                    "scheduled_start": "2027-08-18 15:00:00",
+                    "scheduled_end": "2027-08-18 15:45:00",
+                    "meeting_location": "致真楼L4-408导师办公室",
+                },
+            )
+            created_mc_id = (data_mcp or {}).get("consultation_id") if isinstance(data_mcp, dict) else None
+            ok_mcp = (
+                st_mc_post == 200
+                and isinstance(created_mc_id, int)
+                and created_mc_id > 0
+                and (data_mcp or {}).get("consultation_status") == "REQUESTED"
+            )
+            self._record(
+                group,
+                "STUDENT POST /api/mentoring/consultations -> 200 REQUESTED (zero CDC write)",
+                ok_mcp,
+                f"HTTP {st_mc_post}, consultation_id={created_mc_id}"
+                + ("" if ok_mcp else f" | body={raw_mcp[:140]}"),
+            )
+
+            st_mc_get, raw_mcg, data_mcg = self._request(
+                "GET",
+                "/api/mentoring/consultations",
+                token=adv_tok,
+            )
+            adv_rows = (data_mcg or {}).get("consultations") if isinstance(data_mcg, dict) else []
+            found_new_mc = any(
+                isinstance(r, dict) and r.get("consultation_id") == created_mc_id
+                for r in (adv_rows or [])
+            )
+            ok_mcg = st_mc_get == 200 and isinstance(adv_rows, list) and (created_mc_id is None or found_new_mc)
+            self._record(
+                group,
+                "ADVISOR GET /api/mentoring/consultations -> sees new REQUESTED appointment",
+                ok_mcg,
+                f"HTTP {st_mc_get}, total_rows={len(adv_rows or [])}, found_new_id={found_new_mc}"
+                + ("" if ok_mcg else f" | body={raw_mcg[:140]}"),
+            )
+        finally:
+            if created_mc_id is not None:
+                self._delete_consultation_row_db(created_mc_id)
+
+        mc_after_cnt = self._count_table_rows_db("mentor_consultation")
+        self._record(
+            group,
+            f"mentor_consultation cleanup restored to exact baseline ({mc_baseline_cnt})",
+            mc_after_cnt == mc_baseline_cnt,
+            f"mentor_consultation_rows={mc_after_cnt}/{mc_baseline_cnt}",
+        )
+
+        # OLAP rollup by stored generated column trans_ym
+        st_olap, raw_olap, data_olap = self._request(
+            "GET",
+            "/api/finance/olap-rollup?month=2026-12",
+            token=coun_tok,
+            headers={"X-Class-Id": "1"},
+        )
+        p_sum = (data_olap or {}).get("period_summary") if isinstance(data_olap, dict) else {}
+        exp_c1_bal = float(self.pre_snap["balances"][1])
+        ok_olap = (
+            st_olap == 200
+            and isinstance(data_olap, dict)
+            and data_olap.get("selected_month") == "2026-12"
+            and isinstance(p_sum, dict)
+            and abs(float(p_sum.get("closing_balance", -1.0)) - exp_c1_bal) < 1e-6
+        )
+        self._record(
+            group,
+            "COUNSELOR GET /api/finance/olap-rollup?month=2026-12 -> 200 & closing_balance matches",
+            ok_olap,
+            f"HTTP {st_olap}, selected_month={(data_olap or {}).get('selected_month')}, "
+            f"closing_balance={p_sum.get('closing_balance') if isinstance(p_sum, dict) else None} (exp {exp_c1_bal:.2f})"
+            + ("" if ok_olap else f" | body={raw_olap[:140]}"),
+        )
+
+        # Active checkin session live-board
+        active_sess_id = 5
+        st_alist, _, data_alist = self._request("GET", "/api/activities", token=com_tok)
+        if st_alist == 200 and isinstance(data_alist, dict):
+            for act in data_alist.get("activities") or []:
+                asess = act.get("active_session") if isinstance(act, dict) else None
+                if isinstance(asess, dict) and asess.get("session_id"):
+                    active_sess_id = int(asess["session_id"])
+                    break
+        st_lb, raw_lb, data_lb = self._request(
+            "GET",
+            f"/api/activities/sessions/{active_sess_id}/live-board",
+            token=com_tok,
+        )
+        ok_lb = (
+            st_lb == 200
+            and isinstance(data_lb, dict)
+            and int(data_lb.get("session_id") or 0) == active_sess_id
+            and bool(str(data_lb.get("checkin_code") or "").strip())
+            and isinstance(data_lb.get("recent_checkins"), list)
+        )
+        self._record(
+            group,
+            f"COMMITTEE GET /api/activities/sessions/{active_sess_id}/live-board -> 200",
+            ok_lb,
+            f"HTTP {st_lb}, session_id={(data_lb or {}).get('session_id')}, "
+            f"expected={(data_lb or {}).get('expected_count')}, checked_in={(data_lb or {}).get('checked_in_count')}"
+            + ("" if ok_lb else f" | body={raw_lb[:140]}"),
+        )
+
+        # 12e. PUT /api/auth/password -> old JWT 401 -> new JWT 200 -> immediately restore '123456'
+        temp_pwd = f"V12Tmp_{self.run_tag}"
+        new_stu_tok: Optional[str] = None
+        pwd_changed = False
+        try:
+            st_p1, raw_p1, data_p1 = self._request(
+                "PUT",
+                "/api/auth/password",
+                token=stu_tok,
+                body={"old_password": "123456", "new_password": temp_pwd},
+            )
+            new_stu_tok = (data_p1 or {}).get("token") or (data_p1 or {}).get("access_token") if isinstance(data_p1, dict) else None
+            pwd_changed = st_p1 == 200 and bool(new_stu_tok)
+            self._record(
+                group,
+                "STUDENT PUT /api/auth/password -> 200 & issues refreshed JWT",
+                pwd_changed,
+                f"HTTP {st_p1}, ok={(data_p1 or {}).get('ok')}, new_token_len={len(new_stu_tok or '')}"
+                + ("" if pwd_changed else f" | body={raw_p1[:140]}"),
+            )
+
+            if pwd_changed and new_stu_tok:
+                st_old, raw_old, _ = self._request("GET", "/api/auth/me", token=stu_tok)
+                self._record(
+                    group,
+                    "GET /api/auth/me with OLD JWT after password change -> 401 revoked",
+                    st_old == 401,
+                    f"HTTP {st_old}" + ("" if st_old == 401 else f" | body={raw_old[:140]}"),
+                )
+
+                st_new, raw_new, data_new = self._request("GET", "/api/auth/me", token=new_stu_tok)
+                ok_new = st_new == 200 and isinstance(data_new, dict) and data_new.get("role") == "STUDENT"
+                self._record(
+                    group,
+                    "GET /api/auth/me with NEW JWT after password change -> 200 valid",
+                    ok_new,
+                    f"HTTP {st_new}, role={(data_new or {}).get('role')}"
+                    + ("" if ok_new else f" | body={raw_new[:140]}"),
+                )
+        finally:
+            if pwd_changed and new_stu_tok:
+                st_rst, raw_rst, data_rst = self._request(
+                    "PUT",
+                    "/api/auth/password",
+                    token=new_stu_tok,
+                    body={"old_password": temp_pwd, "new_password": "123456"},
+                )
+                restored_tok = (data_rst or {}).get("token") if isinstance(data_rst, dict) else None
+                if restored_tok:
+                    self.tokens["student_c1"] = restored_tok
+                st_relogin, raw_relogin, _ = self._request(
+                    "POST",
+                    "/api/auth/login",
+                    body={"account": "2024150065", "password": "123456"},
+                )
+                ok_rst = st_rst == 200 and st_relogin == 200
+                self._record(
+                    group,
+                    "STUDENT PUT /api/auth/password restored to '123456' & login verified -> 200",
+                    ok_rst,
+                    f"restore HTTP {st_rst}, relogin HTTP {st_relogin}"
+                    + ("" if ok_rst else f" | rst={raw_rst[:100]} | relogin={raw_relogin[:100]}"),
+                )
+
     def verify_post_test_zero_pollution(self) -> None:
         group = "10. Post-Test Zero-Pollution Gate"
         post_snap = _snapshot_db_baseline()
         diff_tables = {
             t: (self.pre_snap["table_counts"][t], post_snap["table_counts"][t])
-            for t in EXPECTED_24_TABLES
+            for t in EXPECTED_26_TABLES
             if self.pre_snap["table_counts"][t] != post_snap["table_counts"][t]
         }
         ok = (
@@ -1249,7 +1672,7 @@ class ApiWorkflowRunner:
         )
         self._record(
             group,
-            "24-table row counts, CDC length & 3 fund balances conserved (0 residue)",
+            "26-table row counts, CDC length & 3 fund balances conserved (0 residue)",
             ok,
             f"rows={post_snap['total_rows']:,}/{self.pre_snap['total_rows']:,}, "
             f"cdc={post_snap['cdc_count']}/{self.pre_snap['cdc_count']}, "
@@ -1261,7 +1684,7 @@ class ApiWorkflowRunner:
         self.pre_snap = _snapshot_db_baseline()
         self._record(
             "0. Pre-Test DB Baseline",
-            f"24-table total_rows >= {MIN_TOTAL_ROWS:,} & 3 fund accounts balanced",
+            f"26-table total_rows >= {MIN_TOTAL_ROWS:,} & 3 fund accounts balanced",
             self.pre_snap["total_rows"] >= MIN_TOTAL_ROWS and set(self.pre_snap["balances"].keys()) == {1, 2, 3},
             f"total_rows={self.pre_snap['total_rows']:,}, cdc={self.pre_snap['cdc_count']}, "
             f"balances={[str(self.pre_snap['balances'].get(i)) for i in (1, 2, 3)]}",
@@ -1270,6 +1693,7 @@ class ApiWorkflowRunner:
         self._login("committee_c1", "2024401016", "123456", "COMMITTEE")
         self._login("student_c1", "2024150065", "123456", "STUDENT")
         self._login("teacher_counselor", "T2024001", "123456", "TEACHER")
+        self._login("teacher_advisor", "T2024007", "123456", "TEACHER")
 
         self.verify_registration_validation()
         self.verify_activity_crud_and_triggers()
@@ -1281,6 +1705,7 @@ class ApiWorkflowRunner:
         self.verify_activities_checkin_countdown_metadata()
         self.verify_pbkdf2_hash_compatibility()
         self.verify_profile_update_and_permissions()
+        self.verify_v12_new_features()
         self.verify_post_test_zero_pollution()
 
         total = len(self.results)

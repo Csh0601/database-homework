@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import {
   ChevronLeft,
   ChevronRight,
@@ -14,13 +14,15 @@ import {
   RefreshCw,
   Share2,
   Award,
+  ClipboardCheck,
+  Star,
 } from 'lucide-vue-next'
 import api, { pushToast } from '../../api/client'
 import { useCurrentUser } from '../../composables/useCurrentUser'
-import { prefersReducedMotion, useRoleRefresh } from '../../composables/useMotion'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
+import { prefersReducedMotion, useRoleRefresh, getCappedStaggerMs } from '../../composables/useMotion'
 import {
   clampNumber,
-  copyToClipboard,
   formatDateTime,
   formatDate,
   formatMentorLabel,
@@ -30,16 +32,19 @@ import {
   formatPercent,
   extractErrorMessage,
 } from '../../utils/format'
-import { SZU_BRAND, formatJointClassName } from '../../utils/brandMeta'
+import { formatJointClassName } from '../../utils/brandMeta'
 import { buildMatrixCells } from '../../utils/svgQrGenerator'
+import { SZU_PALETTE, PAPER_TOOLTIP_BASE, escapeTooltipHtml } from '../../utils/themePalette'
 import BaseDrawer from '../ui/BaseDrawer.vue'
-import SzuJointBrand from '../ui/SzuJointBrand.vue'
 import EditorialTabs from '../ui/EditorialTabs.vue'
-import EChartCanvas from '../ui/EChartCanvas.vue'
+import SkeletonLoader from '../ui/SkeletonLoader.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import EmptyState from '../ui/EmptyState.vue'
 import TranscriptVerifyModal from './TranscriptVerifyModal.vue'
 import EditorialDossierCardModal from './EditorialDossierCardModal.vue'
+import TranscriptPrintSheet from './TranscriptPrintSheet.vue'
+
+const EChartCanvas = defineAsyncComponent(() => import('../ui/EChartCanvas.vue'))
 
 const TAB_FOLD_LIMIT = 8
 
@@ -75,12 +80,17 @@ const certData = ref(null)
 const printing = ref(false)
 const verifyModalOpen = ref(false)
 const posterModalOpen = ref(false)
-const copiedCode = ref(false)
 const radarMeterReady = ref(false)
+const printSheetRef = ref(null)
+
+const {
+  copied: copiedCode,
+  copy: copyText,
+  reset: resetCopyState,
+} = useCopyFeedback({ duration: 2000 })
 
 let requestSeq = 0
 let certRequestSeq = 0
-let copyResetTimer = null
 let meterRafId1 = 0
 let meterRafId2 = 0
 let isUnmounted = false
@@ -141,8 +151,18 @@ const QUALIFY_MAP = {
   PENDING: ['待审查', 'brass'],
   REJECTED: ['未通过', 'accent'],
 }
+const MENTOR_TOPIC_MAP = {
+  ACADEMIC_PLAN: '学业规划',
+  RESEARCH_LAB: '科研入组',
+  COMPETITION: '学科竞赛',
+  CAREER_GROWTH: '生涯发展',
+  CARE_CHECKIN: '学业关怀',
+}
 
 const fmtNum = (v) => formatNumber(v, 1, '0').replace(/\.0$/, '')
+const getDossierStaggerStyle = (index, stepMs = 36, maxMs = 260) => ({
+  '--stagger-delay': `${getCappedStaggerMs(index, stepMs, maxMs)}ms`,
+})
 const pickBadge = (map, raw, fb) => {
   const [label, tone] = map[String(raw || '').toUpperCase()] || fb
   return { label, tone }
@@ -248,11 +268,35 @@ const radarOption = computed(() => {
     animation: !prefersReducedMotion(),
     animationDuration: 240,
     tooltip: {
+      ...PAPER_TOOLTIP_BASE,
       trigger: 'item',
-      backgroundColor: '#122138',
-      borderColor: '#5B82B8',
-      borderRadius: 0,
-      textStyle: { color: '#F4F6FA', fontSize: 12 },
+      confine: true,
+      formatter: (params) => {
+        const isClassAvg = params?.name === '全班均值'
+        const seriesName = escapeTooltipHtml(params?.name || identity.value.name)
+        const swatchColor = isClassAvg ? SZU_PALETTE.szuGold : SZU_PALETTE.aiBlue
+        const values = Array.isArray(params?.value) ? params.value : []
+        const header =
+          `<div style="display:flex;align-items:center;gap:7px;font-weight:600;color:${SZU_PALETTE.inkPrimary};padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid rgba(13,37,76,0.1)">` +
+          `<span style="display:inline-block;width:8px;height:8px;background:${swatchColor};flex-shrink:0"></span>` +
+          `<span>${seriesName}</span></div>`
+        const lines = rows
+          .map((r, idx) => {
+            const rawVal = values[idx] ?? (isClassAvg ? r.avg : r.value)
+            const valText = escapeTooltipHtml(fmtNum(rawVal))
+            const maxText = escapeTooltipHtml(String(r.max))
+            return (
+              `<div style="display:flex;align-items:baseline;justify-content:space-between;gap:18px;line-height:1.75;font-variant-numeric:tabular-nums">` +
+              `<span style="color:${SZU_PALETTE.inkSecondary}">${escapeTooltipHtml(r.label)}</span>` +
+              `<span style="font-family:'JetBrains Mono',Consolas,monospace;text-align:right;white-space:nowrap">` +
+              `<strong style="color:${swatchColor};font-weight:600">${valText}</strong>` +
+              `<span style="color:${SZU_PALETTE.inkFaint};font-size:11px"> / ${maxText}</span>` +
+              `</span></div>`
+            )
+          })
+          .join('')
+        return `${header}<div>${lines}</div>`
+      },
     },
     radar: {
       radius: '64%',
@@ -260,7 +304,7 @@ const radarOption = computed(() => {
       splitNumber: 4,
       shape: 'polygon',
       axisNameGap: 7,
-      axisName: { color: '#425063', fontSize: 11, fontFamily: "'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', system-ui, sans-serif" },
+      axisName: { color: '#425063', fontSize: 12, fontFamily: "'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', system-ui, sans-serif" },
       splitLine: { lineStyle: { color: 'rgba(24, 47, 83, 0.14)' } },
       axisLine: { lineStyle: { color: 'rgba(24, 47, 83, 0.20)' } },
       splitArea: { show: false },
@@ -297,6 +341,7 @@ const activityRecords = computed(() => asList('activity_records'))
 const feePayments = computed(() => asList('fee_payments'))
 const noticeRecords = computed(() => asList('notice_records'))
 const leaveRecords = computed(() => asList('leave_records'))
+const mentorConsultations = computed(() => asList('mentor_consultations'))
 const awardCandidacies = computed(() => asList('award_candidacies'))
 const pollList = computed(() => asList('poll_participation'))
 
@@ -395,10 +440,6 @@ const certCode = computed(() => {
   return String(raw).trim().toUpperCase()
 })
 
-const certIssuedDate = computed(() =>
-  formatDate(certData.value?.issued_at || certData.value?.generated_at || certData.value?.created_at || new Date().toISOString()),
-)
-
 const certMatrixRects = computed(() => {
   if (!certCode.value) return []
   const cells = buildMatrixCells(certCode.value)
@@ -410,31 +451,6 @@ const certMatrixRects = computed(() => {
   }
   return rects
 })
-
-const printFeeStatus = computed(() => {
-  const rawLabel = certData.value?.fee_status_label || certData.value?.summary?.fee_status_label
-  if (rawLabel) return String(rawLabel)
-  const certFeePaid = certData.value?.metrics?.fee_paid ?? certData.value?.fee_paid
-  if (typeof certFeePaid === 'boolean') return certFeePaid ? '已全部缴清' : '存在待缴'
-  if (!feePayments.value.length) return '无待缴记录'
-  return hasUnpaidFee.value ? '存在待缴' : '已全部缴清'
-})
-
-const printActivities = computed(() => {
-  const fromCert = certData.value?.activities || certData.value?.activity_records
-  const list = Array.isArray(fromCert) && fromCert.length ? fromCert : activityRecords.value
-  return list.slice(0, 10)
-})
-
-const printHonors = computed(() => {
-  const fromCert = certData.value?.honors || certData.value?.award_candidacies
-  return Array.isArray(fromCert) && fromCert.length ? fromCert : awardCandidacies.value
-})
-
-function syncPrintBodyClass(active) {
-  if (typeof document === 'undefined' || !document.body) return
-  document.body.classList.toggle('has-transcript-print-sheet', Boolean(active))
-}
 
 function goModule(tabKey) {
   emit('update:modelValue', false)
@@ -489,7 +505,7 @@ async function handlePrintTranscript() {
       pushToast({ type: 'error', title: '无法打印成绩单', message: certError.value || '未能生成防伪核验码，请稍后重试。' })
       return
     }
-    syncPrintBodyClass(true)
+    printSheetRef.value?.syncPrintBodyClass(true)
     await nextTick()
     if (typeof window !== 'undefined' && typeof window.print === 'function') window.print()
   } finally {
@@ -514,36 +530,34 @@ async function handleOpenPosterModal() {
 async function handleCopyCertCode() {
   const code = certCode.value
   if (!code) return
-  const ok = await copyToClipboard(code)
-  if (ok) {
-    copiedCode.value = true
-    if (copyResetTimer) window.clearTimeout(copyResetTimer)
-    copyResetTimer = window.setTimeout(() => {
-      copiedCode.value = false
-      copyResetTimer = null
-    }, 2000)
-  } else {
-    pushToast({ type: 'error', title: '复制失败', message: '请手动选中防伪核验码进行复制。' })
-  }
+  await copyText(code, {
+    key: 'cert-code',
+    shouldCommit: () => props.modelValue,
+    errorToast: {
+      type: 'error',
+      title: '复制失败',
+      message: '请手动选中防伪核验码进行复制。',
+    },
+  })
 }
 
 watch(
   () => [props.modelValue, props.studentId],
   ([open, id], [prevOpen, prevId] = []) => {
-    syncPrintBodyClass(open)
     if (!open) {
       requestSeq += 1
       certRequestSeq += 1
       loading.value = false
       certLoading.value = false
       posterModalOpen.value = false
+      resetCopyState()
       return
     }
     if (id !== prevId) {
       dossier.value = null
       certData.value = null
       certError.value = ''
-      copiedCode.value = false
+      resetCopyState()
       activeTab.value = 'activities'
       expandedTabs.value = { activities: false, finance: false, notices: false }
     }
@@ -579,8 +593,6 @@ onBeforeUnmount(() => {
   requestSeq += 1
   certRequestSeq += 1
   clearMeterRaf()
-  if (copyResetTimer) window.clearTimeout(copyResetTimer)
-  syncPrintBodyClass(false)
 })
 </script>
 
@@ -594,7 +606,7 @@ onBeforeUnmount(() => {
     @update:model-value="emit('update:modelValue', $event)"
   >
     <template #header-actions>
-      <div class="header-tool-bar" role="group" aria-label="成绩单打印与核验操作">
+      <div class="header-tool-bar" role="group" aria-label="成绩单打印、核验与同学切换">
         <button
           type="button"
           class="hdr-act-btn is-primary"
@@ -625,28 +637,28 @@ onBeforeUnmount(() => {
           <Share2 :size="13" aria-hidden="true" />
           <span>分享海报</span>
         </button>
-      </div>
-      <div v-if="canSwitchStudent" class="step-group" role="group" aria-label="切换相邻同学">
-        <button
-          type="button"
-          class="step-btn"
-          :disabled="!prevId"
-          aria-label="上一位同学"
-          :title="adjacent.prev_real_name ? `上一位：${adjacent.prev_real_name}` : '上一位同学'"
-          @click="prevId && emit('select-student', prevId)"
-        >
-          <ChevronLeft :size="15" aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          class="step-btn"
-          :disabled="!nextId"
-          aria-label="下一位同学"
-          :title="adjacent.next_real_name ? `下一位：${adjacent.next_real_name}` : '下一位同学'"
-          @click="nextId && emit('select-student', nextId)"
-        >
-          <ChevronRight :size="15" aria-hidden="true" />
-        </button>
+        <div v-if="canSwitchStudent" class="step-group" role="group" aria-label="切换相邻同学">
+          <button
+            type="button"
+            class="step-btn"
+            :disabled="!prevId"
+            aria-label="上一位同学"
+            :title="adjacent.prev_real_name ? `上一位：${adjacent.prev_real_name}` : '上一位同学'"
+            @click="prevId && emit('select-student', prevId)"
+          >
+            <ChevronLeft :size="15" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="step-btn"
+            :disabled="!nextId"
+            aria-label="下一位同学"
+            :title="adjacent.next_real_name ? `下一位：${adjacent.next_real_name}` : '下一位同学'"
+            @click="nextId && emit('select-student', nextId)"
+          >
+            <ChevronRight :size="15" aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </template>
 
@@ -709,16 +721,20 @@ onBeforeUnmount(() => {
             <span><i class="lg-line lg-brass" />全班均值</span>
           </span>
         </header>
-        <div v-if="loading && !radarRows.length" class="radar-grid">
-          <div class="skeleton sk-radar" />
-          <div class="skeleton sk-radar" />
+        <div v-if="loading && !radarRows.length" class="radar-sk-wrap">
+          <SkeletonLoader variant="card-grid" :count="2" label="正在加载五维成长雷达" />
         </div>
         <div v-else-if="radarRows.length" class="radar-grid">
           <div class="radar-canvas-box">
             <EChartCanvas :option="radarOption" theme="light" height="244px" aria-label="五维成长雷达图" />
           </div>
           <ul class="delta-list">
-            <li v-for="(row, idx) in radarRows" :key="row.key" class="delta-row">
+            <li
+              v-for="(row, idx) in radarRows"
+              :key="row.key"
+              class="delta-row dossier-stagger-in"
+              :style="getDossierStaggerStyle(idx, 36, 220)"
+            >
               <div class="delta-head">
                 <span class="delta-name" :title="row.label">{{ row.label }}</span>
                 <span class="delta-head-nums mono-meta">
@@ -734,13 +750,16 @@ onBeforeUnmount(() => {
                   :class="row.delta >= 0 ? 'is-pos' : 'is-neg'"
                   :style="{
                     transform: `scaleX(${radarMeterReady ? (row.valuePct / 100).toFixed(4) : 0})`,
-                    '--meter-delay': `${idx * 45}ms`,
+                    '--meter-delay': `${getCappedStaggerMs(idx, 45, 240)}ms`,
                   }"
                 />
                 <span
                   class="delta-meter-avg"
                   :class="{ 'is-ready': radarMeterReady }"
-                  :style="{ left: `${row.avgPct}%` }"
+                  :style="{
+                    left: `${row.avgPct}%`,
+                    '--meter-delay': `${getCappedStaggerMs(idx, 45, 240)}ms`,
+                  }"
                   aria-hidden="true"
                 />
               </div>
@@ -753,8 +772,8 @@ onBeforeUnmount(() => {
 
       <section aria-label="档案明细记录">
         <EditorialTabs v-model="activeTab" :items="tabItems" />
-        <div v-if="loading && !dossier" class="sk-list" aria-busy="true">
-          <div v-for="i in 3" :key="i" class="skeleton sk-item" />
+        <div v-if="loading && !dossier" class="sk-list">
+          <SkeletonLoader variant="list" :count="3" label="正在加载档案明细记录" />
         </div>
 
         <div v-else-if="activeTab === 'activities'" class="tab-body">
@@ -933,7 +952,12 @@ onBeforeUnmount(() => {
             </div>
             <p v-if="!awardCandidacies.length" class="gov-empty">暂无评优候选申报记录</p>
             <div v-else class="award-grid">
-              <article v-for="(aw, idx) in awardCandidacies" :key="aw.candidate_id || idx" class="award-card">
+              <article
+                v-for="(aw, idx) in awardCandidacies"
+                :key="aw.candidate_id || idx"
+                class="award-card dossier-stagger-in"
+                :style="getDossierStaggerStyle(idx, 36, 260)"
+              >
                 <div class="gov-head">
                   <strong class="rec-title">{{ aw.poll_title || '班级评优' }}</strong>
                   <div class="rec-side">
@@ -1006,6 +1030,70 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
+      <section
+        v-if="mentorConsultations.length > 0"
+        class="mentor-guide-card"
+        aria-label="学业导师科研与学业指导纪要"
+      >
+        <header class="mentor-guide-head">
+          <div class="mentor-guide-title-wrap">
+            <ClipboardCheck :size="15" class="mentor-guide-ico" aria-hidden="true" />
+            <h3 class="mentor-guide-title">学业导师科研与学业指导纪要</h3>
+          </div>
+          <span class="mono-meta mentor-guide-count">共 {{ mentorConsultations.length }} 条归档</span>
+        </header>
+
+        <div class="mentor-guide-list">
+          <article
+            v-for="(item, idx) in mentorConsultations"
+            :key="item.consultation_id || item.consultation_no"
+            class="mentor-guide-item dossier-stagger-in"
+            :style="getDossierStaggerStyle(idx, 40, 260)"
+          >
+            <div class="mentor-item-top">
+              <div class="mentor-item-badges">
+                <span class="mono-meta mentor-item-no">{{ item.consultation_no }}</span>
+                <span class="ed-tag is-tech">
+                  {{ MENTOR_TOPIC_MAP[String(item.topic_category || '').toUpperCase()] || item.topic_category || '科研指导' }}
+                </span>
+              </div>
+              <span class="mono-meta mentor-item-date">
+                {{ formatDate(item.completed_at) }}
+              </span>
+            </div>
+
+            <strong class="mentor-item-title">{{ item.topic_title || '学业导师一对一指导' }}</strong>
+
+            <div class="mentor-item-meta mono-meta">
+              <span>指导导师：{{ item.mentor_name || identity.mentorName || '学业导师' }}</span>
+              <span class="mentor-meta-sep" aria-hidden="true">·</span>
+              <span v-if="item.student_rating != null" class="mentor-rating-inline">
+                <Star
+                  v-for="s in 5"
+                  :key="s"
+                  :size="12"
+                  :class="s <= Number(item.student_rating) ? 'is-filled' : 'is-empty'"
+                  aria-hidden="true"
+                />
+                <span>{{ item.student_rating }}/5 星</span>
+              </span>
+              <span v-else>暂未评分</span>
+            </div>
+
+            <div v-if="item.mentor_minutes" class="mentor-minutes-body">
+              <p class="mentor-minutes-text">{{ item.mentor_minutes }}</p>
+              <p v-if="item.follow_up_action" class="mentor-followup-text">
+                <strong>下阶段行动项：</strong>{{ item.follow_up_action }}
+              </p>
+            </div>
+            <div v-else class="mentor-minutes-masked">
+              <Lock :size="13" aria-hidden="true" />
+              <span>指导纪要正文仅对学生本人与指导导师可见</span>
+            </div>
+          </article>
+        </div>
+      </section>
+
       <section class="cert-card" aria-label="官方实践证明防伪凭证">
         <header class="cert-card-head">
           <span class="cert-card-title">官方实践证明防伪凭证</span>
@@ -1014,12 +1102,8 @@ onBeforeUnmount(() => {
           <StatusBadge v-else tone="muted" label="待刷新" size="sm" />
         </header>
 
-        <div v-if="certLoading && !certCode" class="cert-card-body">
-          <div class="skeleton cert-qr-sk" />
-          <div class="cert-info-sk">
-            <div class="skeleton cert-line-sk" />
-            <div class="skeleton cert-line-sk is-short" />
-          </div>
+        <div v-if="certLoading && !certCode" class="cert-card-sk">
+          <SkeletonLoader variant="list" :count="1" label="正在生成官方实践证明防伪凭证" />
         </div>
 
         <div v-else-if="certCode" class="cert-card-body">
@@ -1063,179 +1147,20 @@ onBeforeUnmount(() => {
 
   <TranscriptVerifyModal v-model="verifyModalOpen" :initial-code="certCode" />
   <EditorialDossierCardModal v-model="posterModalOpen" :dossier="dossier" :transcript-cert="certData" :seed="seed" />
-
-  <Teleport to="body">
-    <article v-if="modelValue" class="transcript-print-sheet" aria-hidden="true">
-      <header class="tp-header">
-        <div class="tp-masthead-bar">
-          <SzuJointBrand variant="print" size="md" :full-university-logo="true" />
-          <span class="tp-doc-meta">出具日期：{{ certIssuedDate }}</span>
-        </div>
-        <div class="tp-brand-row">
-          <span class="tp-org">深圳大学 · 人工智能学院 / 大数据系统计算技术国家工程实验室</span>
-          <span class="tp-class-code tp-mono">{{ dossier?.class_info?.class_code || SZU_BRAND.classCode }} · {{ identity.className }}</span>
-        </div>
-        <h1 class="tp-title">{{ identity.className }} · 课外实践与班级履历证明</h1>
-        <div class="tp-code-strip">
-          <span>防伪核验码：<strong>{{ certCode || '—' }}</strong></span>
-          <span>档案状态：与系统档案核对一致</span>
-        </div>
-      </header>
-
-      <section class="tp-section">
-        <h2 class="tp-sec-title">一、学生基本档案</h2>
-        <table class="tp-info-table">
-          <tbody>
-            <tr>
-              <th>姓名</th>
-              <td>{{ identity.name }}</td>
-              <th>学号</th>
-              <td class="tp-mono">{{ identity.studentNo || '—' }}</td>
-              <th>班级职务</th>
-              <td>{{ identity.positionName }}</td>
-            </tr>
-            <tr>
-              <th>学术导师</th>
-              <td>{{ identity.mentorName || '待分配' }}{{ identity.mentorOffice ? `（${identity.mentorOffice}）` : '' }}</td>
-              <th>辅导员</th>
-              <td>{{ identity.counselorName }}</td>
-              <th>所属班级</th>
-              <td>{{ identity.className }}</td>
-            </tr>
-            <tr>
-              <th>政治面貌</th>
-              <td>{{ identity.politicalStatus || '—' }}</td>
-              <th>宿舍房间</th>
-              <td class="tp-mono">{{ identity.dormRoom || '—' }}</td>
-              <th>班费状态</th>
-              <td>{{ printFeeStatus }}</td>
-            </tr>
-            <tr>
-              <th>第二课堂积分</th>
-              <td class="tp-mono">{{ identity.points }} 分</td>
-              <th>综合活跃分</th>
-              <td class="tp-mono">{{ identity.score != null ? fmtNum(identity.score) : '—' }}</td>
-              <th>全班活跃排名</th>
-              <td class="tp-mono">{{ identity.rank != null ? `#${identity.rank} / ${identity.total}` : '—' }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </section>
-
-      <section class="tp-section">
-        <h2 class="tp-sec-title">二、五维成长综合得分</h2>
-        <table class="tp-data-table">
-          <thead>
-            <tr>
-              <th>评估维度</th>
-              <th class="tp-num">本人得分</th>
-              <th class="tp-num">全班均值</th>
-              <th class="tp-num">相对均值</th>
-              <th>原始记录说明</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in radarRows" :key="row.key">
-              <td>{{ row.label }}</td>
-              <td class="tp-num tp-mono">{{ fmtNum(row.value) }} / {{ row.max }}</td>
-              <td class="tp-num tp-mono">{{ fmtNum(row.avg) }}</td>
-              <td class="tp-num tp-mono">{{ row.delta >= 0 ? '+' : '' }}{{ fmtNum(row.delta) }}</td>
-              <td>{{ row.rawDisplay }}</td>
-            </tr>
-            <tr v-if="!radarRows.length">
-              <td colspan="5" class="tp-empty">暂无五维得分记录</td>
-            </tr>
-          </tbody>
-        </table>
-      </section>
-
-      <section class="tp-section">
-        <h2 class="tp-sec-title">三、课外实践与活动出勤记录（近 {{ printActivities.length }} 场）</h2>
-        <table class="tp-data-table">
-          <thead>
-            <tr>
-              <th class="tp-idx">序号</th>
-              <th>活动名称</th>
-              <th>类别</th>
-              <th>时间</th>
-              <th>出勤状态</th>
-              <th class="tp-num">实得积分</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(act, idx) in printActivities" :key="act.activity_id || idx">
-              <td class="tp-idx tp-mono">{{ idx + 1 }}</td>
-              <td>{{ act.title || '班级活动' }}</td>
-              <td>{{ act.category_name || '班级实践' }}</td>
-              <td class="tp-mono">{{ formatDate(act.checkin_time || act.start_time || act.registered_at) }}</td>
-              <td>{{ pickBadge(ATT_MAP, act.attendance_status || act.reg_status, ['已记录', 'muted']).label }}</td>
-              <td class="tp-num tp-mono">{{ Number(act.points_awarded) > 0 ? `+${act.points_awarded}` : '0' }}</td>
-            </tr>
-            <tr v-if="!printActivities.length">
-              <td colspan="6" class="tp-empty">暂无活动出勤记录</td>
-            </tr>
-          </tbody>
-        </table>
-      </section>
-
-      <section class="tp-section">
-        <h2 class="tp-sec-title">四、荣誉记录与班级职务</h2>
-        <div class="tp-honor-box">
-          <p class="tp-honor-line">
-            <strong>现任班级职务：</strong>{{ identity.positionName }} ·
-            <strong>学术导师：</strong>{{ identity.mentorName || '待分配' }} ·
-            <strong>辅导员：</strong>{{ identity.counselorName }}
-          </p>
-          <ul v-if="printHonors.length" class="tp-honor-list">
-            <li v-for="(aw, idx) in printHonors" :key="aw.candidate_id || idx">
-              <span>{{ aw.poll_title || aw.title || '班级评优' }}</span>
-              <span class="tp-mono">
-                （{{
-                  aw.is_within_quota
-                    ? aw.vote_rank
-                      ? `拟入围 #${aw.vote_rank}`
-                      : '已入围'
-                    : pickBadge(QUALIFY_MAP, aw.qualify_status, ['参评记录', 'muted']).label
-                }}{{ aw.honor_tags ? ` · ${aw.honor_tags}` : '' }}）
-              </span>
-            </li>
-          </ul>
-          <p v-else class="tp-honor-empty">本学期暂未申报或产生专项荣誉记录。</p>
-        </div>
-      </section>
-
-      <footer class="tp-footer">
-        <div class="tp-signatures">
-          <div class="tp-sign-col">
-            <div class="tp-sign-label">学术导师签字：</div>
-            <div class="tp-sign-line" />
-            <div class="tp-sign-date">日期：____ 年 __ 月 __ 日</div>
-          </div>
-          <div class="tp-sign-col">
-            <div class="tp-sign-label">辅导员签字（{{ identity.counselorName }}）：</div>
-            <div class="tp-sign-line" />
-            <div class="tp-sign-date">日期：____ 年 __ 月 __ 日</div>
-          </div>
-        </div>
-
-        <div class="tp-verify-corner">
-          <div class="tp-qr-box">
-            <svg width="78" height="78" viewBox="0 0 23 23" shape-rendering="crispEdges">
-              <rect width="23" height="23" fill="#FFFFFF" />
-              <rect v-for="cell in certMatrixRects" :key="`p-${cell.k}`" :x="cell.x" :y="cell.y" width="1" height="1" fill="#141C26" />
-              <rect x="10" y="10" width="3" height="3" fill="#7A0C35" />
-              <rect x="11" y="11" width="1" height="1" fill="#FFFFFF" />
-            </svg>
-          </div>
-          <div class="tp-verify-meta">
-            <div class="tp-verify-title">防伪核验码</div>
-            <div class="tp-verify-code tp-mono">{{ certCode || '—' }}</div>
-            <div class="tp-verify-tip">深圳大学 AI 学院 × 大数据国家工程实验室核验</div>
-          </div>
-        </div>
-      </footer>
-    </article>
-  </Teleport>
+  <TranscriptPrintSheet
+    ref="printSheetRef"
+    :visible="modelValue"
+    :dossier="dossier"
+    :cert-data="certData"
+    :identity="identity"
+    :radar-rows="radarRows"
+    :activity-records="activityRecords"
+    :fee-payments="feePayments"
+    :award-candidacies="awardCandidacies"
+    :mentor-consultations="mentorConsultations"
+    :cert-code="certCode"
+    :cert-matrix-rects="certMatrixRects"
+  />
 </template>
 
 <style scoped>
@@ -1250,8 +1175,7 @@ onBeforeUnmount(() => {
 .rec-main,
 .award-card,
 .sk-list,
-.cert-card-info,
-.cert-info-sk {
+.cert-card-info {
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1331,12 +1255,12 @@ onBeforeUnmount(() => {
   border: 1px solid rgba(255, 255, 255, 0.24);
 }
 .np-name { font-family: var(--font-display); font-size: 21px; font-weight: 600; line-height: 1.15; color: var(--stage-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.np-meta { font-size: 11.5px; color: var(--stage-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.np-meta { font-size: 11.5px; color: var(--stage-muted); white-space: normal; line-height: 1.45; overflow-wrap: anywhere; }
 .np-mentor-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 2px; font-size: 11.5px; color: var(--brass-bright); min-width: 0; }
 .np-mentor-chip { min-width: 0; overflow-wrap: anywhere; }
 .np-mentor-chip strong { color: var(--ink-on-brand); font-weight: 700; white-space: nowrap; }
-.np-mentor-office { font-size: 11px; color: var(--stage-ink); opacity: 0.9; }
-.np-mentor-remark { font-size: 11px; color: var(--jade-bright); }
+.np-mentor-office { font-size: 11.5px; color: var(--stage-ink); opacity: 0.9; }
+.np-mentor-remark { font-size: 11.5px; color: var(--jade-bright); }
 .np-mentor-sep { color: rgba(255, 255, 255, 0.36); }
 .np-counselor-text { color: var(--stage-ink); white-space: nowrap; }
 
@@ -1349,7 +1273,7 @@ onBeforeUnmount(() => {
   padding-left: 16px;
   border-left: 1px solid var(--stage-hairline);
 }
-.np-label { font-size: 11px; color: var(--stage-muted); white-space: nowrap; }
+.np-label { font-size: 11.5px; color: var(--stage-muted); white-space: nowrap; }
 .np-val { font-size: 16px; font-weight: 700; color: var(--stage-ink); line-height: 1.15; white-space: nowrap; }
 .np-val.is-crimson { color: var(--accent-bright); }
 .np-val.is-brass { color: var(--brass-bright); }
@@ -1360,19 +1284,35 @@ onBeforeUnmount(() => {
 .radar-stage { border: 1px solid var(--border-strong); border-top: 2px solid var(--tech-blue); background-color: var(--bg-elevated); box-shadow: var(--shadow-xs); }
 .stage-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--border-default); background-color: var(--bg-canvas); }
 .stage-title { font-family: var(--font-display); font-size: 15px; font-weight: 700; color: var(--ink-primary); white-space: nowrap; }
-.radar-legend { display: inline-flex; align-items: center; gap: 12px; font-size: 11px; color: var(--ink-secondary); }
+.radar-legend { display: inline-flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--ink-secondary); }
 .radar-legend > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .lg-line { display: inline-block; width: 14px; height: 0; }
 .lg-tech { border-top: 2px solid var(--tech-blue); }
 .lg-brass { border-top: 1.5px dashed var(--brass); }
 
 .radar-grid { display: grid; grid-template-columns: minmax(0, 6.8fr) minmax(0, 5.2fr); gap: 1px; background-color: var(--border-default); }
+.radar-sk-wrap { padding: 12px 14px; }
 .radar-canvas-box { background-color: var(--bg-elevated); padding: 6px; min-width: 0; }
-.sk-radar { height: 244px; }
-.sk-item { height: 48px; }
+
+@keyframes dossierCardReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 9px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.dossier-stagger-in {
+  animation: dossierCardReveal 280ms var(--ease-out-expo) backwards;
+  animation-delay: var(--stagger-delay, 0ms);
+}
 
 .delta-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; background-color: var(--bg-canvas); min-width: 0; }
 .delta-row {
+  position: relative;
   flex: 1 1 0;
   display: flex;
   flex-direction: column;
@@ -1383,13 +1323,30 @@ onBeforeUnmount(() => {
   min-width: 0;
   transition: background-color 180ms var(--ease-editorial);
 }
+.delta-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--tech-blue) 0%, var(--brass-bright) 100%);
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 260ms var(--ease-out-expo),
+    opacity 180ms var(--ease-editorial);
+}
 .delta-row:hover { background-color: var(--bg-elevated); }
+.delta-row:hover::before { transform: scaleX(1); opacity: 1; }
 .delta-row:last-child { border-bottom: none; }
 .delta-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .delta-head-nums { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .delta-name { font-size: 12.5px; color: var(--ink-primary); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .delta-val { font-size: 12.5px; color: var(--tech-blue); font-weight: 700; white-space: nowrap; }
-.delta-badge { padding: 0 5px; font-size: 10.5px; font-weight: 600; line-height: 1.48; flex-shrink: 0; }
+.delta-badge { padding: 0 5px; font-size: 11.5px; font-weight: 600; line-height: 1.48; flex-shrink: 0; }
 .delta-badge.is-pos { background-color: var(--jade-soft); color: var(--jade); border: 1px solid var(--jade-border); }
 .delta-badge.is-neg { background-color: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
 
@@ -1406,10 +1363,9 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   transform-origin: left center;
-  will-change: transform;
   background-color: var(--tech-blue);
   transition:
-    transform 520ms var(--ease-editorial) var(--meter-delay, 0ms),
+    transform 560ms var(--ease-out-expo) var(--meter-delay, 0ms),
     background-color 200ms var(--ease-editorial);
 }
 .delta-meter-fill.is-pos { background: linear-gradient(90deg, var(--tech-blue) 0%, var(--tech-blue-mid) 100%); }
@@ -1421,12 +1377,12 @@ onBeforeUnmount(() => {
   width: 2px;
   z-index: 2;
   background-color: var(--brass);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85), 0 0 6px rgba(207, 175, 112, 0.52);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.88);
   transform: translateX(-1px);
   opacity: 0;
   pointer-events: none;
   transition:
-    opacity 320ms var(--ease-editorial),
+    opacity 320ms var(--ease-out-expo) var(--meter-delay, 0ms),
     left 320ms var(--ease-editorial),
     background-color 180ms var(--ease-editorial),
     box-shadow 200ms var(--ease-editorial);
@@ -1444,9 +1400,9 @@ onBeforeUnmount(() => {
 }
 .delta-row:hover .delta-meter-avg {
   background-color: #7A5C24;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.95), 0 0 8px rgba(207, 175, 112, 0.78);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.96);
 }
-.delta-raw { font-size: 11px; color: var(--ink-muted); min-width: 0; }
+.delta-raw { font-size: 11.5px; color: var(--ink-muted); min-width: 0; }
 
 .rec-list { display: flex; flex-direction: column; border: 1px solid var(--border-default); background-color: var(--bg-elevated); }
 .rec-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--border-subtle); min-width: 0; transition: background-color 140ms var(--ease-snap); }
@@ -1482,7 +1438,44 @@ onBeforeUnmount(() => {
 .gov-label, .gov-empty { font-size: 12.5px; }
 .gov-empty { color: var(--ink-muted); }
 
-.award-card { gap: 6px; padding: 11px 13px; border: 1px solid var(--border-default); border-left: 3px solid var(--tech-blue); background-color: var(--bg-elevated); }
+.award-card {
+  position: relative;
+  gap: 6px;
+  padding: 11px 13px;
+  border: 1px solid var(--tech-blue-border);
+  border-top: 2px solid var(--tech-blue);
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-xs);
+  transition:
+    border-color 200ms var(--ease-editorial),
+    box-shadow 240ms var(--ease-out-expo),
+    transform 240ms var(--ease-out-expo);
+}
+.award-card::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  left: -1px;
+  right: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--brass-bright) 62%, var(--tech-blue-bright) 100%);
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 200ms var(--ease-editorial);
+}
+.award-card:hover {
+  border-color: var(--border-brand-navy);
+  transform: translate3d(0, -2px, 0);
+  box-shadow: var(--shadow-card-lift);
+}
+.award-card:hover::before {
+  transform: scaleX(1);
+  opacity: 1;
+}
 .award-meta { font-size: 12px; overflow-wrap: anywhere; }
 .award-milestone { color: var(--tech-blue); font-weight: 700; }
 .award-tag-row { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -1494,16 +1487,180 @@ onBeforeUnmount(() => {
 .jump-link.is-accent, .jump-link:hover { color: var(--accent); border-color: var(--accent); }
 
 .cert-card { border: 1px solid var(--border-strong); border-top: 2px solid var(--accent); background-color: var(--bg-elevated); box-shadow: var(--shadow-xs); }
+
+.mentor-guide-card {
+  border: 1px solid var(--border-strong);
+  border-top: 2px solid var(--tech-blue);
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-xs);
+}
+.mentor-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background-color: var(--bg-canvas);
+  border-bottom: 1px solid var(--border-default);
+}
+.mentor-guide-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.mentor-guide-ico {
+  flex-shrink: 0;
+  color: var(--tech-blue);
+}
+.mentor-guide-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+.mentor-guide-count {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.mentor-guide-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  background-color: var(--bg-canvas);
+}
+.mentor-guide-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-xs);
+  min-width: 0;
+  transition:
+    border-color 200ms var(--ease-editorial),
+    box-shadow 240ms var(--ease-out-expo),
+    transform 240ms var(--ease-out-expo);
+}
+.mentor-guide-item::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: -1px;
+  right: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, var(--tech-blue) 0%, var(--brass-bright) 58%, var(--accent) 100%);
+  transform: scaleX(0);
+  transform-origin: left center;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 200ms var(--ease-editorial);
+}
+.mentor-guide-item:hover {
+  border-color: var(--border-brand-navy);
+  transform: translate3d(0, -2px, 0);
+  box-shadow: var(--shadow-card-lift);
+}
+.mentor-guide-item:hover::before {
+  transform: scaleX(1);
+  opacity: 1;
+}
+.mentor-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mentor-item-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mentor-item-no,
+.mentor-item-date {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.mentor-item-title {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+.mentor-item-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.mentor-meta-sep {
+  color: var(--ink-muted);
+}
+.mentor-rating-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--brass);
+  font-weight: 600;
+}
+.mentor-rating-inline .is-filled {
+  color: var(--brass);
+  fill: var(--brass);
+}
+.mentor-rating-inline .is-empty {
+  color: var(--border-strong);
+}
+.mentor-minutes-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+.mentor-minutes-text {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.mentor-followup-text {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-default);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--tech-blue);
+}
+.mentor-minutes-masked {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  border: 1px dashed var(--border-default);
+  background-color: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+}
 .cert-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 9px 14px; background-color: var(--bg-canvas); border-bottom: 1px solid var(--border-default); }
 .cert-card-title { font-family: var(--font-display); font-size: 14px; font-weight: 700; color: var(--ink-primary); min-width: 0; }
 .cert-card-body { display: flex; align-items: center; gap: 16px; padding: 14px; }
+.cert-card-sk { padding: 12px 14px; }
 .cert-qr-box { flex-shrink: 0; padding: 4px; border: 1px solid var(--border-strong); background-color: var(--surface-card); line-height: 0; }
-.cert-qr-sk { width: 90px; height: 90px; flex-shrink: 0; }
-.cert-info-sk { flex: 1 1 auto; gap: 8px; }
-.cert-line-sk { height: 18px; width: 72%; }
-.cert-line-sk.is-short { width: 48%; }
 .cert-card-info { flex: 1 1 auto; gap: 4px; }
-.cert-code-label { font-size: 11px; color: var(--ink-muted); }
+.cert-code-label { font-size: 11.5px; color: var(--ink-muted); }
 .cert-code-value { font-size: 15px; font-weight: 700; letter-spacing: 0.04em; color: var(--tech-blue); word-break: break-all; }
 .cert-card-hint { font-size: 12px; color: var(--ink-secondary); line-height: 1.45; }
 .cert-card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
@@ -1532,68 +1689,38 @@ onBeforeUnmount(() => {
 .cert-error-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; }
 .cert-error-msg { font-size: 12.5px; color: var(--ink-secondary); }
 
+@media (max-width: 640px) {
+  .header-tool-bar {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    align-items: center;
+    width: 100%;
+    flex-shrink: 1;
+  }
+  .step-group {
+    align-self: center;
+  }
+}
 @media (max-width: 600px) {
   .header-tool-bar { gap: 4px; }
-  .hdr-act-btn { padding: 0 7px; font-size: 11.5px; }
-  .np-kpis { padding-left: 0; border-left: none; padding-top: 12px; border-top: 1px solid var(--stage-hairline); width: 100%; }
+  .hdr-act-btn { padding: 0 5px; gap: 3px; font-size: 11.5px; }
+  .step-btn { width: 28px; height: 28px; }
+  .np-kpis {
+    flex: 1 1 100%;
+    min-width: 0;
+    width: 100%;
+    padding-left: 0;
+    border-left: none;
+    padding-top: 12px;
+    border-top: 1px solid var(--stage-hairline);
+  }
   .radar-grid { grid-template-columns: minmax(0, 1fr); }
   .cert-card-body { flex-direction: column; align-items: flex-start; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .hdr-act-btn, .step-btn, .rec-row, .jump-link, .cert-btn, .delta-row, .delta-meter-fill, .delta-meter-avg, .fold-toggle-btn { transition: none; }
-  .cert-btn:active { transform: none; }
-}
-</style>
-
-<style>
-.transcript-print-sheet { display: none; }
-
-@media print {
-  @page { size: A4 portrait; margin: 13mm 15mm; }
-  body.has-transcript-print-sheet { background-color: #FFFFFF !important; color: #141C26 !important; }
-  body.has-transcript-print-sheet > *:not(.transcript-print-sheet) { display: none !important; }
-  body.has-transcript-print-sheet > .transcript-print-sheet {
-    display: block !important;
-    width: 100%;
-    color: #141C26;
-    background-color: #FFFFFF;
-    font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', system-ui, sans-serif;
-    font-size: 11px;
-    line-height: 1.5;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
-  .transcript-print-sheet .tp-header { border-top: 3px solid #7A0C35; border-bottom: 1.5px solid #141C26; padding: 10px 0; margin-bottom: 14px; }
-  .transcript-print-sheet .tp-masthead-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 8px; margin-bottom: 6px; border-bottom: 1px solid rgba(24, 47, 83, 0.18); }
-  .transcript-print-sheet .tp-brand-row { display: flex; justify-content: space-between; align-items: center; font-size: 10px; font-weight: 600; color: #425063; margin-bottom: 6px; }
-  .transcript-print-sheet .tp-doc-meta, .transcript-print-sheet .tp-class-code { font-size: 10px; color: #425063; white-space: nowrap; }
-  .transcript-print-sheet .tp-title { margin: 0 0 8px; font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif; font-size: 19px; font-weight: 700; letter-spacing: 0.03em; color: #141C26; text-align: center; }
-  .transcript-print-sheet .tp-code-strip { display: flex; justify-content: space-between; align-items: center; padding: 5px 10px; border: 1px solid #141C26; border-left: 3px solid #7A0C35; background-color: #EFF1F4; font-size: 10.5px; }
-  .transcript-print-sheet .tp-section { margin-bottom: 13px; break-inside: avoid; }
-  .transcript-print-sheet .tp-sec-title { margin: 0 0 6px; padding-left: 8px; border-left: 3px solid #182F53; font-family: 'Noto Serif SC', 'Songti SC', Georgia, serif; font-size: 12.5px; font-weight: 700; color: #141C26; }
-  .transcript-print-sheet .tp-info-table, .transcript-print-sheet .tp-data-table { width: 100%; border-collapse: collapse; table-layout: auto; }
-  .transcript-print-sheet .tp-info-table th, .transcript-print-sheet .tp-info-table td, .transcript-print-sheet .tp-data-table th, .transcript-print-sheet .tp-data-table td { border: 1px solid #141C26; padding: 5px 7px; text-align: left; vertical-align: middle; }
-  .transcript-print-sheet .tp-info-table th, .transcript-print-sheet .tp-data-table th { background-color: #EFF1F4; font-weight: 600; color: #141C26; white-space: nowrap; }
-  .transcript-print-sheet .tp-mono { font-family: 'JetBrains Mono', Consolas, monospace; font-variant-numeric: tabular-nums; }
-  .transcript-print-sheet .tp-num { text-align: right !important; white-space: nowrap; }
-  .transcript-print-sheet .tp-idx { width: 36px; text-align: center !important; }
-  .transcript-print-sheet .tp-empty { text-align: center !important; color: #68768A; padding: 8px !important; }
-  .transcript-print-sheet .tp-honor-box { border: 1px solid #141C26; padding: 8px 10px; background-color: #FFFFFF; }
-  .transcript-print-sheet .tp-honor-line { margin: 0 0 5px; }
-  .transcript-print-sheet .tp-honor-list { margin: 0; padding-left: 16px; }
-  .transcript-print-sheet .tp-honor-list li { margin-bottom: 3px; }
-  .transcript-print-sheet .tp-honor-empty { margin: 0; color: #68768A; }
-  .transcript-print-sheet .tp-footer { margin-top: 18px; padding-top: 12px; border-top: 1.5px solid #141C26; display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; break-inside: avoid; }
-  .transcript-print-sheet .tp-signatures { flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
-  .transcript-print-sheet .tp-sign-col { display: flex; flex-direction: column; gap: 10px; }
-  .transcript-print-sheet .tp-sign-label { font-weight: 600; color: #141C26; }
-  .transcript-print-sheet .tp-sign-line { height: 26px; border-bottom: 1px solid #141C26; }
-  .transcript-print-sheet .tp-sign-date { font-size: 10px; color: #425063; }
-  .transcript-print-sheet .tp-verify-corner { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 6px 8px; border: 1px solid #141C26; background-color: #FFFFFF; }
-  .transcript-print-sheet .tp-qr-box { line-height: 0; border: 1px solid #141C26; padding: 2px; background-color: #FFFFFF; }
-  .transcript-print-sheet .tp-verify-meta { display: flex; flex-direction: column; gap: 3px; }
-  .transcript-print-sheet .tp-verify-title { font-size: 10px; font-weight: 700; color: #7A0C35; }
-  .transcript-print-sheet .tp-verify-code { font-size: 11px; font-weight: 700; color: #141C26; letter-spacing: 0.03em; }
-  .transcript-print-sheet .tp-verify-tip { font-size: 9.5px; color: #425063; }
+  .dossier-stagger-in { animation: none; }
+  .delta-meter-avg { opacity: 1; transition: none; }
+  .hdr-act-btn, .step-btn, .rec-row, .jump-link, .cert-btn, .delta-row, .delta-row::before, .delta-meter-fill, .delta-meter-avg, .fold-toggle-btn, .award-card, .award-card::before, .mentor-guide-item, .mentor-guide-item::before { transition: none; }
+  .cert-btn:active, .award-card:hover, .mentor-guide-item:hover { transform: none; }
 }
 </style>

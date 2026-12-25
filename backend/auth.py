@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import json
+import logging
+import math
 import os
+import re
 import secrets
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import jwt
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -18,12 +25,153 @@ from backend.db import load_project_env, query_all, query_one
 
 load_project_env()
 
+logger = logging.getLogger("szu_ieee.backend.auth")
+
+DEFAULT_JWT_SECRET_KEY: str = "ieee202401-honor-class-affairs-platform-jwt-secret-2026"
+_KNOWN_WEAK_JWT_SECRETS = frozenset(
+    {
+        DEFAULT_JWT_SECRET_KEY,
+        "change-me-in-production",
+        "secret",
+        "changeme",
+        "dev-secret",
+        "development-secret",
+        "your-secret-key",
+    }
+)
+JWT_MIN_SECRET_BYTES: int = 32
+JWT_MAX_TOKEN_BYTES: int = 4096
+JWT_MAX_FUTURE_IAT_SKEW_SECONDS: int = 60
+JWT_ALLOWED_ALGORITHM: str = "HS256"
+_B64URL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ALLOWED_USER_TYPES = frozenset({"STUDENT", "TEACHER"})
+_ALLOWED_ROLES = frozenset({"STUDENT", "COMMITTEE", "TEACHER"})
+
+APP_ENV: str = (os.environ.get("APP_ENV") or "development").strip() or "development"
 JWT_SECRET_KEY: str = (
     os.environ.get("JWT_SECRET_KEY")
-    or "ieee202401-honor-class-affairs-platform-jwt-secret-2026"
+    or os.environ.get("JWT_SECRET")
+    or DEFAULT_JWT_SECRET_KEY
 )
-JWT_ALGORITHM: str = os.environ.get("JWT_ALGORITHM") or "HS256"
+JWT_SECRET: str = JWT_SECRET_KEY
+JWT_ALGORITHM: str = (os.environ.get("JWT_ALGORITHM") or JWT_ALLOWED_ALGORITHM).strip() or JWT_ALLOWED_ALGORITHM
 JWT_EXPIRE_HOURS: int = int(os.environ.get("JWT_EXPIRE_HOURS") or "24")
+
+
+def validate_security_config(
+    *,
+    app_env: Optional[str] = None,
+    jwt_secret: Optional[str] = None,
+    allow_default_in_prod: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """生产级 JWT 启动与运行时安全配置校验。
+
+    - 检测 APP_ENV（默认 development）与当前 JWT_SECRET_KEY / JWT_SECRET；
+    - 识别默认开发密钥、已知弱口令或字节长度不足 32 字节的密钥；
+    - 当 APP_ENV=production 且未设置 ALLOW_DEFAULT_JWT_IN_PROD=1 时，
+      使用弱/默认密钥或非 HS256 算法直接抛出 RuntimeError 阻断上线；
+    - 开发/本地测试模式下仅打印清晰日志，不影响一键启动。
+    """
+    effective_env = (
+        app_env
+        if app_env is not None
+        else (os.environ.get("APP_ENV") or APP_ENV or "development")
+    ).strip() or "development"
+
+    if jwt_secret is not None:
+        effective_secret = str(jwt_secret)
+    else:
+        env_secret = os.environ.get("JWT_SECRET_KEY")
+        if env_secret is None:
+            env_secret = os.environ.get("JWT_SECRET")
+        effective_secret = env_secret if env_secret is not None else JWT_SECRET_KEY
+
+    if allow_default_in_prod is None:
+        effective_allow_default = os.environ.get("ALLOW_DEFAULT_JWT_IN_PROD", "").strip() == "1"
+    else:
+        effective_allow_default = bool(allow_default_in_prod)
+
+    effective_alg = (os.environ.get("JWT_ALGORITHM") or JWT_ALGORITHM or JWT_ALLOWED_ALGORITHM).strip()
+    secret_bytes = effective_secret.encode("utf-8")
+    secret_length = len(secret_bytes)
+
+    is_default_secret = hmac.compare_digest(effective_secret, DEFAULT_JWT_SECRET_KEY)
+    is_known_weak = effective_secret.strip().lower() in _KNOWN_WEAK_JWT_SECRETS
+    is_too_short = secret_length < JWT_MIN_SECRET_BYTES
+    is_weak_secret = (not effective_secret.strip()) or is_default_secret or is_known_weak or is_too_short
+    is_invalid_alg = effective_alg != JWT_ALLOWED_ALGORITHM
+    is_production = effective_env.lower() == "production"
+
+    issues: List[str] = []
+    if is_default_secret:
+        issues.append("using_default_dev_jwt_secret")
+    elif is_known_weak or not effective_secret.strip():
+        issues.append("using_weak_jwt_secret")
+    if is_too_short:
+        issues.append(f"jwt_secret_too_short(<{JWT_MIN_SECRET_BYTES}_bytes)")
+    if is_invalid_alg:
+        issues.append(f"unsupported_jwt_algorithm({effective_alg})")
+
+    if is_production and is_invalid_alg:
+        msg = (
+            f"安全启动拦截：生产环境禁止使用非 {JWT_ALLOWED_ALGORITHM} 的 JWT 签名算法 "
+            f"(当前 JWT_ALGORITHM={effective_alg!r})。"
+        )
+        logger.error(msg)
+        raise RuntimeError(msg)
+
+    if is_production and is_weak_secret and not effective_allow_default:
+        msg = (
+            "安全启动拦截：检测到 APP_ENV=production 但当前 JWT 密钥为默认开发密钥或长度不足 "
+            f"{JWT_MIN_SECRET_BYTES} 字节 (issues={', '.join(issues)})。"
+            "请配置高熵随机环境变量 JWT_SECRET_KEY (>=32 字节)，或在明确知情时设置 ALLOW_DEFAULT_JWT_IN_PROD=1。"
+        )
+        logger.error(msg)
+        raise RuntimeError(msg)
+
+    if is_weak_secret or is_invalid_alg:
+        if is_production:
+            logger.warning(
+                "生产环境已显式启用 ALLOW_DEFAULT_JWT_IN_PROD=1，当前仍存在 JWT 安全风险 (%s)，请尽快替换为 >=%d 字节强随机密钥",
+                ", ".join(issues),
+                JWT_MIN_SECRET_BYTES,
+            )
+        elif is_too_short or is_invalid_alg:
+            logger.warning(
+                "当前运行于 %s 模式，JWT 配置存在弱项 (%s)；生产部署前请设置 >=%d 字节 JWT_SECRET_KEY 并使用 %s",
+                effective_env,
+                ", ".join(issues),
+                JWT_MIN_SECRET_BYTES,
+                JWT_ALLOWED_ALGORITHM,
+            )
+        else:
+            logger.info(
+                "当前运行于 %s 模式，正在使用内置开发 JWT 密钥；生产部署 (APP_ENV=production) 前请配置 >=%d 字节随机 JWT_SECRET_KEY",
+                effective_env,
+                JWT_MIN_SECRET_BYTES,
+            )
+    else:
+        logger.info(
+            "JWT 安全配置校验通过 (APP_ENV=%s, alg=%s, secret_bytes=%d)",
+            effective_env,
+            effective_alg,
+            secret_length,
+        )
+
+    return {
+        "app_env": effective_env,
+        "is_production": is_production,
+        "jwt_algorithm": effective_alg,
+        "jwt_secret_length": secret_length,
+        "using_default_secret": is_default_secret,
+        "is_weak_secret": is_weak_secret,
+        "allow_default_in_prod": effective_allow_default,
+        "status": "warning" if (is_weak_secret or is_invalid_alg) else "ok",
+        "issues": issues,
+    }
+
+
+SECURITY_CONFIG_STATUS: Dict[str, Any] = validate_security_config()
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _PBKDF2_SCHEME: str = "pbkdf2_sha256"
@@ -136,12 +284,22 @@ def needs_password_rehash(stored_hash: Optional[str]) -> bool:
     return not stored_hash or not str(stored_hash).strip().startswith(_PBKDF2_CURRENT_PREFIX)
 
 
+def compute_pwd_fingerprint(password_hash: str) -> str:
+    """计算密码哈希的 12 位不可逆指纹，用于改密后即时吊销旧设备 JWT。"""
+    return hashlib.sha256(str(password_hash or "").encode("utf-8")).hexdigest()[:12]
+
+
 def normalize_person_name(raw: str) -> str:
     """将姓名中的异体分隔点统一规范为标准中圆点 `·`。"""
     s = (raw or "").strip()
     for ch in (".", "•", "・", "∙", "⋅", "．"):
         s = s.replace(ch, "·")
     return s
+
+
+_CLASS_LIST_CACHE_TTL_SECONDS: float = 30.0
+_CLASS_LIST_CACHE_LOCK = threading.Lock()
+_CLASS_LIST_CACHE: Optional[Tuple[float, List[Dict[str, Any]]]] = None
 
 
 def _format_class_row(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -154,13 +312,55 @@ def _format_class_row(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _clone_class_list(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [dict(item) for item in items]
+
+
+def invalidate_class_list_cache() -> None:
+    """主动清空 class_info 进程内 TTL 缓存（如新学生注册刷新班级人数后）。"""
+    global _CLASS_LIST_CACHE
+    with _CLASS_LIST_CACHE_LOCK:
+        _CLASS_LIST_CACHE = None
+
+
+def get_cached_class_list(
+    tag: str = "查询全平台可切换年级班级列表（30s TTL 缓存）",
+    *,
+    force_refresh: bool = False,
+) -> List[Dict[str, Any]]:
+    """带 30 秒线程安全 TTL 缓存的全平台班级清单，返回新字典列表防调用方误改。"""
+    global _CLASS_LIST_CACHE
+    now = time.monotonic()
+    cached = _CLASS_LIST_CACHE
+    if (
+        not force_refresh
+        and cached is not None
+        and (now - cached[0]) < _CLASS_LIST_CACHE_TTL_SECONDS
+    ):
+        return _clone_class_list(cached[1])
+
+    with _CLASS_LIST_CACHE_LOCK:
+        now = time.monotonic()
+        cached = _CLASS_LIST_CACHE
+        if (
+            not force_refresh
+            and cached is not None
+            and (now - cached[0]) < _CLASS_LIST_CACHE_TTL_SECONDS
+        ):
+            return _clone_class_list(cached[1])
+
+        rows = query_all(
+            "SELECT class_id, class_code, class_name, grade_year, student_count "
+            "FROM class_info ORDER BY grade_year ASC, class_id ASC",
+            tag=tag,
+        )
+        formatted = [_format_class_row(r) for r in rows]
+        _CLASS_LIST_CACHE = (time.monotonic(), formatted)
+        return _clone_class_list(formatted)
+
+
 def load_available_classes(tag: str = "查询全平台可切换年级班级列表") -> List[Dict[str, Any]]:
-    rows = query_all(
-        "SELECT class_id, class_code, class_name, grade_year, student_count "
-        "FROM class_info ORDER BY grade_year ASC, class_id ASC",
-        tag=tag,
-    )
-    return [_format_class_row(r) for r in rows]
+    return get_cached_class_list(tag=tag)
 
 
 def _extract_first(row: Dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -364,6 +564,30 @@ def load_committee_by_position(
     return None
 
 
+def load_teacher_by_no(
+    teacher_no: str,
+    *,
+    include_password: bool = False,
+    tag: str = "认证查询教师档案",
+) -> Optional[Dict[str, Any]]:
+    raw = (teacher_no or "").strip()
+    if not raw:
+        return None
+    teacher_cols = f"{_TEACHER_SAFE_COLUMNS}, t.password_hash" if include_password else _TEACHER_SAFE_COLUMNS
+    row = query_one(
+        f"""
+        SELECT {teacher_cols}
+        FROM teacher t
+        JOIN class_info ci ON ci.class_id = t.class_id
+        WHERE t.teacher_no = %s
+        LIMIT 1
+        """,
+        (raw,),
+        tag=tag,
+    )
+    return _build_teacher_profile(row) if row else None
+
+
 def load_teacher_by_identifier(
     identifier: str,
     *,
@@ -373,29 +597,25 @@ def load_teacher_by_identifier(
     raw = (identifier or "").strip()
     if not raw:
         return None
+    # 第一段优先按教工号走唯一索引 uk_teacher_no 精确点查，避免 OR 触发全表扫描与临时排序
+    teacher = load_teacher_by_no(raw, include_password=include_password, tag=tag)
+    if teacher:
+        return teacher
+    # 第二段回退按真实姓名查询，完全兼容“工号或姓名登录”
     teacher_cols = f"{_TEACHER_SAFE_COLUMNS}, t.password_hash" if include_password else _TEACHER_SAFE_COLUMNS
     row = query_one(
         f"""
         SELECT {teacher_cols}
         FROM teacher t
         JOIN class_info ci ON ci.class_id = t.class_id
-        WHERE t.teacher_no = %s OR t.real_name = %s
+        WHERE t.real_name = %s
         ORDER BY t.teacher_id ASC
         LIMIT 1
         """,
-        (raw, normalize_person_name(raw)),
+        (normalize_person_name(raw),),
         tag=tag,
     )
     return _build_teacher_profile(row) if row else None
-
-
-def load_teacher_by_no(
-    teacher_no: str,
-    *,
-    include_password: bool = False,
-    tag: str = "认证查询教师档案",
-) -> Optional[Dict[str, Any]]:
-    return load_teacher_by_identifier(teacher_no, include_password=include_password, tag=tag)
 
 
 def resolve_actor_from_db(
@@ -430,6 +650,7 @@ def resolve_actor_from_db(
 def create_access_token(
     user_profile: Dict[str, Any],
     expires_hours: Optional[int] = None,
+    pwd_fp: Optional[str] = None,
 ) -> str:
     exp_hours = expires_hours if expires_hours is not None else JWT_EXPIRE_HOURS
     now = datetime.now(timezone.utc)
@@ -452,12 +673,107 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(hours=exp_hours)).timestamp()),
     }
-    return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+    effective_pwd_fp = (pwd_fp or "").strip() if pwd_fp else ""
+    if not effective_pwd_fp:
+        raw_pwd_hash = user_profile.get("_password_hash")
+        if raw_pwd_hash:
+            effective_pwd_fp = compute_pwd_fingerprint(str(raw_pwd_hash))
+    if effective_pwd_fp:
+        payload["pwd_fp"] = effective_pwd_fp
+    return jwt.encode(
+        payload,
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALLOWED_ALGORITHM,
+        headers={"typ": "JWT"},
+    )
+
+
+def _raise_invalid_token(detail: str = "无效的认证令牌 (Invalid JWT Token)") -> None:
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _b64url_decode_strict(segment: str) -> bytes:
+    if not segment or not _B64URL_SEGMENT_RE.fullmatch(segment):
+        raise ValueError("Invalid base64url segment")
+    padding = "=" * (-len(segment) % 4)
+    try:
+        return base64.urlsafe_b64decode(segment + padding)
+    except Exception as exc:
+        raise ValueError("Failed to decode base64url segment") from exc
+
+
+def _is_valid_numeric_timestamp(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+    )
 
 
 def decode_access_token(token: str) -> Dict[str, Any]:
+    """严格解码并校验 HS256 JWT，防御超长 DoS、alg:none 降级、时序侧信道与异常时间戳篡改。"""
+    if not isinstance(token, str) or not token or any(ch.isspace() for ch in token):
+        _raise_invalid_token()
+
     try:
-        return jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        token_bytes = token.encode("ascii")
+    except UnicodeEncodeError:
+        _raise_invalid_token()
+
+    if len(token_bytes) > JWT_MAX_TOKEN_BYTES:
+        _raise_invalid_token("认证令牌长度超出安全上限 (Token Too Long)")
+
+    parts = token.split(".")
+    if len(parts) != 3:
+        _raise_invalid_token()
+    header_b64, payload_b64, sig_b64 = parts
+    if not header_b64 or not payload_b64 or not sig_b64:
+        _raise_invalid_token()
+
+    # 1. 严格校验 JWT Header：必须显式声明 alg == "HS256" 与 typ == "JWT"（拒绝对 alg: none 等算法降级）
+    try:
+        header_raw = _b64url_decode_strict(header_b64)
+        header = json.loads(header_raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        _raise_invalid_token()
+
+    if not isinstance(header, dict):
+        _raise_invalid_token()
+    if header.get("alg") != JWT_ALLOWED_ALGORITHM or header.get("typ") != "JWT":
+        _raise_invalid_token("无效的认证令牌头部算法或类型 (Unsupported JWT Header)")
+
+    # 2. 使用 hmac.compare_digest 恒定时间比对 HMAC-SHA256 签名，防时序侧信道攻击
+    try:
+        provided_sig = _b64url_decode_strict(sig_b64)
+    except ValueError:
+        _raise_invalid_token()
+
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    expected_sig = hmac.new(
+        JWT_SECRET_KEY.encode("utf-8"),
+        signing_input,
+        hashlib.sha256,
+    ).digest()
+    if len(provided_sig) != len(expected_sig) or not hmac.compare_digest(provided_sig, expected_sig):
+        _raise_invalid_token()
+
+    # 3. 通过 PyJWT 完成负载解析与过期时间二次验证
+    try:
+        claims = jwt.decode(
+            token,
+            JWT_SECRET_KEY,
+            algorithms=[JWT_ALLOWED_ALGORITHM],
+            options={
+                "require": ["exp", "iat", "sub"],
+                "verify_signature": True,
+                "verify_exp": True,
+                "verify_iat": False,
+            },
+        )
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -470,6 +786,43 @@ def decode_access_token(token: str) -> Dict[str, Any]:
             detail="无效的认证令牌 (Invalid JWT Token)",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+    if not isinstance(claims, dict):
+        _raise_invalid_token()
+
+    # 4. 严格校验 exp / iat（不允许未来时间超前 > 60s 的异常签发时间）
+    now_ts = time.time()
+    exp_val = claims.get("exp")
+    iat_val = claims.get("iat")
+    if not _is_valid_numeric_timestamp(exp_val) or not _is_valid_numeric_timestamp(iat_val):
+        _raise_invalid_token("无效的认证令牌时间戳声明 (Invalid JWT Timestamps)")
+
+    exp_f = float(exp_val)
+    iat_f = float(iat_val)
+    if now_ts > exp_f:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="登录凭证已过期，请重新登录或切换演示角色",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if iat_f <= 0 or iat_f > exp_f or iat_f > now_ts + JWT_MAX_FUTURE_IAT_SKEW_SECONDS:
+        _raise_invalid_token("无效的认证令牌：签发时间异常 (Invalid JWT iat)")
+
+    # 5. 严格校验必需主体字段
+    sub = claims.get("sub")
+    user_type = claims.get("user_type")
+    user_id = claims.get("user_id")
+    role = claims.get("role")
+    if not isinstance(sub, str) or not sub.strip():
+        _raise_invalid_token("无效的认证令牌：缺少主体标识 (Missing sub)")
+    if not isinstance(user_type, str) or user_type not in _ALLOWED_USER_TYPES:
+        _raise_invalid_token("无效的认证令牌：非法用户类型 (Invalid user_type)")
+    if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
+        _raise_invalid_token("无效的认证令牌：非法用户编号 (Invalid user_id)")
+    if not isinstance(role, str) or role not in _ALLOWED_ROLES:
+        _raise_invalid_token("无效的认证令牌：非法角色声明 (Invalid role)")
+
+    return claims
 
 
 def _apply_teacher_class_override(user: Dict[str, Any], request: Request) -> Dict[str, Any]:
@@ -520,11 +873,16 @@ def get_current_user(
         claims = decode_access_token(credentials.credentials)
         account = str(claims.get("sub") or "")
         if str(claims.get("user_type") or "") == "TEACHER":
-            profile = load_teacher_by_identifier(account, tag="JWT 校验加载教师身份")
+            profile = load_teacher_by_no(
+                account,
+                include_password=True,
+                tag="JWT 校验加载教师身份",
+            )
         else:
             profile = load_student_by_no(
                 account,
                 prefer_student_view=(str(claims.get("role") or "") == "STUDENT"),
+                include_password=True,
                 tag="JWT 校验加载学生/班委身份",
             )
         if not profile:
@@ -533,6 +891,16 @@ def get_current_user(
                 detail=f"令牌对应的数据库用户不存在或已失效 ({account})",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+        token_pwd_fp = claims.get("pwd_fp")
+        if token_pwd_fp:
+            db_pwd_hash = str(profile.get("_password_hash") or "")
+            expected_pwd_fp = compute_pwd_fingerprint(db_pwd_hash)
+            if not hmac.compare_digest(str(token_pwd_fp), expected_pwd_fp):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="登录密码已变更，请重新登录",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
         if str(profile.get("status") or "ACTIVE").upper() == "SUSPENDED":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

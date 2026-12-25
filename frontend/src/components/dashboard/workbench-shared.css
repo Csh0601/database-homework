@@ -1,21 +1,21 @@
 .wb-root {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 24px;
   min-width: 0;
 }
 
 .wb-root--spacious {
-  gap: 24px;
+  gap: 28px;
 }
 
 .wb-skeleton-stack,
 .wb-slot-anchor {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
   min-width: 0;
-  scroll-margin-top: 20px;
+  scroll-margin-top: 24px;
 }
 
 .wb-hero-grid {
@@ -29,15 +29,15 @@
 .wb-hero-card {
   position: relative;
   isolation: isolate;
-  --spot-x: 78%;
-  --spot-y: 16%;
-  --spot-size: 440px;
+  --spot-x: 50%;
+  --spot-y: 50%;
+  --spot-size: 340px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 18px;
   padding: 24px 26px;
-  background-color: var(--surface-card);
+  background-color: var(--surface-elevated);
   border: 1px solid var(--border-default);
   box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
   min-width: 0;
@@ -81,12 +81,12 @@
   inset: 0;
   pointer-events: none;
   z-index: -1;
-  opacity: var(--spot-opacity, 0.34);
+  opacity: var(--spot-opacity, 0);
   background: radial-gradient(
     var(--spot-size) circle at var(--spot-x) var(--spot-y),
     var(--spotlight-warm) 0%,
-    var(--spotlight-wine) 38%,
-    transparent 72%
+    var(--spotlight-wine) 34%,
+    transparent 66%
   );
   transition: opacity 220ms var(--ease-editorial);
 }
@@ -97,7 +97,7 @@
 }
 
 .wb-hero-card:hover::after {
-  opacity: var(--spot-opacity, 0.85);
+  opacity: var(--spot-opacity, 0.55);
 }
 
 .wb-card-top {
@@ -114,6 +114,9 @@
   flex-wrap: wrap;
   gap: 7px;
   min-width: 0;
+}
+
+.wb-card-top > .wb-chip-group {
   flex: 1 1 240px;
 }
 
@@ -160,6 +163,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  margin-top: 4px;
   min-width: 0;
 }
 
@@ -261,10 +265,10 @@
 .wb-kbd {
   flex-shrink: 0;
   padding: 2px 6px;
-  background-color: var(--surface-card);
+  background-color: var(--surface-elevated);
   border: 1px solid var(--border-default);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-secondary);
   transition:
@@ -320,7 +324,7 @@
 
 .wb-kpi-tile:hover {
   transform: translateY(-2px);
-  background-color: var(--surface-card);
+  background-color: var(--surface-elevated);
   box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
   border-color: var(--border-hover-paper);
 }
@@ -453,6 +457,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 14px;
+  padding-top: 4px;
 }
 
 .wb-section-title {
@@ -521,7 +526,7 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 14px;
-  padding: 16px 22px;
+  padding: 18px 22px 14px;
   border-bottom: 1px solid var(--border-subtle);
   min-width: 0;
 }
@@ -630,14 +635,20 @@
 .wb-badge {
   display: inline-flex;
   align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  font-size: 11.5px;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: var(--radius-none);
+  border: 1px solid transparent;
+  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
+  font-family: var(--font-sans);
+  font-size: 12px;
   font-weight: 600;
-  line-height: 1;
+  line-height: 1.35;
+  letter-spacing: 0.015em;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex-shrink: 0;
-  border: 1px solid transparent;
 }
 
 .wb-badge.is-navy {
@@ -649,7 +660,7 @@
 .wb-badge.is-wine {
   background-color: var(--accent-soft);
   border-color: var(--accent-border);
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .wb-badge.is-jade {
@@ -666,7 +677,7 @@
 
 .wb-badge.is-muted {
   background-color: var(--bg-subtle);
-  border-color: var(--border-subtle);
+  border-color: var(--border-default);
   color: var(--ink-secondary);
 }
 
@@ -674,6 +685,7 @@
   background-color: var(--tech-blue);
   border-color: var(--tech-blue);
   color: var(--ink-on-brand);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-xs);
 }
 
 .wb-list {
@@ -845,7 +857,7 @@
   gap: 4px;
   height: 30px;
   padding: 0 11px;
-  background-color: var(--surface-card);
+  background-color: var(--surface-elevated);
   border: 1px solid var(--border-default);
   font-size: 12.5px;
   font-weight: 600;
@@ -973,11 +985,11 @@
 
 .wb-seg-btn:hover:not(.is-active):not(:disabled) {
   color: var(--ink-primary);
-  background-color: rgba(255, 255, 255, 0.55);
+  background-color: var(--surface-hover);
 }
 
 .wb-seg-btn.is-active {
-  background-color: var(--surface-card);
+  background-color: var(--surface-elevated);
   border-color: var(--border-default);
   color: var(--ink-primary);
   font-weight: 700;
@@ -1010,12 +1022,7 @@
 }
 
 @media (max-width: 1024px) {
-  .wb-hero-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (max-width: 900px) {
+  .wb-hero-grid,
   .wb-split-grid {
     grid-template-columns: 1fr;
   }

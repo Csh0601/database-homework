@@ -390,6 +390,8 @@ export class ApiClientError extends Error {
       rawSqlError = null,
       data = null,
       traceLogId = null,
+      requestId = null,
+      retryAfter = null,
     } = opts
     super(message || '请求处理失败')
     this.name = 'ApiClientError'
@@ -404,7 +406,156 @@ export class ApiClientError extends Error {
     this.rawSqlError = rawSqlError || null
     this.data = data
     this.traceLogId = traceLogId
+    this.requestId = requestId || null
+    if (Number.isFinite(Number(retryAfter)) && Number(retryAfter) > 0) {
+      this.retryAfter = Math.ceil(Number(retryAfter))
+    }
   }
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 20000
+const GET_RETRY_DELAY_MS = 350
+const GET_MAX_RETRIES = 1
+const RETRYABLE_GATEWAY_STATUSES = new Set([502, 503, 504])
+const API_NETWORK_ISSUE_EVENT = 'szu:api-network-issue'
+const API_RECOVERED_EVENT = 'szu:api-recovered'
+
+function emitApiNetworkIssue(detail) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(API_NETWORK_ISSUE_EVENT, { detail }))
+  }
+}
+
+function emitApiRecovered(detail = {}) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(API_RECOVERED_EVENT, { detail }))
+  }
+}
+
+function resolveTimeoutMs(raw) {
+  if (raw === 0) return 0
+  if (raw === undefined || raw === null) return DEFAULT_REQUEST_TIMEOUT_MS
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_REQUEST_TIMEOUT_MS
+}
+
+function extractRequestId(headers) {
+  if (!headers || typeof headers.get !== 'function') return null
+  const val = headers.get('X-Request-Id') || headers.get('x-request-id') || ''
+  const trimmed = String(val).trim()
+  return trimmed || null
+}
+
+function parseRetryAfterSeconds(headerVal) {
+  if (headerVal === null || headerVal === undefined) return null
+  const raw = String(headerVal).trim()
+  if (!raw) return null
+  const numeric = Number(raw)
+  if (Number.isFinite(numeric) && numeric > 0) return Math.ceil(numeric)
+  const parsedDate = Date.parse(raw)
+  if (Number.isFinite(parsedDate)) {
+    const diffSec = Math.ceil((parsedDate - Date.now()) / 1000)
+    return diffSec > 0 ? diffSec : null
+  }
+  return null
+}
+
+function createAbortError(originalError) {
+  const err = new ApiClientError({
+    message: '请求已取消',
+    status: 0,
+    code: 'REQUEST_ABORTED',
+    data: {
+      originalError: String(originalError || 'AbortError'),
+      aborted: true,
+    },
+  })
+  err.name = 'AbortError'
+  return err
+}
+
+function waitWithAbort(delayMs, externalSignal) {
+  return new Promise((resolve, reject) => {
+    if (externalSignal?.aborted) {
+      reject(createAbortError(externalSignal.reason || 'AbortError'))
+      return
+    }
+    let timerId = null
+    const onAbort = () => {
+      if (timerId !== null) clearTimeout(timerId)
+      reject(createAbortError(externalSignal?.reason || 'AbortError'))
+    }
+    if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+      externalSignal.addEventListener('abort', onAbort, { once: true })
+    }
+    timerId = setTimeout(() => {
+      if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+        externalSignal.removeEventListener('abort', onAbort)
+      }
+      resolve()
+    }, delayMs)
+  })
+}
+
+async function fetchWithTimeout(url, fetchInit, timeoutMs, externalSignal) {
+  if (externalSignal?.aborted) {
+    throw { kind: 'external-abort', error: externalSignal.reason || new DOMException('Aborted', 'AbortError') }
+  }
+
+  const canAbort = typeof AbortController !== 'undefined'
+  const controller = canAbort ? new AbortController() : null
+  let timedOut = false
+  let timeoutId = null
+
+  const onExternalAbort = () => {
+    controller?.abort(externalSignal?.reason)
+  }
+
+  if (controller && externalSignal && typeof externalSignal.addEventListener === 'function') {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+
+  if (controller && timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+  }
+
+  try {
+    return await fetch(url, {
+      ...fetchInit,
+      ...(controller ? { signal: controller.signal } : externalSignal ? { signal: externalSignal } : {}),
+    })
+  } catch (err) {
+    if (timedOut) {
+      throw { kind: 'timeout', error: err }
+    }
+    if (externalSignal?.aborted || err?.name === 'AbortError') {
+      throw { kind: 'external-abort', error: err }
+    }
+    throw { kind: 'network', error: err }
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId)
+    if (controller && externalSignal && typeof externalSignal.removeEventListener === 'function') {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
+  }
+}
+
+function translateServerErrorMessage(status, rawMessage) {
+  const clean = String(rawMessage || '').trim()
+  const looksGenericOrHtml =
+    !clean ||
+    /<[a-z][\s\S]*>/i.test(clean) ||
+    /^请求失败\s*\(HTTP\s*\d+\)$/i.test(clean) ||
+    /^(Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error)$/i.test(clean)
+
+  if (!looksGenericOrHtml) return clean
+  if (status === 502) return '服务网关暂时不可达，请稍后重试'
+  if (status === 503) return '服务正在维护或访问量较高，请稍后重试'
+  if (status === 504) return '服务响应超时，请稍后重试'
+  return '服务暂时出现异常，请稍后重试'
 }
 
 function buildRequestUrl(endpoint, params) {
@@ -491,9 +642,13 @@ export async function apiClient(endpoint, options = {}) {
     body = undefined,
     headers: customHeaders = {},
     silentTriggerBanner = false,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    noRetry = false,
+    signal: externalSignal = undefined,
     ...restOptions
   } = options
 
+  const normalizedMethod = String(method || 'GET').toUpperCase()
   const url = buildRequestUrl(endpoint, params)
   const activePersona = getActivePersona()
   const headers = buildRequestHeaders(customHeaders, activePersona)
@@ -521,29 +676,95 @@ export async function apiClient(endpoint, options = {}) {
     fetchBody = JSON.stringify(body)
   }
 
+  const effectiveTimeoutMs = resolveTimeoutMs(timeoutMs)
+  const canRetryGet = normalizedMethod === 'GET' && noRetry !== true
+  const maxRetries = canRetryGet ? GET_MAX_RETRIES : 0
+  const fetchInit = {
+    method: normalizedMethod,
+    headers,
+    body: fetchBody,
+    ...restOptions,
+  }
+
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now())
   const startMark = now()
-  let response
-  try {
-    response = await fetch(url, {
-      method: method.toUpperCase(),
-      headers,
-      body: fetchBody,
-      ...restOptions,
-    })
-  } catch (networkErr) {
-    throw new ApiClientError({
-      message: '网络连接异常，请确认后端 FastAPI 服务 (127.0.0.1:8000) 已启动',
-      status: 0,
-      code: 'NETWORK_ERROR',
-      data: { originalError: String(networkErr) },
-    })
+  let response = null
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      response = await fetchWithTimeout(url, fetchInit, effectiveTimeoutMs, externalSignal)
+    } catch (failure) {
+      if (failure?.kind === 'external-abort') {
+        throw createAbortError(failure.error)
+      }
+
+      if (failure?.kind === 'timeout') {
+        const timeoutMessage = '请求响应超时，请检查网络或稍后重试'
+        emitApiNetworkIssue({
+          message: timeoutMessage,
+          requestId: null,
+          status: 408,
+          code: 'REQUEST_TIMEOUT',
+          endpoint: url,
+          method: normalizedMethod,
+          timestamp: Date.now(),
+        })
+        throw new ApiClientError({
+          message: timeoutMessage,
+          status: 408,
+          code: 'REQUEST_TIMEOUT',
+          data: {
+            originalError: String(failure.error || 'AbortError'),
+            timeoutMs: effectiveTimeoutMs,
+          },
+        })
+      }
+
+      const rawErr = failure?.error ?? failure
+      const isNetworkTypeError = rawErr instanceof TypeError || rawErr?.name === 'TypeError'
+      if (canRetryGet && isNetworkTypeError && attempt < maxRetries) {
+        await waitWithAbort(GET_RETRY_DELAY_MS, externalSignal)
+        continue
+      }
+
+      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+      const networkMessage = isOffline
+        ? '当前网络已断开，请检查网络连接后重试'
+        : '网络连接异常，请确认后端 FastAPI 服务 (127.0.0.1:8000) 已启动'
+      emitApiNetworkIssue({
+        message: networkMessage,
+        requestId: null,
+        status: 0,
+        code: 'NETWORK_ERROR',
+        endpoint: url,
+        method: normalizedMethod,
+        timestamp: Date.now(),
+      })
+      throw new ApiClientError({
+        message: networkMessage,
+        status: 0,
+        code: 'NETWORK_ERROR',
+        data: { originalError: String(rawErr) },
+      })
+    }
+
+    // 仅幂等 GET 在临时网关故障（502/503/504）时退避重试 1 次
+    if (canRetryGet && RETRYABLE_GATEWAY_STATUSES.has(response.status) && attempt < maxRetries) {
+      try {
+        response.body?.cancel?.().catch?.(() => {})
+      } catch {}
+      await waitWithAbort(GET_RETRY_DELAY_MS, externalSignal)
+      continue
+    }
+
+    break
   }
 
   const clientDurationMs = Math.max(0.1, now() - startMark)
+  const requestId = extractRequestId(response.headers)
   const payload = await parseResponsePayload(response)
   const traceContext = {
-    method,
+    method: normalizedMethod,
     url,
     status: response.status,
     clientDurationMs,
@@ -553,18 +774,30 @@ export async function apiClient(endpoint, options = {}) {
   }
 
   if (!response.ok) {
-    const errMeta = extractErrorMetadata(response.status, payload, url, method)
+    const errMeta = extractErrorMetadata(response.status, payload, url, normalizedMethod)
     const traceLogId = captureDbTrace({ ...traceContext, triggerMeta: errMeta })
 
-    // HTTP 429 限流透传服务端中文冷却提示，绝不触发自动登出
+    // HTTP 429 限流解析 Retry-After 生成友好中文提示，绝不触发自动登出
     if (response.status === 429) {
-      const rateLimitMessage =
+      const rawServerMessage =
         (typeof payload?.detail === 'string' && payload.detail.trim()) ||
         (typeof payload?.message === 'string' && payload.message.trim()) ||
-        errMeta.message ||
-        '登录失败次数过多，请稍后重试'
-      const retryAfterSec = Number(response.headers?.get?.('Retry-After'))
-      const rateLimitError = new ApiClientError({
+        ''
+      const retryAfterSec = parseRetryAfterSeconds(response.headers?.get?.('Retry-After'))
+      const hasChineseText = /[\u4e00-\u9fa5]/.test(rawServerMessage)
+      let rateLimitMessage
+      if (rawServerMessage && hasChineseText) {
+        rateLimitMessage =
+          retryAfterSec && !/\d+\s*秒/.test(rawServerMessage)
+            ? `${rawServerMessage}，请于 ${retryAfterSec} 秒后重试`
+            : rawServerMessage
+      } else {
+        rateLimitMessage = retryAfterSec
+          ? `操作过于频繁，请于 ${retryAfterSec} 秒后重试`
+          : '操作过于频繁，请稍后重试'
+      }
+
+      throw new ApiClientError({
         message: rateLimitMessage,
         status: 429,
         code: payload?.code || 'RATE_LIMITED',
@@ -573,26 +806,58 @@ export async function apiClient(endpoint, options = {}) {
         triggerName: null,
         data: payload,
         traceLogId,
+        requestId,
+        retryAfter: retryAfterSec,
       })
-      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-        rateLimitError.retryAfter = retryAfterSec
-      }
-      throw rateLimitError
     }
 
     if (errMeta.triggerBlocked && !silentTriggerBanner) {
       recordTriggerIntercept({
         endpoint: url,
-        method,
+        method: normalizedMethod,
         message: errMeta.message,
         sqlState: errMeta.sqlState,
         triggerName: errMeta.triggerName,
         traceLogId,
       })
     }
-    throw new ApiClientError({ ...errMeta, status: response.status, data: payload, traceLogId })
+
+    if (response.status >= 500) {
+      const serverMessage = translateServerErrorMessage(response.status, errMeta.message)
+      emitApiNetworkIssue({
+        message: serverMessage,
+        requestId,
+        status: response.status,
+        code: errMeta.code,
+        endpoint: url,
+        method: normalizedMethod,
+        timestamp: Date.now(),
+      })
+      throw new ApiClientError({
+        ...errMeta,
+        message: serverMessage,
+        status: response.status,
+        data: payload,
+        traceLogId,
+        requestId,
+      })
+    }
+
+    throw new ApiClientError({
+      ...errMeta,
+      status: response.status,
+      data: payload,
+      traceLogId,
+      requestId,
+    })
   }
 
+  emitApiRecovered({
+    endpoint: url,
+    method: normalizedMethod,
+    requestId,
+    timestamp: Date.now(),
+  })
   captureDbTrace(traceContext)
   return payload
 }
@@ -603,7 +868,12 @@ export const api = {
     const isOptions =
       paramsOrOptions &&
       typeof paramsOrOptions === 'object' &&
-      ('params' in paramsOrOptions || 'headers' in paramsOrOptions || 'signal' in paramsOrOptions)
+      ('params' in paramsOrOptions ||
+        'headers' in paramsOrOptions ||
+        'signal' in paramsOrOptions ||
+        'timeoutMs' in paramsOrOptions ||
+        'noRetry' in paramsOrOptions ||
+        'silentTriggerBanner' in paramsOrOptions)
     return isOptions
       ? apiClient(endpoint, { ...paramsOrOptions, method: 'GET' })
       : apiClient(endpoint, { method: 'GET', params: paramsOrOptions })
@@ -631,6 +901,132 @@ export function fetchFollowupDigest(classId, options = {}) {
     ...options,
     params,
     ...(headers ? { headers } : {}),
+  })
+}
+
+// 活动候补队列、现场手动点名补录/纠偏、实时投屏大屏与延时
+export function joinActivityWaitlist(activityId, queueNote = '') {
+  const note = typeof queueNote === 'string' ? queueNote.trim() : ''
+  return apiClient(`/api/activities/${activityId}/waitlist`, {
+    method: 'POST',
+    body: note ? { queue_note: note } : {},
+  })
+}
+
+export function leaveActivityWaitlist(activityId) {
+  return apiClient(`/api/activities/${activityId}/waitlist`, {
+    method: 'DELETE',
+  })
+}
+
+export function patchCheckinRecord(sessionId, studentId, payload = {}) {
+  return apiClient(`/api/activities/sessions/${sessionId}/records/${studentId}`, {
+    method: 'PATCH',
+    body: payload,
+  })
+}
+
+export function getCheckinLiveBoard(sessionId) {
+  return apiClient(`/api/activities/sessions/${sessionId}/live-board`, {
+    method: 'GET',
+  })
+}
+
+export function extendCheckinSession(sessionId, minutes = 15) {
+  return apiClient(`/api/activities/sessions/${sessionId}/extend`, {
+    method: 'PATCH',
+    body: { minutes },
+  })
+}
+
+// 请假待审撤回与返校销假（支持 return_note，默认 {} 向后兼容）
+export function withdrawLeaveRequest(leaveId) {
+  return apiClient(`/api/governance/leaves/${leaveId}`, {
+    method: 'DELETE',
+  })
+}
+
+export function reportBackLeave(leaveId, payload = {}) {
+  return apiClient(`/api/governance/leaves/${leaveId}/report-back`, {
+    method: 'POST',
+    body: payload && typeof payload === 'object' ? payload : {},
+  })
+}
+
+// 报销待审撤回与 OLAP 决算汇总
+export function withdrawExpenseClaim(claimId) {
+  return apiClient(`/api/finance/claims/${claimId}`, {
+    method: 'DELETE',
+  })
+}
+
+export function getFinanceOlapRollup(params = {}) {
+  return apiClient('/api/finance/olap-rollup', {
+    method: 'GET',
+    params,
+  })
+}
+
+// 学业导师约谈闭环
+export function getMentorConsultations(params = {}) {
+  return apiClient('/api/mentoring/consultations', {
+    method: 'GET',
+    params,
+  })
+}
+
+export function getMentorCoverageSummary() {
+  return apiClient('/api/mentoring/coverage-summary', {
+    method: 'GET',
+  })
+}
+
+export function createMentorConsultation(payload = {}) {
+  return apiClient('/api/mentoring/consultations', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function inviteMentorConsultation(payload = {}) {
+  return apiClient('/api/mentoring/consultations/invite', {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+export function confirmMentorConsultation(id, payload = {}) {
+  return apiClient(`/api/mentoring/consultations/${id}/confirm`, {
+    method: 'PATCH',
+    body: payload,
+  })
+}
+
+export function completeMentorConsultation(id, payload = {}) {
+  return apiClient(`/api/mentoring/consultations/${id}/complete`, {
+    method: 'PATCH',
+    body: payload,
+  })
+}
+
+export function rateMentorConsultation(id, payload = {}) {
+  return apiClient(`/api/mentoring/consultations/${id}/rate`, {
+    method: 'PATCH',
+    body: payload,
+  })
+}
+
+export function cancelMentorConsultation(id, payload = {}) {
+  return apiClient(`/api/mentoring/consultations/${id}/cancel`, {
+    method: 'POST',
+    body: payload,
+  })
+}
+
+// 站内聚合待办中心
+export function getAuthInbox() {
+  return apiClient('/api/auth/inbox', {
+    method: 'GET',
   })
 }
 

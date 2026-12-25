@@ -161,8 +161,8 @@ function buildShortBudgetLabel(budget, usedNames, maxChars) {
     .trim()
 
   const strippedPrefix = clean
-    .replace(/^\d{4}年?/u, '')
-    .replace(/^(?:大[一二三四][春夏秋冬]|十[一二]月|[一二三四五六七八九十]月)/u, '')
+    .replace(/^\d{4}(?:-\d{4}学年|年|级)?/u, '')
+    .replace(/^(?:大[一二三四][春夏秋冬上下]|十[一二]月|[一二三四五六七八九十]月)/u, '')
     .trim()
   if (Array.from(strippedPrefix).length >= 4) {
     clean = strippedPrefix
@@ -208,7 +208,8 @@ const budgetChartOption = computed(() => {
 
   const narrow = isNarrow.value
   const reduced = prefersReducedMotion()
-  const labels = ordered.map((b) => truncateText(b.budget_title, narrow ? 7 : 11))
+  const usedLabelNames = new Set()
+  const labels = ordered.map((b) => buildShortBudgetLabel(b, usedLabelNames, narrow ? 9 : 15))
   const plannedSeries = ordered.map((b) => ({
     value: toSafeAmount(b.planned_amount),
     itemStyle: {
@@ -250,7 +251,7 @@ const budgetChartOption = computed(() => {
       trigger: 'axis',
       confine: true,
       axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(24, 47, 83, 0.045)' } },
-      backgroundColor: 'rgba(255, 255, 255, 0.92)',
+      backgroundColor: 'rgba(253, 252, 250, 0.94)',
       borderColor: 'rgba(20, 28, 38, 0.14)',
       borderWidth: 1,
       padding: [11, 15],
@@ -280,7 +281,7 @@ const budgetChartOption = computed(() => {
       splitLine: { lineStyle: { color: 'rgba(24, 47, 83, 0.1)', type: 'dashed' } },
       axisLabel: {
         color: SZU_PALETTE.inkMuted,
-        fontSize: narrow ? 10.5 : 11.5,
+        fontSize: 11.5,
         fontFamily: 'JetBrains Mono, monospace',
         margin: narrow ? 8 : 10,
         hideOverlap: true,
@@ -325,7 +326,7 @@ const budgetChartOption = computed(() => {
           position: 'right',
           distance: narrow ? 6 : 8,
           color: SZU_PALETTE.inkSecondary,
-          fontSize: narrow ? 11 : 11.5,
+          fontSize: 11.5,
           fontFamily: 'JetBrains Mono, monospace',
           formatter(p) {
             const b = ordered[p.dataIndex]
@@ -555,7 +556,7 @@ const sankeyChartOption = computed(() => {
       trigger: 'item',
       triggerOn: 'mousemove',
       confine: true,
-      backgroundColor: 'rgba(255, 255, 255, 0.92)',
+      backgroundColor: 'rgba(253, 252, 250, 0.94)',
       borderColor: 'rgba(20, 28, 38, 0.14)',
       borderWidth: 1,
       padding: [11, 15],
@@ -624,10 +625,10 @@ const sankeyChartOption = computed(() => {
         lineStyle: { color: 'gradient', curveness: 0.44, opacity: 0.32 },
         label: {
           color: SZU_PALETTE.inkPrimary,
-          fontSize: narrow ? 11 : 12,
+          fontSize: narrow ? 11.5 : 12,
           fontFamily: "'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif",
           lineHeight: narrow ? 14 : 16,
-          textBorderColor: '#FFFFFF',
+          textBorderColor: SZU_PALETTE.cardBg,
           textBorderWidth: 2,
           formatter(p) {
             const name = String(p.name || '')
@@ -646,7 +647,7 @@ const sankeyChartOption = computed(() => {
             },
             v: {
               color: SZU_PALETTE.inkSecondary,
-              fontSize: 11,
+              fontSize: 11.5,
               fontFamily: 'JetBrains Mono, monospace',
               lineHeight: 14,
             },
@@ -916,7 +917,7 @@ const STATUS_TABS = computed(() => [
   max-width: 100%;
 }
 .matrix-chart-band {
-  background-color: var(--bg-elevated);
+  background-color: var(--surface-card);
   border: 1px solid var(--hairline-strong);
   padding: 18px 22px 14px;
   box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
@@ -1082,22 +1083,18 @@ const STATUS_TABS = computed(() => [
 .budget-table tbody tr:hover .quota-bar-track {
   border-color: var(--border-strong);
   background-color: var(--surface-card);
-  box-shadow: inset 0 1px 2px rgba(20, 28, 38, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.72);
+  box-shadow: inset 0 1px 2px rgba(20, 28, 38, 0.08);
 }
 .budget-table tbody tr:hover .quota-warn-mark {
   background-color: rgba(138, 106, 47, 0.85);
 }
 .budget-table tbody tr:hover .quota-bar-fill {
-  filter: brightness(1.08);
+  filter: brightness(1.06);
 }
-.budget-table tbody tr:hover .quota-bar-fill.is-tech {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 0 8px rgba(24, 47, 83, 0.24);
-}
-.budget-table tbody tr:hover .quota-bar-fill.is-brass {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 0 8px rgba(138, 106, 47, 0.28);
-}
+.budget-table tbody tr:hover .quota-bar-fill.is-tech,
+.budget-table tbody tr:hover .quota-bar-fill.is-brass,
 .budget-table tbody tr:hover .quota-bar-fill.is-accent {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 0 8px rgba(122, 12, 53, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34);
 }
 .budget-table tbody tr:hover .rate-pct:not(.text-accent):not(.text-brass) {
   color: var(--ink-primary);
@@ -1212,9 +1209,13 @@ const STATUS_TABS = computed(() => [
     padding: 0 9px;
   }
 }
-@media (max-width: 767px) {
+@media (max-width: 960px) {
   .budget-table {
-    min-width: 740px;
+    min-width: 860px;
+  }
+  .budget-table thead th.col-project {
+    min-width: 160px;
+    white-space: nowrap;
   }
 }
 @media (max-width: 640px) {

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
 import pymysql
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from backend.auth import (
     get_current_user,
@@ -35,8 +36,10 @@ from backend.utils import (
     first_non_empty,
     normalize_datetime_str,
     normalize_filter,
+    parse_approval_decision,
     require_actor_id,
     resolve_user_class_id,
+    sql_in_placeholders,
     to_float,
     to_int,
 )
@@ -49,13 +52,60 @@ router = APIRouter(
 )
 
 _DEFAULT_TERM_NAME = "2026-2027学年第一学期"
-_VALID_NOTICE_LEVELS = {"NORMAL", "IMPORTANT", "URGENT"}
-_VALID_LEAVE_TYPES = {"SICK", "PERSONAL", "COMPETITION"}
-_VALID_ANNOUNCEMENT_TYPES = {"RULE", "HONOR", "PUBLICITY", "SUMMARY_BULLETIN"}
+_VALID_NOTICE_LEVELS = frozenset({"NORMAL", "IMPORTANT", "URGENT"})
+_VALID_LEAVE_TYPES = frozenset({"SICK", "PERSONAL", "COMPETITION"})
+_VALID_LEAVE_STATUSES = frozenset({"PENDING", "APPROVED", "REJECTED", "REPORTED_BACK"})
+_VALID_ANNOUNCEMENT_TYPES = frozenset({"RULE", "HONOR", "PUBLICITY", "SUMMARY_BULLETIN"})
+_FORBIDDEN_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _reject_control_chars(value: Optional[str], field_label: str = "查询参数") -> Optional[str]:
+    """拦截查询参数中的空字节及非法控制字符，并安全去除首尾空白。"""
+    if value is None:
+        return None
+    if _FORBIDDEN_CONTROL_CHARS_RE.search(value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field_label}包含非法空字节或控制字符",
+        )
+    return value.strip()
+
+
+class _SanitizedBaseModel(BaseModel):
+    _ALLOW_BOOL_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"require_confirm", "is_pinned", "is_anonymous", "is_featured"}
+    )
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _sanitize_input_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, str):
+            if _FORBIDDEN_CONTROL_CHARS_RE.search(value):
+                raise ValueError("输入内容包含非法空字节或控制字符")
+            return value.strip()
+        if isinstance(value, bool):
+            if info.field_name not in cls._ALLOW_BOOL_FIELDS:
+                raise ValueError("数值或文本字段不允许传入布尔值")
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="数值参数必须为有限实数，禁止 NaN 或 Infinity",
+                )
+            return value
+        return value
 
 _BALLOT_RECEIPT_SALT = "IEEE202401_BALLOT_SALT_2026"
 _BALLOT_RECEIPT_PREFIX = "IEEE-VOTE-"
 _QUORUM_THRESHOLD_PCT = 66.7
+_FT_SAFE_TOKEN_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9]{2,}$")
+_INNODB_FT_STOPWORDS = frozenset({
+    "a", "about", "an", "are", "as", "at", "be", "by", "com", "de", "en",
+    "for", "from", "how", "i", "in", "is", "it", "la", "of", "on", "or",
+    "that", "the", "this", "to", "was", "what", "when", "where", "who",
+    "will", "with", "und", "www",
+})
 
 _NOTICE_COLUMNS = (
     "notice_id, class_id, publisher_committee_id, publisher_teacher_id, "
@@ -68,7 +118,8 @@ _LEAVE_COLUMNS = (
     "leave_id, student_id, activity_id, reviewer_teacher_id, leave_no, "
     "leave_type, start_time, end_time, destination, emergency_contact, "
     "reason, proof_file_name, approval_status, review_comment, reviewed_at, "
-    "report_back_time, created_at"
+    "report_back_time, return_confirm_by, return_channel, return_note, "
+    "leave_hours, created_at"
 )
 _LEAVE_SELECT_COLS = ", ".join(f"lr.{col.strip()}" for col in _LEAVE_COLUMNS.split(","))
 
@@ -124,22 +175,6 @@ def _parse_dt_for_overlap(value: Any) -> Optional[datetime]:
         return datetime.fromisoformat(text.replace("Z", ""))
     except ValueError:
         return None
-
-
-def _parse_review_decision(
-    decision_candidates: Tuple[Optional[str], ...],
-    comment_candidates: Tuple[Optional[str], ...],
-    *,
-    allowed: Tuple[str, str],
-    invalid_detail: str,
-    default_positive: str,
-    default_negative: str,
-) -> Tuple[str, str]:
-    decision = first_non_empty(*decision_candidates).upper()
-    if decision not in allowed:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=invalid_detail)
-    fallback = default_positive if decision == allowed[0] else default_negative
-    return decision, first_non_empty(*comment_candidates, default=fallback)
 
 
 def _load_notice_in_class(
@@ -203,153 +238,196 @@ def _load_announcement_in_class(
     return row
 
 
-class CreateNoticeRequest(BaseModel):
-    notice_level: str = Field(default="NORMAL", description="紧急等级：NORMAL / IMPORTANT / URGENT")
+class CreateNoticeRequest(_SanitizedBaseModel):
+    notice_level: str = Field(default="NORMAL", max_length=20, description="紧急等级：NORMAL / IMPORTANT / URGENT")
     category_tag: str = Field(default="班级事务", max_length=40, description="业务标签")
     title: str = Field(..., min_length=2, max_length=150, description="通知标题")
-    content: str = Field(..., min_length=2, description="通知详细正文内容")
+    content: str = Field(..., min_length=2, max_length=20000, description="通知详细正文内容")
     require_confirm: Union[int, bool] = Field(default=1, description="是否开启必读回执确认：1必读/0普通")
-    confirm_deadline: Optional[str] = Field(default=None, description="必读确认截止时间")
+    confirm_deadline: Optional[str] = Field(default=None, max_length=64, description="必读确认截止时间")
     is_pinned: Union[int, bool] = Field(default=0, description="是否置顶展示：1置顶/0常规")
 
 
-class UpdateNoticeRequest(BaseModel):
+class UpdateNoticeRequest(_SanitizedBaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    notice_level: Optional[str] = Field(default=None, description="紧急等级：NORMAL / IMPORTANT / URGENT")
+    notice_level: Optional[str] = Field(default=None, max_length=20, description="紧急等级：NORMAL / IMPORTANT / URGENT")
     category_tag: Optional[str] = Field(default=None, max_length=40, description="业务标签")
     title: Optional[str] = Field(default=None, max_length=150, description="通知标题")
-    content: Optional[str] = Field(default=None, description="通知详细正文内容")
+    content: Optional[str] = Field(default=None, max_length=20000, description="通知详细正文内容")
     require_confirm: Optional[Union[int, bool]] = Field(default=None, description="是否开启必读回执确认")
-    confirm_deadline: Optional[str] = Field(default=None, description="必读确认截止时间（传空可清除）")
+    confirm_deadline: Optional[str] = Field(default=None, max_length=64, description="必读确认截止时间（传空可清除）")
     is_pinned: Optional[Union[int, bool]] = Field(default=None, description="是否置顶展示")
 
 
-class ConfirmNoticeRequest(BaseModel):
+class ConfirmNoticeRequest(_SanitizedBaseModel):
     confirm_remark: Optional[str] = Field(default=None, max_length=150, description="学生回执附言")
     remark: Optional[str] = Field(default=None, max_length=150, description="兼容字段：回执附言")
     device_info: Optional[str] = Field(default="Web端-现代浏览器", max_length=80, description="客户端标识")
 
 
-class CreateLeaveRequest(BaseModel):
+class CreateLeaveRequest(_SanitizedBaseModel):
     activity_id: Optional[Union[int, str]] = Field(default=None, description="可选关联免签班级活动 ID")
-    leave_type: str = Field(default="PERSONAL", description="请假类别：SICK / PERSONAL / COMPETITION")
-    start_time: str = Field(..., description="请假开始时间")
-    end_time: str = Field(..., description="请假结束时间")
+    leave_type: str = Field(default="PERSONAL", max_length=20, description="请假类别：SICK / PERSONAL / COMPETITION")
+    start_time: str = Field(..., max_length=64, description="请假开始时间")
+    end_time: str = Field(..., max_length=64, description="请假结束时间")
     destination: str = Field(..., min_length=2, max_length=100, description="请假期间去向地点")
     emergency_contact: str = Field(..., min_length=2, max_length=60, description="紧急联系人及电话")
-    reason: str = Field(..., min_length=2, description="详细请假事由说明")
+    reason: str = Field(..., min_length=2, max_length=5000, description="详细请假事由说明")
     proof_file_name: Optional[str] = Field(default=None, max_length=150, description="佐证材料附件名称")
 
 
-class ReviewLeaveRequest(BaseModel):
-    decision: Optional[str] = Field(default=None, description="审批决定：APPROVED / REJECTED")
-    approval_status: Optional[str] = Field(default=None, description="兼容字段：APPROVED / REJECTED")
-    status: Optional[str] = Field(default=None, description="兼容字段：APPROVED / REJECTED")
+class ReviewLeaveRequest(_SanitizedBaseModel):
+    decision: Optional[str] = Field(default=None, max_length=20, description="审批决定：APPROVED / REJECTED")
+    approval_status: Optional[str] = Field(default=None, max_length=20, description="兼容字段：APPROVED / REJECTED")
+    status: Optional[str] = Field(default=None, max_length=20, description="兼容字段：APPROVED / REJECTED")
     comment: Optional[str] = Field(default="", max_length=255, description="审批教师批注意见")
     review_comment: Optional[str] = Field(default=None, max_length=255, description="兼容字段：批注意见")
     opinion: Optional[str] = Field(default=None, max_length=255, description="兼容字段：批注意见")
 
 
-class CreatePollRequest(BaseModel):
+class LeaveReportBackPayload(_SanitizedBaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    return_note: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description="返校销假定位与核验说明（可选）",
+    )
+
+
+class CreatePollRequest(_SanitizedBaseModel):
     poll_title: str = Field(..., min_length=2, max_length=120, description="评优评先项目名称")
     term_name: str = Field(default=_DEFAULT_TERM_NAME, max_length=40, description="所属学年学期")
     poll_category: str = Field(default="校级社会工作标兵", max_length=50, description="奖项类别")
     award_quota: int = Field(default=3, ge=1, le=100, description="本班拟推荐差额当选名额数")
     max_votes_per_student: int = Field(default=3, ge=1, le=100, description="每名学生最多可投选票上限")
     is_anonymous: Union[int, bool] = Field(default=1, description="是否无记名投票：1匿名/0实名")
-    description: str = Field(..., min_length=2, description="评选标准与民主评议说明")
-    start_time: Optional[str] = Field(default=None, description="投票开启时间（默认立即开启）")
-    end_time: str = Field(..., description="投票截止时间")
-    supervisor_teacher_id: Optional[int] = Field(default=1, description="全程监督指导教师 ID")
+    description: str = Field(..., min_length=2, max_length=10000, description="评选标准与民主评议说明")
+    start_time: Optional[str] = Field(default=None, max_length=64, description="投票开启时间（默认立即开启）")
+    end_time: str = Field(..., max_length=64, description="投票截止时间")
+    supervisor_teacher_id: Optional[int] = Field(default=1, ge=1, description="全程监督指导教师 ID")
 
 
-class ApplyCandidateRequest(BaseModel):
+class ApplyCandidateRequest(_SanitizedBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     milestone_count: int = Field(default=3, ge=0, le=20, description="代表性科研竞赛与班务服务实绩项数（0~20项）")
     honor_tags: str = Field(..., min_length=2, max_length=200, description="代表性竞赛科研与社会工作荣誉标签")
-    achievement_statement: str = Field(..., min_length=5, description="个人竞选陈述与主要先进事迹")
+    achievement_statement: str = Field(..., min_length=5, max_length=10000, description="个人竞选陈述与主要先进事迹")
 
 
-class ReviewCandidateRequest(BaseModel):
-    qualify_status: Optional[str] = Field(default=None, description="资格审查结果：QUALIFIED / REJECTED")
-    decision: Optional[str] = Field(default=None, description="兼容字段：QUALIFIED / REJECTED")
-    status: Optional[str] = Field(default=None, description="兼容字段：QUALIFIED / REJECTED")
+class ReviewCandidateRequest(_SanitizedBaseModel):
+    qualify_status: Optional[str] = Field(default=None, max_length=20, description="资格审查结果：QUALIFIED / REJECTED")
+    decision: Optional[str] = Field(default=None, max_length=20, description="兼容字段：QUALIFIED / REJECTED")
+    status: Optional[str] = Field(default=None, max_length=20, description="兼容字段：QUALIFIED / REJECTED")
     review_remark: Optional[str] = Field(default="", max_length=200, description="资格审查意见")
     comment: Optional[str] = Field(default=None, max_length=200, description="兼容字段：审查意见")
     remark: Optional[str] = Field(default=None, max_length=200, description="兼容字段：审查意见")
 
 
-class CastVoteRequest(BaseModel):
+class CastVoteRequest(_SanitizedBaseModel):
     voter_comment: Optional[str] = Field(default="", max_length=200, description="匿名民主评议推荐语")
     comment: Optional[str] = Field(default=None, max_length=200, description="兼容字段：推荐语")
 
 
-class CreateAnnouncementRequest(BaseModel):
+class CreateAnnouncementRequest(_SanitizedBaseModel):
     announcement_type: str = Field(
         default="SUMMARY_BULLETIN",
+        max_length=32,
         description="公告栏目：RULE / HONOR / PUBLICITY / SUMMARY_BULLETIN",
     )
     title: str = Field(..., min_length=2, max_length=150, description="公告文章正式标题")
     summary_excerpt: Optional[str] = Field(default=None, max_length=300, description="公告卡片导读摘要")
-    content: str = Field(..., min_length=5, description="公告完整正文内容（Markdown 格式）")
+    content: str = Field(..., min_length=5, max_length=50000, description="公告完整正文内容（Markdown 格式）")
     is_featured: Union[int, bool] = Field(default=0, description="是否精选头条展示：1精选/0常规")
 
 
-class UpdateAnnouncementRequest(BaseModel):
+class UpdateAnnouncementRequest(_SanitizedBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     announcement_type: Optional[str] = Field(
         default=None,
+        max_length=32,
         description="公告栏目：RULE / HONOR / PUBLICITY / SUMMARY_BULLETIN",
     )
     title: Optional[str] = Field(default=None, max_length=150, description="公告文章正式标题")
     summary_excerpt: Optional[str] = Field(default=None, max_length=300, description="公告卡片导读摘要")
-    content: Optional[str] = Field(default=None, description="公告完整正文内容（Markdown 格式）")
+    content: Optional[str] = Field(default=None, max_length=50000, description="公告完整正文内容（Markdown 格式）")
     is_featured: Optional[Union[int, bool]] = Field(default=None, description="是否精选头条展示")
 
 
 @router.get("/notices")
 def list_notices(
-    notice_level: Optional[str] = Query(default=None, description="按紧急等级筛选：NORMAL/IMPORTANT/URGENT"),
-    level: Optional[str] = Query(default=None, description="兼容参数：按紧急等级筛选"),
-    category_tag: Optional[str] = Query(default=None, description="按分类标签筛选"),
-    category: Optional[str] = Query(default=None, description="兼容参数：按分类标签筛选"),
-    keyword: Optional[str] = Query(default=None, description="按标题、正文或标签关键词搜索"),
+    notice_level: Optional[str] = Query(default=None, max_length=32, description="按紧急等级筛选：NORMAL/IMPORTANT/URGENT"),
+    level: Optional[str] = Query(default=None, max_length=32, description="兼容参数：按紧急等级筛选"),
+    category_tag: Optional[str] = Query(default=None, max_length=60, description="按分类标签筛选"),
+    category: Optional[str] = Query(default=None, max_length=60, description="兼容参数：按分类标签筛选"),
+    keyword: Optional[str] = Query(default=None, max_length=120, description="按标题、正文或标签关键词搜索"),
     limit: Optional[int] = Query(default=None, ge=1, le=200, description="可选分页每页条数"),
-    offset: int = Query(default=0, ge=0, description="可选分页偏移量"),
+    offset: int = Query(default=0, ge=0, le=100000, description="可选分页偏移量"),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     class_id = resolve_user_class_id(user)
     is_student_viewer = str(user.get("role") or "").upper() == "STUDENT"
     student_id = user.get("student_id")
 
-    level_val = normalize_filter(first_non_empty(notice_level, level), uppercase=True)
-    tag_val = normalize_filter(first_non_empty(category_tag, category), uppercase=False)
-    kw_val = first_non_empty(keyword)
+    level_raw = first_non_empty(
+        _reject_control_chars(notice_level, "通知等级筛选"),
+        _reject_control_chars(level, "通知等级筛选"),
+    )
+    level_val = normalize_filter(level_raw, uppercase=True)
+    if level_val and level_val not in _VALID_NOTICE_LEVELS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="通知紧急等级筛选参数不合法，可选值：NORMAL / IMPORTANT / URGENT",
+        )
+    tag_val = normalize_filter(
+        first_non_empty(
+            _reject_control_chars(category_tag, "通知分类标签"),
+            _reject_control_chars(category, "通知分类标签"),
+        ),
+        uppercase=False,
+    )
+    kw_val = first_non_empty(_reject_control_chars(keyword, "通知搜索关键词"))
     kw_like = escape_like_pattern(kw_val) if kw_val else None
 
-    def _build_notice_filters(alias: str) -> Tuple[List[str], List[Any]]:
-        clauses = [f"{alias}.class_id = %s"]
-        filter_params: List[Any] = [class_id]
-        if level_val:
-            clauses.append(f"{alias}.notice_level = %s")
-            filter_params.append(level_val)
-        if tag_val:
-            clauses.append(f"{alias}.category_tag = %s")
-            filter_params.append(tag_val)
-        if kw_like:
-            clauses.append(f"({alias}.title LIKE %s OR {alias}.content LIKE %s OR {alias}.category_tag LIKE %s)")
-            filter_params.extend([kw_like, kw_like, kw_like])
-        return clauses, filter_params
+    cte_where_clauses = ["n.class_id = %s"]
+    cte_where_params: List[Any] = [class_id]
+    if level_val:
+        cte_where_clauses.append("n.notice_level = %s")
+        cte_where_params.append(level_val)
+    if tag_val:
+        cte_where_clauses.append("n.category_tag = %s")
+        cte_where_params.append(tag_val)
+    if kw_val and kw_like:
+        # 2 字符以上安全关键词优先命中 ngram 全文索引 ft_notice_search 再用 LIKE 精筛；单字或特殊符号自动回退 LIKE
+        use_fulltext = (
+            len(kw_val) >= 2
+            and bool(_FT_SAFE_TOKEN_RE.fullmatch(kw_val))
+            and kw_val.lower() not in _INNODB_FT_STOPWORDS
+        )
+        if use_fulltext:
+            cte_where_clauses.append(
+                "MATCH(n.title, n.content, n.category_tag) AGAINST (%s IN BOOLEAN MODE) "
+                "AND (n.title LIKE %s OR n.content LIKE %s OR n.category_tag LIKE %s)"
+            )
+            cte_where_params.extend([f'"{kw_val}"', kw_like, kw_like, kw_like])
+        else:
+            cte_where_clauses.append("(n.title LIKE %s OR n.content LIKE %s OR n.category_tag LIKE %s)")
+            cte_where_params.extend([kw_like, kw_like, kw_like])
 
-    outer_where_clauses, outer_where_params = _build_notice_filters("n")
+    where_sql = " AND ".join(cte_where_clauses)
+    pagination_sql = ""
+    params: List[Any] = list(cte_where_params)
+    if limit is not None:
+        pagination_sql = "LIMIT %s OFFSET %s"
+        params.extend([limit, offset])
+
+    params.append(student_id or 0)
 
     total_students: Optional[int] = None
-    params: List[Any] = [student_id or 0]
-
-    # RBAC 隔离：普通学生视角完全跳过全班已读聚合，仅联表查询本人回执
+    # RBAC 隔离：普通学生视角完全跳过全班已读聚合，仅联表查询本人回执；管理端通过 paged_notices CTE 先分页再统计
     if is_student_viewer:
         stats_select_sql = ""
         stats_join_sql = ""
@@ -363,38 +441,34 @@ def list_notices(
             ),
             32,
         )
-        # 条件下推：将 class_id / level / category / keyword 同步下推到 nr_agg，避免无效聚合全量已读记录
-        nr_agg_clauses, nr_agg_params = _build_notice_filters("n2")
-        nr_agg_where_sql = " AND ".join(nr_agg_clauses)
         stats_select_sql = """
             COALESCE(nr_agg.read_count, 0) AS read_count,
             COALESCE(nr_agg.active_read_count, 0) AS active_read_count,
         """
-        stats_join_sql = f"""
+        stats_join_sql = """
             LEFT JOIN (
-                SELECT /*+ JOIN_ORDER(n2, nr, s) */
+                SELECT
                     nr.notice_id,
                     COUNT(*) AS read_count,
                     COUNT(CASE WHEN s.class_id = %s AND s.account_status = 'ACTIVE' THEN 1 END) AS active_read_count
-                FROM notice n2
-                JOIN notice_read nr ON nr.notice_id = n2.notice_id
+                FROM paged_notices pn
+                JOIN notice_read nr ON nr.notice_id = pn.notice_id
                 JOIN student s ON s.student_id = nr.student_id
-                WHERE {nr_agg_where_sql}
                 GROUP BY nr.notice_id
             ) nr_agg ON nr_agg.notice_id = n.notice_id
         """
         params.append(class_id)
-        params.extend(nr_agg_params)
-
-    params.extend(outer_where_params)
-    where_sql = " AND ".join(outer_where_clauses)
-    pagination_sql = ""
-    if limit is not None:
-        pagination_sql = "LIMIT %s OFFSET %s"
-        params.extend([limit, offset])
 
     rows = query_all(
         f"""
+        WITH paged_notices AS (
+            SELECT
+                {_NOTICE_SELECT_COLS}
+            FROM notice n
+            WHERE {where_sql}
+            ORDER BY n.is_pinned DESC, n.published_at DESC, n.notice_id DESC
+            {pagination_sql}
+        )
         SELECT
             {_NOTICE_SELECT_COLS},
             COALESCE(t.real_name, cstu.real_name) AS publisher_name,
@@ -411,22 +485,20 @@ def list_notices(
                 WHEN n.confirm_deadline IS NOT NULL AND NOW() > n.confirm_deadline THEN 1
                 ELSE 0
             END AS is_overdue
-        FROM notice n
+        FROM paged_notices n
         LEFT JOIN committee_member cm ON cm.committee_id = n.publisher_committee_id
         LEFT JOIN student cstu ON cstu.student_id = cm.student_id
         LEFT JOIN teacher t ON t.teacher_id = n.publisher_teacher_id
         LEFT JOIN notice_read my_nr
             ON my_nr.notice_id = n.notice_id AND my_nr.student_id = %s
         {stats_join_sql}
-        WHERE {where_sql}
         ORDER BY n.is_pinned DESC, n.published_at DESC, n.notice_id DESC
-        {pagination_sql}
         """,
         tuple(params),
         tag=(
-            "查询分级通知主列表及个人阅读回执状态"
+            "CTE 分页查询分级通知主列表及个人阅读回执状态"
             if is_student_viewer
-            else "条件下推批量聚合查询分级通知主列表及全班回执确认率"
+            else "CTE 先分页再聚合查询分级通知主列表及全班回执确认率"
         ),
     )
 
@@ -849,39 +921,70 @@ def get_followup_digest(
 
 @router.get("/leaves")
 def list_leave_requests(
-    mine_only: Optional[int] = Query(default=0, description="是否仅看本人请假单：1是/0否"),
+    mine_only: Optional[int] = Query(default=0, ge=0, le=1, description="是否仅看本人请假单：1是/0否"),
     status_filter: Optional[str] = Query(
         default=None,
         alias="status",
+        max_length=32,
         description="按状态筛选：PENDING/APPROVED/REJECTED/REPORTED_BACK",
     ),
+    overdue_only: bool = Query(default=False, description="是否仅筛选逾期未销假请假单"),
+    limit: Optional[int] = Query(default=None, ge=1, le=500, description="可选分页每页条数"),
+    offset: int = Query(default=0, ge=0, le=100000, description="可选分页偏移量"),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     class_id = resolve_user_class_id(user)
     role = str(user.get("role") or "").upper()
+    teacher_role_type = str(user.get("role_type") or "").upper()
+    is_academic_advisor = role == "TEACHER" and teacher_role_type == "ACADEMIC_ADVISOR"
 
-    where_clauses = ["s.class_id = %s"]
-    params: List[Any] = [class_id]
-
-    # RBAC 隐私隔离：仅 TEACHER 可查全班请假单，STUDENT 与 COMMITTEE 均严格限定本人请假单
+    # RBAC 权限范围：
+    # - STUDENT / COMMITTEE：严格限定本人请假单
+    # - 学术导师（ACADEMIC_ADVISOR）：按名下跨三届指导学生范围（s.mentor_teacher_id）
+    # - 辅导员 / 班主任：按当前班级上下文（s.class_id）
     if role in {"STUDENT", "COMMITTEE"}:
         student_id = require_actor_id(user, "student_id", "当前账号未绑定学生学籍身份，无法查询个人请假单")
-        where_clauses.append("lr.student_id = %s")
-        params.append(student_id)
-    elif role != "TEACHER":
+        scope_clauses = ["s.class_id = %s", "lr.student_id = %s"]
+        scope_params: List[Any] = [class_id, student_id]
+    elif role == "TEACHER":
+        if is_academic_advisor:
+            advisor_tid = require_actor_id(user, "teacher_id", "当前账号未绑定学业导师身份，无法查询请假记录")
+            scope_clauses = ["s.mentor_teacher_id = %s"]
+            scope_params = [advisor_tid]
+        else:
+            scope_clauses = ["s.class_id = %s"]
+            scope_params = [class_id]
+    else:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="RBAC 权限拦截：当前身份无法查询请假记录")
 
-    status_val = normalize_filter(status_filter, uppercase=True)
+    scope_where_sql = " AND ".join(scope_clauses)
+    where_clauses = list(scope_clauses)
+    params: List[Any] = list(scope_params)
+
+    status_val = normalize_filter(_reject_control_chars(status_filter, "请假状态筛选"), uppercase=True)
     if status_val:
+        if status_val not in _VALID_LEAVE_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="请假状态筛选参数不合法，可选值：PENDING / APPROVED / REJECTED / REPORTED_BACK",
+            )
         where_clauses.append("lr.approval_status = %s")
         params.append(status_val)
 
+    if overdue_only:
+        where_clauses.append("lr.approval_status = 'APPROVED' AND lr.end_time < NOW()")
+
     where_sql = " AND ".join(where_clauses)
+    pagination_sql = ""
+    if limit is not None:
+        pagination_sql = "LIMIT %s OFFSET %s"
+        params.extend([limit, offset])
     viewer_tid = to_int(user.get("teacher_id")) if user.get("teacher_id") else None
     leaves_raw = query_all(
         f"""
         SELECT
             {_LEAVE_SELECT_COLS},
+            s.class_id AS student_class_id,
             s.student_no,
             s.real_name,
             s.real_name AS student_name,
@@ -899,7 +1002,17 @@ def list_leave_requests(
             a.activity_status,
             t.real_name AS reviewer_name,
             t.real_name AS reviewer_teacher_name,
-            t.title_name AS reviewer_title
+            t.title_name AS reviewer_title,
+            tc.real_name AS return_confirm_teacher_name,
+            CASE
+                WHEN lr.approval_status = 'APPROVED' AND lr.end_time < NOW() THEN 1
+                ELSE 0
+            END AS is_overdue_report_back,
+            CASE
+                WHEN lr.approval_status = 'APPROVED' AND lr.end_time < NOW()
+                    THEN ROUND(TIMESTAMPDIFF(SECOND, lr.end_time, NOW()) / 3600.0, 1)
+                ELSE 0.0
+            END AS overdue_hours
         FROM leave_request lr
         JOIN student s ON s.student_id = lr.student_id
         LEFT JOIN teacher mt ON mt.teacher_id = s.mentor_teacher_id
@@ -907,6 +1020,7 @@ def list_leave_requests(
             ON cm.student_id = s.student_id AND cm.is_active = 1
         LEFT JOIN activity a ON a.activity_id = lr.activity_id
         LEFT JOIN teacher t ON t.teacher_id = lr.reviewer_teacher_id
+        LEFT JOIN teacher tc ON tc.teacher_id = lr.return_confirm_by
         WHERE {where_sql}
         ORDER BY
             CASE lr.approval_status
@@ -917,14 +1031,17 @@ def list_leave_requests(
             END,
             lr.created_at DESC,
             lr.leave_id DESC
+        {pagination_sql}
         """,
         tuple(params),
-        tag="联表查询学生请假与销假工作流列表（含学业导师关联）",
+        tag="联表查询学生请假与双通道销假工作流列表（含逾期预警与学业导师关联）",
     )
 
     parsed_leaves: List[Tuple[Dict[str, Any], Optional[datetime], Optional[datetime]]] = []
     min_lv_start: Optional[datetime] = None
     max_lv_end: Optional[datetime] = None
+    mentee_class_ids: List[int] = []
+    seen_mentee_cids = set()
     for row in leaves_raw:
         lv_start = _parse_dt_for_overlap(row.get("start_time"))
         lv_end = _parse_dt_for_overlap(row.get("end_time"))
@@ -934,35 +1051,70 @@ def list_leave_requests(
                 min_lv_start = lv_start
             if max_lv_end is None or lv_end > max_lv_end:
                 max_lv_end = lv_end
+        row_cid = row.get("student_class_id")
+        if row_cid is not None:
+            cid_int = to_int(row_cid)
+            if cid_int not in seen_mentee_cids:
+                seen_mentee_cids.add(cid_int)
+                mentee_class_ids.append(cid_int)
 
     # 严格走复合索引 idx_activity_class_status_time (class_id, activity_status, start_time DESC)
     # 仅检查与请假时间窗相交的活跃活动（OPEN / FULL），跳过历史 ENDED 活动冗余扫描
     if role == "TEACHER":
         if min_lv_start is not None and max_lv_end is not None:
-            conflict_source_activities = query_all(
-                """
-                SELECT
-                    activity_id,
-                    title,
-                    start_time,
-                    end_time,
-                    location,
-                    activity_status,
-                    is_mandatory
-                FROM activity
-                WHERE class_id = %s
-                  AND activity_status IN ('OPEN', 'FULL')
-                  AND start_time <= %s
-                  AND end_time >= %s
-                ORDER BY start_time ASC, activity_id DESC
-                """,
-                (
-                    class_id,
-                    max_lv_end.strftime("%Y-%m-%d %H:%M:%S"),
-                    min_lv_start.strftime("%Y-%m-%d %H:%M:%S"),
-                ),
-                tag="按请假时间窗走复合索引 idx_activity_class_status_time 匹配活跃冲突活动",
-            )
+            if is_academic_advisor and mentee_class_ids:
+                cid_placeholders = sql_in_placeholders(len(mentee_class_ids))
+                conflict_source_activities = query_all(
+                    f"""
+                    SELECT
+                        activity_id,
+                        class_id,
+                        title,
+                        start_time,
+                        end_time,
+                        location,
+                        activity_status,
+                        is_mandatory
+                    FROM activity
+                    WHERE class_id IN ({cid_placeholders})
+                      AND activity_status IN ('OPEN', 'FULL')
+                      AND start_time <= %s
+                      AND end_time >= %s
+                    ORDER BY start_time ASC, activity_id DESC
+                    """,
+                    (
+                        *mentee_class_ids,
+                        max_lv_end.strftime("%Y-%m-%d %H:%M:%S"),
+                        min_lv_start.strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                    tag="按跨年级导生请假时间窗走复合索引 idx_activity_class_status_time 匹配活跃冲突活动",
+                )
+            else:
+                conflict_source_activities = query_all(
+                    """
+                    SELECT
+                        activity_id,
+                        class_id,
+                        title,
+                        start_time,
+                        end_time,
+                        location,
+                        activity_status,
+                        is_mandatory
+                    FROM activity
+                    WHERE class_id = %s
+                      AND activity_status IN ('OPEN', 'FULL')
+                      AND start_time <= %s
+                      AND end_time >= %s
+                    ORDER BY start_time ASC, activity_id DESC
+                    """,
+                    (
+                        class_id,
+                        max_lv_end.strftime("%Y-%m-%d %H:%M:%S"),
+                        min_lv_start.strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                    tag="按请假时间窗走复合索引 idx_activity_class_status_time 匹配活跃冲突活动",
+                )
         else:
             conflict_source_activities = []
         open_activities = conflict_source_activities
@@ -971,6 +1123,7 @@ def list_leave_requests(
             """
             SELECT
                 activity_id,
+                class_id,
                 title,
                 start_time,
                 end_time,
@@ -987,7 +1140,7 @@ def list_leave_requests(
         )
         conflict_source_activities = open_activities if (min_lv_start is not None and max_lv_end is not None) else []
 
-    parsed_activities: List[Tuple[Dict[str, Any], datetime, datetime]] = []
+    parsed_activities: List[Tuple[Dict[str, Any], int, datetime, datetime]] = []
     if conflict_source_activities and min_lv_start is not None and max_lv_end is not None:
         for act in conflict_source_activities:
             act_start = _parse_dt_for_overlap(act.get("start_time"))
@@ -1005,6 +1158,7 @@ def list_leave_requests(
                         "end_time": act["end_time"],
                         "location": act.get("location"),
                     },
+                    to_int(act.get("class_id"), class_id),
                     act_start,
                     act_end,
                 )
@@ -1012,16 +1166,22 @@ def list_leave_requests(
 
     leaves: List[Dict[str, Any]] = []
     for row, lv_start, lv_end in parsed_leaves:
+        row_class_id = to_int(row.get("student_class_id"), class_id)
         conflicting_activities: List[Dict[str, Any]] = []
         if lv_start is not None and lv_end is not None and parsed_activities:
-            for act_brief, act_start, act_end in parsed_activities:
+            for act_brief, act_cid, act_start, act_end in parsed_activities:
                 if act_start > lv_end:
                     break
-                if act_end >= lv_start:
+                if act_cid == row_class_id and act_end >= lv_start:
                     conflicting_activities.append(act_brief)
+        is_overdue_rb = bool(to_int(row.get("is_overdue_report_back")))
+        overdue_hrs = to_float(row.get("overdue_hours"), 0.0, 1) if is_overdue_rb else 0.0
         leaves.append(
             {
                 **row,
+                "leave_hours": to_float(row.get("leave_hours"), 0.0, 1),
+                "is_overdue_report_back": is_overdue_rb,
+                "overdue_hours": overdue_hrs,
                 "is_my_mentee": bool(
                     viewer_tid is not None
                     and row.get("mentor_teacher_id") is not None
@@ -1031,7 +1191,67 @@ def list_leave_requests(
             }
         )
 
-    return {"leaves": leaves, "open_activities": open_activities}
+    if not status_val:
+        overdue_count = sum(1 for item in leaves if item["is_overdue_report_back"])
+    else:
+        overdue_count = to_int(
+            query_scalar(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM leave_request lr
+                JOIN student s ON s.student_id = lr.student_id
+                WHERE {scope_where_sql}
+                  AND lr.approval_status = 'APPROVED'
+                  AND lr.end_time < NOW()
+                """,
+                tuple(scope_params),
+                default=0,
+                tag="统计当前角色权限范围内逾期未销假请假单总数",
+            ),
+            0,
+        )
+
+    resp: Dict[str, Any] = {
+        "leaves": leaves,
+        "open_activities": open_activities,
+        "overdue_count": overdue_count,
+    }
+
+    if role == "TEACHER":
+        trend_rows = query_all(
+            f"""
+            SELECT
+                DATE_FORMAT(lr.start_time, '%%Y-%%m') AS month,
+                lr.leave_type,
+                COUNT(*) AS leave_count,
+                ROUND(COALESCE(SUM(lr.leave_hours), 0), 1) AS total_hours,
+                SUM(CASE WHEN lr.approval_status = 'APPROVED' AND lr.end_time < NOW() THEN 1 ELSE 0 END) AS overdue_count
+            FROM leave_request lr
+            JOIN student s ON s.student_id = lr.student_id
+            WHERE {scope_where_sql}
+              AND lr.start_time >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
+            GROUP BY DATE_FORMAT(lr.start_time, '%%Y-%%m'), lr.leave_type
+            ORDER BY month ASC, lr.leave_type ASC
+            """,
+            tuple(scope_params),
+            tag=(
+                "按月与请假类别聚合学业导师跨三届名下学生近12个月请假趋势"
+                if is_academic_advisor
+                else "按月与请假类别聚合本班近12个月请假趋势分析"
+            ),
+        )
+        resp["monthly_type_trend"] = [
+            {
+                "month": r["month"],
+                "leave_type": r["leave_type"],
+                "leave_count": to_int(r.get("leave_count")),
+                "total_hours": to_float(r.get("total_hours"), 0.0, 1),
+                "overdue_count": to_int(r.get("overdue_count")),
+            }
+            for r in trend_rows
+        ]
+
+    return resp
 
 
 @router.post("/leaves")
@@ -1058,19 +1278,25 @@ def create_leave_request(
 
     act_id_val: Optional[int] = None
     if body.activity_id not in (None, "", 0, "0"):
+        if isinstance(body.activity_id, bool):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="关联活动 ID 格式无效")
         try:
             act_id_val = int(body.activity_id)
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="关联活动 ID 格式无效") from exc
-        if not query_one(
-            "SELECT activity_id FROM activity WHERE activity_id = %s",
+        if act_id_val <= 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="关联活动 ID 必须为正整数")
+        act_row = query_one(
+            "SELECT activity_id, class_id FROM activity WHERE activity_id = %s",
             (act_id_val,),
-            tag="核验请假单关联活动是否存在",
-        ):
+            tag="核验请假单关联活动是否存在及班级归属",
+        )
+        if not act_row:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"关联的班级活动不存在 (activity_id={act_id_val})",
             )
+        ensure_same_class(act_row.get("class_id"), user, "无权关联其他年级的班级活动")
 
     destination = body.destination.strip()
     emergency_contact = body.emergency_contact.strip()
@@ -1125,13 +1351,19 @@ def review_leave_request(
     user: Dict[str, Any] = Depends(require_teacher),
 ) -> Dict[str, Any]:
     teacher_id = require_actor_id(user, "teacher_id")
-    raw_decision, comment = _parse_review_decision(
-        (body.decision, body.approval_status, body.status),
-        (body.comment, body.review_comment, body.opinion),
-        allowed=("APPROVED", "REJECTED"),
+    raw_decision = parse_approval_decision(
+        first_non_empty(body.decision, body.approval_status, body.status),
         invalid_detail="请假审批决定必须为 APPROVED（准假）或 REJECTED（驳回）",
-        default_positive="情况属实，予以准假。请注意出行安全并按期返校销假。",
-        default_negative="请假事由或佐证材料不充分，暂缓批准。",
+    )
+    comment = first_non_empty(
+        body.comment,
+        body.review_comment,
+        body.opinion,
+        default=(
+            "情况属实，予以准假。请注意出行安全并按期返校销假。"
+            if raw_decision == "APPROVED"
+            else "请假事由或佐证材料不充分，暂缓批准。"
+        ),
     )
 
     with transaction(tag="TX_REVIEW_LEAVE_REQUEST") as tx:
@@ -1196,54 +1428,169 @@ def review_leave_request(
 @router.post("/leaves/{leave_id}/report-back")
 def report_back_leave(
     leave_id: int,
+    body: Optional[LeaveReportBackPayload] = Body(default=None),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    lv = query_one(
-        "SELECT leave_id, leave_no, student_id, approval_status FROM leave_request WHERE leave_id = %s",
-        (leave_id,),
-        tag="查询待销假请假单状态",
+    return_note = (first_non_empty(body.return_note) or None) if body is not None else None
+    user_role = str(user.get("role") or "").upper()
+    is_teacher = user_role == "TEACHER"
+    is_academic_advisor = is_teacher and str(user.get("role_type") or "").upper() == "ACADEMIC_ADVISOR"
+
+    with transaction(tag="TX_REPORT_BACK_LEAVE") as tx:
+        lv = tx.query_one(
+            """
+            SELECT
+                lr.leave_id,
+                lr.leave_no,
+                lr.student_id,
+                lr.approval_status,
+                s.class_id,
+                s.mentor_teacher_id
+            FROM leave_request lr
+            JOIN student s ON s.student_id = lr.student_id
+            WHERE lr.leave_id = %s
+            FOR UPDATE OF lr
+            """,
+            (leave_id,),
+            tag="锁定并查询待销假请假单及学生归属",
+        )
+        if not lv:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"未找到请假申请单 (leave_id={leave_id})",
+            )
+
+        is_owner = user.get("student_id") is not None and to_int(user["student_id"]) == to_int(lv["student_id"])
+        if not (is_owner or is_teacher):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="RBAC 权限拦截：仅限请假申请人本人或指导教师办理返校销假",
+            )
+
+        if is_teacher:
+            actor_role = "TEACHER"
+            actor_id = require_actor_id(user, "teacher_id")
+            is_mentee = (
+                lv.get("mentor_teacher_id") is not None
+                and to_int(lv["mentor_teacher_id"]) == actor_id
+            )
+            is_same_class = (
+                lv.get("class_id") is not None
+                and to_int(lv["class_id"]) == resolve_user_class_id(user)
+            )
+            if not (is_mentee or (not is_academic_advisor and is_same_class)):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="RBAC 权限拦截：仅本班指导教师、辅导员或该生学业导师可核验返校销假",
+                )
+        else:
+            actor_role = "STUDENT"
+            actor_id = require_actor_id(user, "student_id")
+            ensure_same_class(lv["class_id"], user, "RBAC 权限拦截：无权跨班级办理返校销假")
+
+        if lv["approval_status"] == "REPORTED_BACK":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"请假单 {lv['leave_no']} 已完成返校销假，无需重复操作",
+            )
+        if lv["approval_status"] != "APPROVED":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"仅已获批准（APPROVED）的请假单可办理销假（当前状态：{lv['approval_status']}）",
+            )
+
+        # 调用 MySQL 8.0 存储过程 sp_report_back_leave_safe 完成双通道销假核销并原生触发 CDC 哈希链写入
+        tx.call_proc(
+            "sp_report_back_leave_safe",
+            (leave_id, actor_role, actor_id, return_note),
+            tag="SP_REPORT_BACK_LEAVE_SAFE",
+        )
+
+        updated = tx.query_one(
+            """
+            SELECT
+                lr.report_back_time,
+                lr.return_confirm_by,
+                lr.return_channel,
+                lr.return_note,
+                tc.real_name AS return_confirm_teacher_name
+            FROM leave_request lr
+            LEFT JOIN teacher tc ON tc.teacher_id = lr.return_confirm_by
+            WHERE lr.leave_id = %s
+            """,
+            (leave_id,),
+            tag="回读双通道返校销假核验结果",
+        )
+
+    channel = (updated or {}).get("return_channel") or (
+        "TEACHER_CONFIRM" if actor_role == "TEACHER" else "STUDENT_SELF"
     )
-    if not lv:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"未找到请假申请单 (leave_id={leave_id})",
-        )
-
-    is_owner = user.get("student_id") is not None and to_int(user["student_id"]) == to_int(lv["student_id"])
-    is_teacher = str(user.get("role") or "").upper() == "TEACHER"
-    if not (is_owner or is_teacher):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="RBAC 权限拦截：仅限请假申请人本人或指导教师办理返校销假",
-        )
-
-    if lv["approval_status"] == "REPORTED_BACK":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"请假单 {lv['leave_no']} 已完成返校销假，无需重复操作",
-        )
-    if lv["approval_status"] != "APPROVED":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"仅已获批准（APPROVED）的请假单可办理销假（当前状态：{lv['approval_status']}）",
-        )
-
-    execute_write(
-        """
-        UPDATE leave_request
-        SET approval_status = 'REPORTED_BACK',
-            report_back_time = NOW()
-        WHERE leave_id = %s AND approval_status = 'APPROVED'
-        """,
-        (leave_id,),
-        tag="REPORT_BACK_LEAVE_REQUEST",
-    )
-
     return {
         "leave_id": leave_id,
         "leave_no": lv["leave_no"],
         "approval_status": "REPORTED_BACK",
-        "message": f"请假单（{lv['leave_no']}）已完成返校销假登记",
+        "report_back_time": (updated or {}).get("report_back_time"),
+        "return_confirm_by": (updated or {}).get("return_confirm_by"),
+        "return_confirm_teacher_name": (updated or {}).get("return_confirm_teacher_name"),
+        "return_channel": channel,
+        "return_note": (updated or {}).get("return_note"),
+        "message": (
+            f"请假单（{lv['leave_no']}）已由教师核验完成返校销假登记"
+            if channel == "TEACHER_CONFIRM"
+            else f"请假单（{lv['leave_no']}）已完成返校销假登记"
+        ),
+    }
+
+
+@router.delete("/leaves/{leave_id}")
+def withdraw_leave_request(
+    leave_id: int,
+    user: Dict[str, Any] = Depends(require_student_or_committee),
+) -> Dict[str, Any]:
+    student_id = require_actor_id(user, "student_id")
+
+    with transaction(tag="TX_WITHDRAW_LEAVE_REQUEST") as tx:
+        lv = tx.query_one(
+            """
+            SELECT leave_id, leave_no, student_id, approval_status
+            FROM leave_request
+            WHERE leave_id = %s
+            FOR UPDATE
+            """,
+            (leave_id,),
+            tag="锁定并查询待撤回请假单状态",
+        )
+        if not lv:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"未找到请假申请单 (leave_id={leave_id})",
+            )
+        if to_int(lv["student_id"]) != student_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="RBAC 权限拦截：仅可撤回本人提交的待审请假申请",
+            )
+        if lv["approval_status"] != "PENDING":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该请假单已进入审批终态，不可撤回",
+            )
+
+        affected = tx.execute_write(
+            "DELETE FROM leave_request WHERE leave_id = %s AND student_id = %s AND approval_status = 'PENDING'",
+            (leave_id, student_id),
+            tag="DELETE_PENDING_LEAVE_REQUEST",
+        )
+        if affected == 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该请假单已进入审批终态，不可撤回",
+            )
+
+    return {
+        "ok": True,
+        "leave_id": leave_id,
+        "message": "已撤回待审请假申请",
     }
 
 
@@ -1287,7 +1634,7 @@ def _fetch_poll_leaderboard_and_votes(
     if not poll_ids:
         return {}, {}
 
-    placeholders = ", ".join(["%s"] * len(poll_ids))
+    placeholders = sql_in_placeholders(len(poll_ids))
     poll_params = tuple(poll_ids)
 
     # 按 v.poll_id IN (...) 触发 MySQL 8.0 Derived Condition Pushdown，避免全库物化窗口视图
@@ -1728,13 +2075,26 @@ def review_award_candidate(
     user: Dict[str, Any] = Depends(require_teacher),
 ) -> Dict[str, Any]:
     teacher_name = user.get("name") or "指导教师"
-    raw_status, remark = _parse_review_decision(
-        (body.qualify_status, body.decision, body.status),
-        (body.review_remark, body.comment, body.remark),
-        allowed=("QUALIFIED", "REJECTED"),
+    raw_input = first_non_empty(body.qualify_status, body.decision, body.status).upper()
+    if raw_input in {"APPROVE", "APPROVED"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="资格审查结果必须为 QUALIFIED（资格有效）或 REJECTED（不符条件）",
+        )
+    parsed_decision = parse_approval_decision(
+        "APPROVED" if raw_input == "QUALIFIED" else raw_input,
         invalid_detail="资格审查结果必须为 QUALIFIED（资格有效）或 REJECTED（不符条件）",
-        default_positive=f"{teacher_name}审定：参评荣誉成果与先进事迹核实无误，资格有效。",
-        default_negative=f"{teacher_name}审定：暂不符合本项目参评基本条件。",
+    )
+    raw_status = "QUALIFIED" if parsed_decision == "APPROVED" else "REJECTED"
+    remark = first_non_empty(
+        body.review_remark,
+        body.comment,
+        body.remark,
+        default=(
+            f"{teacher_name}审定：参评荣誉成果与先进事迹核实无误，资格有效。"
+            if raw_status == "QUALIFIED"
+            else f"{teacher_name}审定：暂不符合本项目参评基本条件。"
+        ),
     )
 
     with transaction(tag="TX_REVIEW_AWARD_CANDIDATE") as tx:
@@ -1789,7 +2149,7 @@ def cast_award_vote(
     comment_str = (first_non_empty(body.voter_comment, body.comment) or None) if body is not None else None
 
     with transaction(tag="TX_CAST_AWARD_VOTE") as tx:
-        # 全局锁序：student (FOR UPDATE) -> award_poll (SHARE MODE)，与 trg_before_award_vote_insert 对齐防并发超投
+        # 全局锁序：student (FOR UPDATE) -> award_poll (FOR SHARE)，与 trg_before_award_vote_insert 对齐防并发超投
         tx.query_one(
             "SELECT student_id FROM student WHERE student_id = %s FOR UPDATE",
             (voter_sid,),
@@ -1815,9 +2175,9 @@ def cast_award_vote(
 
         poll_id = to_int(row["poll_id"])
         tx.query_one(
-            "SELECT poll_id, poll_status FROM award_poll WHERE poll_id = %s LOCK IN SHARE MODE",
+            "SELECT poll_id, poll_status FROM award_poll WHERE poll_id = %s FOR SHARE",
             (poll_id,),
-            tag="LOCK_AWARD_POLL_IN_SHARE_MODE",
+            tag="LOCK_AWARD_POLL_FOR_SHARE",
         )
 
         try:
@@ -1933,28 +2293,30 @@ def verify_vote_receipt(
     code: str = Query(..., min_length=1, max_length=64, description="匿名投票凭证编号"),
     user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> Dict[str, Any]:
-    normalized_code = (code or "").strip().upper()
-    vote_rows = query_all(
-        """
-        SELECT av.vote_id, ac.poll_id, av.voted_at
-        FROM award_candidate ac
-        STRAIGHT_JOIN award_vote av ON av.candidate_id = ac.candidate_id
-        WHERE ac.poll_id = %s
-        ORDER BY av.vote_id DESC
-        """,
-        (poll_id,),
-        tag="STRAIGHT_JOIN 匿名扫描评优项目选票时间戳校验投票凭证",
-    )
-
-    for row in vote_rows:
-        if _compute_vote_receipt_code(to_int(row["poll_id"]), to_int(row["vote_id"]), row["voted_at"]) == normalized_code:
-            return {
-                "valid": True,
-                "poll_id": poll_id,
-                "code": normalized_code,
-                "voted_at": row["voted_at"],
-                "message": "核验通过：您的匿名选票已完整计入总票数（系统不记录且不展示具体投票对象）",
-            }
+    normalized_code = (_reject_control_chars(code, "投票凭证编号") or "").upper()
+    if normalized_code.startswith(_BALLOT_RECEIPT_PREFIX):
+        target_digest = normalized_code[len(_BALLOT_RECEIPT_PREFIX):]
+        if len(target_digest) == 8 and re.fullmatch(r"[0-9A-F]{8}", target_digest):
+            matched_row = query_one(
+                """
+                SELECT av.vote_id, ac.poll_id, av.voted_at
+                FROM award_candidate ac
+                STRAIGHT_JOIN award_vote av ON av.candidate_id = ac.candidate_id
+                WHERE ac.poll_id = %s
+                  AND UPPER(LEFT(SHA2(CONCAT_WS('|', ac.poll_id, av.vote_id, av.voted_at, %s), 256), 8)) = %s
+                LIMIT 1
+                """,
+                (poll_id, _BALLOT_RECEIPT_SALT, target_digest),
+                tag="SQL 层下推 SHA-256 匿名核验评优投票凭证",
+            )
+            if matched_row:
+                return {
+                    "valid": True,
+                    "poll_id": poll_id,
+                    "code": normalized_code,
+                    "voted_at": matched_row["voted_at"],
+                    "message": "核验通过：您的匿名选票已完整计入总票数（系统不记录且不展示具体投票对象）",
+                }
 
     return {
         "valid": False,
@@ -1969,9 +2331,12 @@ def verify_vote_receipt(
 def list_announcements(
     announcement_type: Optional[str] = Query(
         default=None,
+        max_length=32,
         description="按栏目筛选：RULE / HONOR / PUBLICITY / SUMMARY_BULLETIN",
     ),
-    keyword: Optional[str] = Query(default=None, description="按标题或摘要搜索"),
+    keyword: Optional[str] = Query(default=None, max_length=120, description="按标题或摘要搜索"),
+    limit: Optional[int] = Query(default=None, ge=1, le=500, description="可选分页每页条数"),
+    offset: int = Query(default=0, ge=0, le=100000, description="可选分页偏移量"),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     class_id = resolve_user_class_id(user)
@@ -1979,23 +2344,46 @@ def list_announcements(
     where_clauses = ["ca.class_id = %s"]
     params: List[Any] = [class_id]
 
-    type_val = normalize_filter(announcement_type, uppercase=True)
+    type_val = normalize_filter(_reject_control_chars(announcement_type, "公告栏目筛选"), uppercase=True)
     if type_val:
+        if type_val not in _VALID_ANNOUNCEMENT_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="公告栏目筛选参数不合法，可选值：RULE / HONOR / PUBLICITY / SUMMARY_BULLETIN",
+            )
         where_clauses.append("ca.announcement_type = %s")
         params.append(type_val)
 
-    kw_val = first_non_empty(keyword)
+    kw_val = first_non_empty(_reject_control_chars(keyword, "公告搜索关键词"))
     if kw_val:
         kw = escape_like_pattern(kw_val)
-        where_clauses.append("(ca.title LIKE %s OR ca.summary_excerpt LIKE %s)")
-        params.extend([kw, kw])
+        # 2 字符以上安全关键词优先命中 ngram 全文索引 ft_announce_search 再用 LIKE 精筛；单字或特殊符号自动回退 LIKE
+        use_fulltext = (
+            len(kw_val) >= 2
+            and bool(_FT_SAFE_TOKEN_RE.fullmatch(kw_val))
+            and kw_val.lower() not in _INNODB_FT_STOPWORDS
+        )
+        if use_fulltext:
+            where_clauses.append(
+                "MATCH(ca.title, ca.summary_excerpt, ca.content) AGAINST (%s IN BOOLEAN MODE) "
+                "AND (ca.title LIKE %s OR ca.summary_excerpt LIKE %s)"
+            )
+            params.extend([f'"{kw_val}"', kw, kw])
+        else:
+            where_clauses.append("(ca.title LIKE %s OR ca.summary_excerpt LIKE %s)")
+            params.extend([kw, kw])
 
     where_sql = " AND ".join(where_clauses)
+    pagination_sql = ""
+    if limit is not None:
+        pagination_sql = "LIMIT %s OFFSET %s"
+        params.extend([limit, offset])
     announcements = query_all(
         f"""
         {_ANNOUNCEMENT_SELECT_SQL}
         WHERE {where_sql}
-        ORDER BY ca.is_featured DESC, ca.published_at DESC, ca.announcement_id DESC
+        ORDER BY ca.is_featured DESC, ca.published_at DESC, ca.announcement_id ASC
+        {pagination_sql}
         """,
         tuple(params),
         tag="查询班级规章喜报与公示专栏列表",

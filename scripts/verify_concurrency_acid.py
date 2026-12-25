@@ -13,8 +13,10 @@ Tests:
      8/8 blocked with HTTP 409/400, 0 HTTP 200/500, sys_audit_change_log unchanged.
   D. 12-Thread Register + Cancel Deadlock Torture Test (lock ordering):
      0 MySQL 1213 deadlocks, current_participants == COUNT(REGISTERED) == 6.
-  E. Post-Test Zero-Pollution Gate:
-     exact pre/post conservation across all 24 tables, CDC chain length, and 3 fund balances.
+  E. 6-Thread Concurrent Waitlist Join + Cancel-Triggered Atomic Promotion (`sp_promote_waitlist_safe`):
+     0 MySQL 1213 deadlocks, promotes exact #1 FIFO waiting student, maintains 2/2 FULL.
+  F. Post-Test Zero-Pollution Gate:
+     exact pre/post conservation across all 26 tables, CDC chain length, and 3 fund balances.
 
 Usage:
     python scripts/verify_concurrency_acid.py [--base-url http://127.0.0.1:8000]
@@ -45,7 +47,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
 
-EXPECTED_24_TABLES: List[str] = [
+EXPECTED_26_TABLES: List[str] = [
     "class_info",
     "student",
     "teacher",
@@ -53,6 +55,7 @@ EXPECTED_24_TABLES: List[str] = [
     "activity_category",
     "activity",
     "activity_registration",
+    "activity_waitlist",
     "checkin_session",
     "checkin_record",
     "activity_summary",
@@ -69,10 +72,11 @@ EXPECTED_24_TABLES: List[str] = [
     "award_candidate",
     "award_vote",
     "class_announcement",
+    "mentor_consultation",
     "sys_audit_change_log",
 ]
 
-MIN_TOTAL_ROWS = 10000
+MIN_TOTAL_ROWS = 20000
 
 
 def get_db_config() -> Dict[str, Any]:
@@ -141,7 +145,7 @@ def snapshot_db_integrity() -> Dict[str, Any]:
         table_counts: Dict[str, int] = {}
         total_rows = 0
         with conn.cursor() as cur:
-            for tname in EXPECTED_24_TABLES:
+            for tname in EXPECTED_26_TABLES:
                 cur.execute(f"SELECT COUNT(*) AS cnt FROM `{tname}`")
                 cnt = int(cur.fetchone()["cnt"])
                 table_counts[tname] = cnt
@@ -722,6 +726,264 @@ def run_test_d(run_tag: str) -> SuiteTestReport:
                 c_conn.close()
 
 
+# Test E: 6-Thread Concurrent Waitlist Join + Atomic Promotion (sp_promote_waitlist_safe)
+
+def run_test_e(run_tag: str) -> SuiteTestReport:
+    name = "Test E: 6-Thread Concurrent Waitlist Join + Atomic Promotion (sp_promote_waitlist_safe)"
+    t_start = time.perf_counter()
+    temp_act_id: Optional[int] = None
+    outcomes: List[ThreadOutcome] = []
+
+    try:
+        conn = open_conn(autocommit=False)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT student_id
+                    FROM student
+                    WHERE class_id = 1 AND account_status = 'ACTIVE'
+                    ORDER BY student_id ASC
+                    LIMIT 8
+                    """
+                )
+                sids = [int(r["student_id"]) for r in cur.fetchall()]
+                if len(sids) != 8:
+                    raise RuntimeError(f"Expected 8 active students in class_id=1, got {len(sids)}")
+
+                reg_sids = sids[0:2]
+                wl_sids = sids[2:8]
+
+                cur.execute(
+                    """
+                    INSERT INTO activity (
+                        class_id, category_id, publisher_id, budget_id,
+                        title, subtitle, location,
+                        start_time, end_time, reg_deadline,
+                        max_participants, current_participants, reward_points,
+                        is_mandatory, activity_status, cover_tag, description
+                    ) VALUES (
+                        1, 1, 1, NULL,
+                        %s, '6线程并发候补入队与退报原子递补压测', '致真楼并发压测实验室',
+                        '2027-06-03 14:00:00', '2027-06-03 16:00:00', '2027-06-03 13:00:00',
+                        2, 0, 2,
+                        0, 'OPEN', '候补压测', 'ACID 6-thread waitlist join + sp_promote_waitlist_safe test (auto-cleaned).'
+                    )
+                    """,
+                    (f"[ACID_TEST_E_{run_tag}] 6线程候补入队与原子递补压测",),
+                )
+                temp_act_id = int(cur.lastrowid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Fill both seats (2/2) so activity transitions to FULL
+        pre_conn = open_conn(autocommit=True)
+        try:
+            with pre_conn.cursor() as p_cur:
+                for sid in reg_sids:
+                    p_cur.execute(
+                        "CALL sp_register_activity_safe(%s, %s, %s)",
+                        (temp_act_id, sid, "pre-fill-full-2-of-2"),
+                    )
+        finally:
+            pre_conn.close()
+
+        barrier = threading.Barrier(6, timeout=15.0)
+
+        def waitlist_worker(idx: int, sid: int) -> ThreadOutcome:
+            # Exact lock order matching backend/routers/activities_checkin.py:
+            # 1) activity FOR UPDATE -> 2) activity_waitlist INSERT
+            w_conn = open_conn(autocommit=False)
+            try:
+                barrier.wait()
+                t0 = time.perf_counter()
+                try:
+                    w_conn.begin()
+                    with w_conn.cursor() as w_cur:
+                        w_cur.execute(
+                            "SELECT activity_id, activity_status FROM activity WHERE activity_id = %s FOR UPDATE",
+                            (temp_act_id,),
+                        )
+                        w_cur.execute(
+                            """
+                            INSERT INTO activity_waitlist (
+                                activity_id, student_id, waitlist_status, queue_note, joined_at
+                            ) VALUES (%s, %s, 'WAITING', %s, NOW())
+                            """,
+                            (temp_act_id, sid, f"T{idx}-concurrent-waitlist"),
+                        )
+                    w_conn.commit()
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    return ThreadOutcome(idx, f"WL stu={sid}", "OK", 0, "WAITING", ms)
+                except Exception as exc:
+                    w_conn.rollback()
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    code, msg = extract_mysql_err(exc)
+                    if code == 1213:
+                        return ThreadOutcome(idx, f"WL stu={sid}", "DEADLOCK_1213", code, msg, ms)
+                    if code == 1644:
+                        return ThreadOutcome(idx, f"WL stu={sid}", "REJECTED_1644", code, msg, ms)
+                    return ThreadOutcome(idx, f"WL stu={sid}", "ERROR", code, msg, ms)
+            finally:
+                w_conn.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(waitlist_worker, i, sid) for i, sid in enumerate(wl_sids)]
+            outcomes = [f.result() for f in futs]
+
+        wl_ok = sum(1 for o in outcomes if o.status == "OK")
+        dl_cnt = sum(1 for o in outcomes if o.status == "DEADLOCK_1213")
+        err_cnt = sum(1 for o in outcomes if o.status in ("ERROR", "REJECTED_1644"))
+
+        # Identify the exact #1 FIFO waiting student before triggering cancellation + promotion
+        q_conn = open_conn(autocommit=True)
+        try:
+            with q_conn.cursor() as q_cur:
+                q_cur.execute(
+                    """
+                    SELECT waitlist_id, student_id
+                    FROM activity_waitlist
+                    WHERE activity_id = %s AND waitlist_status = 'WAITING'
+                    ORDER BY joined_at ASC, waitlist_id ASC
+                    LIMIT 1
+                    """,
+                    (temp_act_id,),
+                )
+                first_row = q_cur.fetchone()
+        finally:
+            q_conn.close()
+
+        expected_first_wl_id = int(first_row["waitlist_id"]) if first_row else None
+        expected_first_stu_id = int(first_row["student_id"]) if first_row else None
+
+        # Cancel 1 registered student and invoke sp_promote_waitlist_safe in the same transaction
+        promoted_stu_id: Optional[int] = None
+        promoted_wl_id: Optional[int] = None
+        promote_err: Optional[str] = None
+        t_prom0 = time.perf_counter()
+        p_conn = open_conn(autocommit=False)
+        try:
+            p_conn.begin()
+            with p_conn.cursor() as p_cur:
+                p_cur.execute(
+                    "SELECT activity_id FROM activity WHERE activity_id = %s FOR UPDATE",
+                    (temp_act_id,),
+                )
+                p_cur.execute(
+                    """
+                    UPDATE activity_registration
+                    SET reg_status = 'CANCELLED', cancelled_at = NOW()
+                    WHERE activity_id = %s AND student_id = %s AND reg_status = 'REGISTERED'
+                    """,
+                    (temp_act_id, reg_sids[0]),
+                )
+                p_cur.execute("CALL sp_promote_waitlist_safe(%s, @p_stu_id, @p_wl_id)", (temp_act_id,))
+                p_cur.execute("SELECT @p_stu_id AS promoted_student_id, @p_wl_id AS promoted_waitlist_id")
+                p_res = p_cur.fetchone() or {}
+                promoted_stu_id = int(p_res["promoted_student_id"]) if p_res.get("promoted_student_id") is not None else None
+                promoted_wl_id = int(p_res["promoted_waitlist_id"]) if p_res.get("promoted_waitlist_id") is not None else None
+            p_conn.commit()
+            outcomes.append(
+                ThreadOutcome(
+                    6,
+                    f"PROMOTE act={temp_act_id}",
+                    "OK",
+                    0,
+                    f"promoted stu={promoted_stu_id} (wl={promoted_wl_id})",
+                    (time.perf_counter() - t_prom0) * 1000.0,
+                )
+            )
+        except Exception as exc:
+            p_conn.rollback()
+            code, msg = extract_mysql_err(exc)
+            promote_err = f"code={code} {msg}"
+            if code == 1213:
+                dl_cnt += 1
+            else:
+                err_cnt += 1
+            outcomes.append(
+                ThreadOutcome(
+                    6,
+                    f"PROMOTE act={temp_act_id}",
+                    "DEADLOCK_1213" if code == 1213 else "ERROR",
+                    code,
+                    msg,
+                    (time.perf_counter() - t_prom0) * 1000.0,
+                )
+            )
+        finally:
+            p_conn.close()
+
+        # Verify post-promotion invariants
+        v_conn = open_conn(autocommit=True)
+        try:
+            with v_conn.cursor() as v_cur:
+                v_cur.execute(
+                    "SELECT current_participants, max_participants, activity_status FROM activity WHERE activity_id = %s",
+                    (temp_act_id,),
+                )
+                act_row = v_cur.fetchone()
+                v_cur.execute(
+                    "SELECT student_id FROM activity_registration WHERE activity_id = %s AND reg_status = 'REGISTERED'",
+                    (temp_act_id,),
+                )
+                active_reg_sids = {int(r["student_id"]) for r in v_cur.fetchall()}
+                v_cur.execute(
+                    """
+                    SELECT
+                        SUM(CASE WHEN waitlist_status = 'PROMOTED' THEN 1 ELSE 0 END) AS promoted_cnt,
+                        SUM(CASE WHEN waitlist_status = 'WAITING' THEN 1 ELSE 0 END) AS waiting_cnt
+                    FROM activity_waitlist
+                    WHERE activity_id = %s
+                    """,
+                    (temp_act_id,),
+                )
+                wl_stats = v_cur.fetchone() or {}
+        finally:
+            v_conn.close()
+
+        curr_part = int(act_row["current_participants"])
+        max_part = int(act_row["max_participants"])
+        act_status = str(act_row["activity_status"])
+        promoted_cnt = int(wl_stats.get("promoted_cnt") or 0)
+        waiting_cnt = int(wl_stats.get("waiting_cnt") or 0)
+
+        passed = (
+            wl_ok == 6
+            and dl_cnt == 0
+            and err_cnt == 0
+            and promote_err is None
+            and expected_first_stu_id is not None
+            and promoted_stu_id == expected_first_stu_id
+            and promoted_wl_id == expected_first_wl_id
+            and curr_part == 2
+            and max_part == 2
+            and act_status == "FULL"
+            and active_reg_sids == {reg_sids[1], expected_first_stu_id}
+            and promoted_cnt == 1
+            and waiting_cnt == 5
+        )
+        summary = (
+            f"WL_OK={wl_ok}/6, DEADLOCK_1213={dl_cnt}, OTHER_ERR={err_cnt}, "
+            f"promoted_stu={promoted_stu_id}/{expected_first_stu_id} (wl={promoted_wl_id}/{expected_first_wl_id}), "
+            f"participants={curr_part}/{max_part} ({act_status}), PROMOTED={promoted_cnt}, WAITING={waiting_cnt}"
+        )
+        return SuiteTestReport(name, passed, (time.perf_counter() - t_start) * 1000.0, summary, outcomes)
+
+    finally:
+        if temp_act_id is not None:
+            c_conn = open_conn(autocommit=False)
+            try:
+                with c_conn.cursor() as c_cur:
+                    c_cur.execute("DELETE FROM activity_waitlist WHERE activity_id = %s", (temp_act_id,))
+                    c_cur.execute("DELETE FROM activity_registration WHERE activity_id = %s", (temp_act_id,))
+                    c_cur.execute("DELETE FROM activity WHERE activity_id = %s", (temp_act_id,))
+                c_conn.commit()
+            finally:
+                c_conn.close()
+
+
 # Runner & Output
 
 def print_report(report: SuiteTestReport) -> None:
@@ -755,7 +1017,7 @@ def main() -> int:
     )
     pre_bal_str = " / ".join(f"{pre_snap['balances'][i]:.2f}" for i in (1, 2, 3))
     print(
-        f"[PRE-CHECK] 24-table total_rows={pre_snap['total_rows']:,} (>= {MIN_TOTAL_ROWS:,}), "
+        f"[PRE-CHECK] 26-table total_rows={pre_snap['total_rows']:,} (>= {MIN_TOTAL_ROWS:,}), "
         f"sys_audit_change_log={pre_snap['cdc_count']}, balances={pre_bal_str}"
     )
 
@@ -764,6 +1026,7 @@ def main() -> int:
         run_test_b(run_tag),
         run_test_c(base_url, expected_cdc_count=pre_snap["cdc_count"]),
         run_test_d(run_tag),
+        run_test_e(run_tag),
     ]
 
     for r in reports:
@@ -772,7 +1035,7 @@ def main() -> int:
     post_snap = snapshot_db_integrity()
     diff_tables = {
         t: (pre_snap["table_counts"][t], post_snap["table_counts"][t])
-        for t in EXPECTED_24_TABLES
+        for t in EXPECTED_26_TABLES
         if pre_snap["table_counts"][t] != post_snap["table_counts"][t]
     }
     zero_pollution_ok = (
@@ -787,14 +1050,14 @@ def main() -> int:
     print("\n" + "=" * 88)
     print(f"[POST-TEST ZERO-POLLUTION GATE] ({'PASS' if zero_pollution_ok else 'FAIL'})")
     print(
-        f"  - 24 tables total rows : {post_snap['total_rows']:,} (baseline {pre_snap['total_rows']:,}, diff_tables={diff_tables or 'NONE'})\n"
+        f"  - 26 tables total rows : {post_snap['total_rows']:,} (baseline {pre_snap['total_rows']:,}, diff_tables={diff_tables or 'NONE'})\n"
         f"  - sys_audit_change_log : {post_snap['cdc_count']} (baseline {pre_snap['cdc_count']})\n"
         f"  - class_fund_account   : {post_bal_str} (baseline {pre_bal_str})"
     )
 
     all_passed = all(r.passed for r in reports) and zero_pollution_ok
     passed_cnt = sum(1 for r in reports if r.passed) + (1 if zero_pollution_ok else 0)
-    print(f"\nFINAL RESULT: {passed_cnt}/5 gates PASSED in {total_ms:.1f} ms")
+    print(f"\nFINAL RESULT: {passed_cnt}/6 gates PASSED in {total_ms:.1f} ms")
     print("=" * 88)
     return 0 if all_passed else 1
 

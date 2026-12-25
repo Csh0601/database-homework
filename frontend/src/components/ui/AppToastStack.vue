@@ -42,14 +42,15 @@ const getMeta = (type) => TYPE_META[type] || TYPE_META.info
 <style scoped>
 .toast-stack {
   position: fixed;
-  top: 76px;
+  top: auto;
+  bottom: 24px;
   right: 24px;
   z-index: 1400;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   gap: 10px;
   width: min(380px, calc(100vw - 48px));
-  max-height: calc(100vh - 96px);
+  max-height: calc(100vh - var(--masthead-h, 84px) - 36px);
   overflow: clip;
   pointer-events: none;
 }
@@ -68,33 +69,44 @@ const getMeta = (type) => TYPE_META[type] || TYPE_META.info
   min-width: 0;
   max-width: 100%;
   flex-shrink: 0;
-  padding: 13px 12px 15px 14px;
+  padding: 15px 12px 13px 14px;
   border-radius: var(--radius-none);
-  background-color: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(10px);
+  background-color: var(--surface-elevated);
+  background-color: color-mix(in srgb, var(--surface-elevated) 92%, transparent);
+  background-image: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(253, 252, 250, 0) 48%
+  );
+  backdrop-filter: blur(12px) saturate(1.1);
+  -webkit-backdrop-filter: blur(12px) saturate(1.1);
   color: var(--ink-primary);
   border: 1px solid var(--border-default);
-  border-top: 2px solid var(--toast-tone);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    0 8px 22px -6px rgba(18, 33, 56, 0.12),
-    0 2px 6px -1px rgba(18, 33, 56, 0.06);
+  box-shadow: var(--shadow-toast);
   transition:
-    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    border-color 200ms var(--ease-editorial),
+    box-shadow 220ms var(--ease-out-expo),
+    background-color 180ms var(--ease-editorial),
+    transform 220ms var(--ease-out-expo);
+}
+
+.toast-item::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background-color: var(--toast-tint);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .toast-item:hover {
-  background-color: rgba(255, 255, 255, 0.99);
+  background-color: var(--surface-elevated);
   border-color: var(--toast-ring);
-  border-top-color: var(--toast-tone);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.98),
-    0 12px 28px -6px rgba(18, 33, 56, 0.16),
-    0 4px 10px -2px rgba(18, 33, 56, 0.08);
-  transform: translate3d(-2px, 0, 0);
+  box-shadow: var(--shadow-toast-hover);
+  transform: translate3d(0, -1px, 0);
 }
 
 .toast-item.is-success {
@@ -186,13 +198,13 @@ const getMeta = (type) => TYPE_META[type] || TYPE_META.info
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 160ms var(--ease-editorial),
+    border-color 160ms var(--ease-editorial),
+    color 160ms var(--ease-editorial);
 }
 
 .toast-close :deep(svg) {
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 200ms var(--ease-editorial);
 }
 
 .toast-close:hover {
@@ -212,22 +224,22 @@ const getMeta = (type) => TYPE_META[type] || TYPE_META.info
 
 .toast-progress {
   position: absolute;
+  top: 0;
   left: 0;
   right: 0;
-  bottom: 0;
   height: 2px;
+  z-index: 2;
   background: linear-gradient(90deg, var(--toast-tone) 0%, var(--toast-accent-end) 100%);
   transform-origin: left center;
-  will-change: transform;
   animation: toastProgressDrain var(--toast-duration, 3600ms) linear forwards;
-  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 180ms var(--ease-editorial);
   pointer-events: none;
 }
 
 .toast-item:hover .toast-progress,
 .toast-item:focus-within .toast-progress {
   animation-play-state: paused;
-  opacity: 0.68;
+  opacity: 0.78;
 }
 
 @keyframes toastProgressDrain {
@@ -240,39 +252,39 @@ const getMeta = (type) => TYPE_META[type] || TYPE_META.info
 }
 
 .toast-stack-enter-active {
-  will-change: opacity, transform;
   transition:
-    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 220ms var(--ease-out-expo),
+    transform 320ms var(--ease-out-expo);
 }
 
 .toast-stack-move {
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 280ms var(--ease-out-expo);
 }
 
 .toast-stack-leave-active {
-  will-change: opacity, transform;
   transition:
-    opacity 170ms var(--ease-in-fast),
-    transform 170ms var(--ease-in-fast);
+    opacity 160ms var(--ease-in-fast),
+    transform 180ms var(--ease-in-fast);
 }
 
 .toast-stack-enter-from {
   opacity: 0;
-  transform: translate3d(0, -10px, 0) scale(0.98);
+  transform: translate3d(0, 14px, 0) scale(0.975);
 }
 
 .toast-stack-leave-to {
   opacity: 0;
-  transform: translate3d(0, -8px, 0) scale(0.985);
+  transform: translate3d(0, 10px, 0) scale(0.975);
 }
 
 @media (max-width: 540px) {
   .toast-stack {
-    top: 72px;
+    top: auto;
+    bottom: 16px;
+    left: 14px;
     right: 14px;
-    width: min(380px, calc(100vw - 28px));
-    max-height: calc(100vh - 86px);
+    width: auto;
+    max-height: calc(100vh - 96px);
   }
 }
 
@@ -289,7 +301,7 @@ const getMeta = (type) => TYPE_META[type] || TYPE_META.info
 
   .toast-progress {
     animation: none !important;
-    opacity: 0.38;
+    opacity: 0.85;
   }
 
   .toast-item:hover,

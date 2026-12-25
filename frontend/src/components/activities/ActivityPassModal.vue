@@ -4,10 +4,12 @@ import { CalendarPlus, Check, Clock, Copy, MapPin, Printer, User } from 'lucide-
 import BaseModal from '../ui/BaseModal.vue'
 import SzuJointBrand from '../ui/SzuJointBrand.vue'
 import { pushToast } from '../../api/client'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
+import { getCappedStaggerMs } from '../../composables/useMotion'
 import { usePrecisionTilt } from '../../composables/usePrecisionTilt'
 import { formatJointClassName } from '../../utils/brandMeta'
 import { SZU_PALETTE } from '../../utils/themePalette'
-import { cleanBookTitle, copyToClipboard, formatDateRange } from '../../utils/format'
+import { cleanBookTitle, formatDateRange } from '../../utils/format'
 import { downloadActivityIcs } from '../../utils/icsCalendar'
 
 const props = defineProps({
@@ -138,19 +140,14 @@ const matrixCells = computed(() => {
   return cells
 })
 
-const copiedPassCode = ref(false)
+const { copied: copiedPassCode, copy: copyPassCode, reset: resetCopyPassCode } = useCopyFeedback({ duration: 2000 })
 const isPrinting = ref(false)
 const exportedIcs = ref(false)
-let copyResetTimer = null
 let printLaunchTimer = null
 let printFallbackTimer = null
 let icsResetTimer = null
 
 function clearFeedbackTimers() {
-  if (copyResetTimer) {
-    clearTimeout(copyResetTimer)
-    copyResetTimer = null
-  }
   if (printLaunchTimer) {
     clearTimeout(printLaunchTimer)
     printLaunchTimer = null
@@ -167,7 +164,7 @@ function clearFeedbackTimers() {
 
 function resetActionFeedback() {
   clearFeedbackTimers()
-  copiedPassCode.value = false
+  resetCopyPassCode()
   isPrinting.value = false
   exportedIcs.value = false
 }
@@ -181,34 +178,30 @@ watch(
 
 onBeforeUnmount(clearFeedbackTimers)
 
+function getFlapDelayStyle(idx) {
+  return { '--flap-delay': `${getCappedStaggerMs(idx, 36, 216)}ms` }
+}
+
 function handleClose() {
   emit('update:modelValue', false)
   emit('close')
 }
 
-async function handleCopyPassCode() {
+function handleCopyPassCode() {
   const code = passCodeParts.value.full
   if (!code) return
-  const ok = await copyToClipboard(code)
-  if (ok) {
-    copiedPassCode.value = true
-    if (copyResetTimer) clearTimeout(copyResetTimer)
-    copyResetTimer = setTimeout(() => {
-      copiedPassCode.value = false
-      copyResetTimer = null
-    }, 2000)
-    pushToast({
+  return copyPassCode(code, {
+    successToast: {
       type: 'success',
       title: '入场码已复制',
       message: `入场码 ${code} 已复制到剪贴板`,
-    })
-  } else {
-    pushToast({
+    },
+    errorToast: {
       type: 'warning',
       title: '未能自动复制',
       message: `请手动记录入场码：${code}`,
-    })
-  }
+    },
+  })
 }
 
 function handlePrintPass() {
@@ -404,6 +397,7 @@ function handleDownloadIcs() {
               v-for="(ch, i) in passCodeParts.left"
               :key="`l-${i}`"
               class="flap-tile is-tech mono-meta"
+              :style="getFlapDelayStyle(i)"
               translate="no"
             >{{ ch }}</span>
             <span class="flap-dash mono-meta" aria-hidden="true">-</span>
@@ -411,6 +405,7 @@ function handleDownloadIcs() {
               v-for="(ch, i) in passCodeParts.right"
               :key="`r-${i}`"
               class="flap-tile mono-meta"
+              :style="getFlapDelayStyle(i + 3)"
               translate="no"
             >{{ ch }}</span>
           </div>
@@ -483,13 +478,25 @@ function handleDownloadIcs() {
   max-width: 100%;
   border: 1px solid var(--tech-blue);
   border-radius: 0;
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-canvas);
   box-shadow:
-    0 14px 32px -14px rgba(15, 27, 45, 0.28),
-    0 3px 10px -2px rgba(15, 27, 45, 0.12);
+    0 16px 36px -14px rgba(15, 27, 45, 0.3),
+    0 4px 12px -2px rgba(15, 27, 45, 0.13);
   overflow: hidden;
+  animation: passTicketArrive 300ms var(--ease-out-expo) both;
   -webkit-print-color-adjust: exact;
   print-color-adjust: exact;
+}
+
+@keyframes passTicketArrive {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
 .pass-ticket::before {
@@ -595,7 +602,7 @@ function handleDownloadIcs() {
   gap: 7px;
   min-width: 0;
   max-width: 100%;
-  font-size: 11px;
+  font-size: 11.5px;
   letter-spacing: 0.02em;
   color: var(--stage-muted);
 }
@@ -613,7 +620,7 @@ function handleDownloadIcs() {
   border: 1px solid var(--brass);
   background-color: rgba(138, 106, 47, 0.24);
   color: var(--brass-bright);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
@@ -643,23 +650,28 @@ function handleDownloadIcs() {
 }
 
 .verified-stamp {
+  position: relative;
   display: inline-flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  padding: 5px 10px 4px;
+  padding: 5px 11px 4px;
   margin: 2px 2px 0 0;
-  border: 1px solid var(--accent-bright);
+  border: 1.5px solid var(--accent-bright);
   background-color: var(--accent);
+  background-image: linear-gradient(160deg, rgba(255, 248, 242, 0.14) 0%, transparent 55%, rgba(61, 5, 24, 0.24) 100%);
   color: var(--ink-on-brand);
-  outline: 1px solid rgba(200, 90, 124, 0.42);
+  outline: 1px solid rgba(250, 232, 238, 0.36);
   outline-offset: -4px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 250, 245, 0.22),
+    0 5px 12px -4px rgba(77, 6, 32, 0.56);
   transform: rotate(-3deg);
   transform-origin: center;
   white-space: nowrap;
   flex-shrink: 0;
   user-select: none;
-  animation: passStampDrop 260ms var(--ease-out-quart) both;
+  animation: passStampDrop 420ms var(--ease-out-expo) 90ms both;
 }
 
 .verified-stamp-zh {
@@ -672,10 +684,10 @@ function handleDownloadIcs() {
 }
 
 .verified-stamp-en {
-  font-size: 9.5px;
+  font-size: 11.5px;
   font-weight: 700;
-  line-height: 1;
-  letter-spacing: 0.16em;
+  line-height: 1.05;
+  letter-spacing: 0.1em;
   color: var(--accent-soft);
   white-space: nowrap;
 }
@@ -683,15 +695,11 @@ function handleDownloadIcs() {
 @keyframes passStampDrop {
   0% {
     opacity: 0;
-    transform: rotate(-3deg) scale(1.14);
-  }
-  70% {
-    opacity: 1;
-    transform: rotate(-3deg) scale(0.98);
+    transform: translate3d(0, -10px, 0) rotate(-6deg) scale(1.26);
   }
   100% {
     opacity: 1;
-    transform: rotate(-3deg) scale(1);
+    transform: translate3d(0, 0, 0) rotate(-3deg) scale(1);
   }
 }
 
@@ -738,7 +746,7 @@ function handleDownloadIcs() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--stage-muted);
   line-height: 1.2;
   white-space: nowrap;
@@ -772,7 +780,7 @@ function handleDownloadIcs() {
     var(--tech-blue) 0 47%,
     rgba(15, 27, 45, 0.24) 47% 50%,
     rgba(255, 252, 245, 0.65) 50% 53%,
-    var(--bg-subtle) 53% 100%
+    var(--bg-canvas) 53% 100%
   );
 }
 
@@ -828,13 +836,23 @@ function handleDownloadIcs() {
 
 .pass-stub {
   position: relative;
-  padding: 18px 22px 20px;
-  background-color: var(--bg-subtle);
-  background-image: repeating-linear-gradient(
-    -45deg,
-    rgba(24, 47, 83, 0.022) 0 1px,
-    transparent 1px 9px
-  );
+  padding: 19px 22px 21px;
+  background-color: #f6f3ec;
+  background-image:
+    linear-gradient(180deg, rgba(255, 253, 248, 0.72) 0%, rgba(246, 243, 236, 0.45) 48%, rgba(235, 230, 218, 0.52) 100%),
+    repeating-linear-gradient(
+      0deg,
+      rgba(138, 106, 47, 0.032) 0 1px,
+      transparent 1px 6px
+    ),
+    repeating-linear-gradient(
+      -45deg,
+      rgba(24, 47, 83, 0.022) 0 1px,
+      transparent 1px 11px
+    );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 252, 245, 0.85),
+    inset 0 -10px 18px -12px rgba(138, 106, 47, 0.14);
   color: var(--ink-primary);
   display: flex;
   align-items: center;
@@ -842,6 +860,24 @@ function handleDownloadIcs() {
   gap: 16px;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
+}
+
+.pass-stub::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.055;
+  background-image: var(--paper-grain-svg);
+  background-repeat: repeat;
+  background-size: var(--paper-grain-size, 220px 220px);
+}
+
+.pass-stub > * {
+  position: relative;
+  z-index: 1;
 }
 
 .stub-code-col {
@@ -888,9 +924,9 @@ function handleDownloadIcs() {
   border: 1px solid rgba(138, 106, 47, 0.34);
   background-color: rgba(138, 106, 47, 0.08);
   color: var(--brass);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -899,12 +935,12 @@ function handleDownloadIcs() {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
-  padding: 0 7px;
+  min-height: 24px;
+  padding: 0 8px;
   border: 1px solid var(--border-default);
   background-color: var(--surface-card);
   color: var(--ink-secondary);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
@@ -967,11 +1003,24 @@ function handleDownloadIcs() {
   border: 1px solid var(--stage-dark);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    0 1px 2px rgba(15, 27, 45, 0.16);
+    0 2px 5px -2px rgba(15, 27, 45, 0.24);
   font-size: 17px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1;
+  animation: flapTileReveal 280ms var(--ease-out-expo) both;
+  animation-delay: var(--flap-delay, 0ms);
+}
+
+@keyframes flapTileReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
 .flap-tile.is-tech {
@@ -1060,10 +1109,10 @@ function handleDownloadIcs() {
   padding: 1px 7px;
   background-color: var(--surface-card);
   border: 1px solid var(--hairline);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-secondary);
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1190,7 +1239,7 @@ function handleDownloadIcs() {
   }
 
   .pass-status-chip.is-preview {
-    background-color: #EFF1F4;
+    background-color: #ECEAE4;
     border-color: rgba(24, 47, 83, 0.28);
     color: #425063;
   }
@@ -1253,9 +1302,14 @@ function handleDownloadIcs() {
   }
 
   .pass-stub {
-    background-color: #F6F7F8;
+    background-color: #F5F4F0;
     background-image: none;
+    box-shadow: none;
     color: #141C26;
+  }
+
+  .pass-stub::before {
+    display: none;
   }
 
   .stub-head-row {
@@ -1318,6 +1372,7 @@ function handleDownloadIcs() {
 
 @media (prefers-reduced-motion: reduce) {
   .pass-ticket {
+    animation: none;
     transform: none !important;
   }
 
@@ -1330,6 +1385,10 @@ function handleDownloadIcs() {
     animation: none;
     opacity: 1;
     transform: rotate(-3deg) scale(1);
+  }
+
+  .flap-tile {
+    animation: none;
   }
 
   .stub-copy-btn {

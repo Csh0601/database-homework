@@ -1,8 +1,8 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from 'vue'
-import { BookmarkCheck, Check, X, AlertTriangle, Loader2 } from 'lucide-vue-next'
+import { BookmarkCheck, Check, X, AlertTriangle, Loader2, Undo2, ShieldCheck } from 'lucide-vue-next'
 import { pushToast } from '../../api/client'
-import { cleanBookTitle, formatDateRange } from '../../utils/format'
+import { cleanBookTitle, formatDateRange, formatDateTime } from '../../utils/format'
 import BaseModal from '../ui/BaseModal.vue'
 
 const APPROVE_PRESETS = [
@@ -18,6 +18,18 @@ const REJECT_PRESETS = [
   { label: '事由说明不充分', text: '请假事由尚不充分，请补充具体去向与紧急联络信息后重新提交。' },
 ]
 
+const STUDENT_RETURN_PRESETS = [
+  { label: '已返宿舍', text: '已安全返回沧海校区宿舍' },
+  { label: '已返校复课', text: '已按期返校并恢复正常课程学习' },
+  { label: '赛后安全返深', text: '外出赛程结束，已安全返回校内宿舍' },
+]
+
+const TEACHER_RETURN_PRESETS = [
+  { label: '核实归寝', text: '已核实学生安全返校归寝' },
+  { label: '电话核验到校', text: '已电话核验学生到校情况并确认安全返校' },
+  { label: '查寝确认归队', text: '已与宿舍及班委确认学生安全归队' },
+]
+
 const props = defineProps({
   isTeacher: { type: Boolean, default: false },
   myDisplayName: { type: String, default: '' },
@@ -25,12 +37,26 @@ const props = defineProps({
   leaveTypes: { type: Array, default: () => [] },
   typeMeta: { type: Function, required: true },
   showApply: { type: Boolean, default: false },
+  initialDraft: { type: Object, default: null },
   submittingLeave: { type: Boolean, default: false },
   reviewTarget: { type: Object, default: null },
   reviewSubmitting: { type: Boolean, default: false },
+  reportBackTarget: { type: Object, default: null },
+  reportBackSubmitting: { type: Boolean, default: false },
+  withdrawTarget: { type: Object, default: null },
+  withdrawSubmitting: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['close-apply', 'submit-create', 'close-review', 'submit-review'])
+const emit = defineEmits([
+  'close-apply',
+  'submit-create',
+  'close-review',
+  'submit-review',
+  'close-report-back',
+  'confirm-report-back',
+  'close-withdraw',
+  'confirm-withdraw',
+])
 
 const defaultForm = () => ({
   leave_type: 'COMPETITION',
@@ -43,22 +69,115 @@ const defaultForm = () => ({
   proof_file_name: '',
 })
 
+function toDatetimeLocalValue(raw) {
+  if (!raw) return ''
+  const text = String(raw).trim()
+  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2})/)
+  if (match) {
+    return `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}`
+  }
+  return ''
+}
+
+function formatOverdueHours(hours) {
+  const num = Number(hours)
+  if (!Number.isFinite(num) || num <= 0) return '0'
+  const rounded = Math.round(num * 10) / 10
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
 const leaveFormError = ref('')
 const leaveForm = reactive(defaultForm())
+const applyInitialSnapshot = ref('')
 const localApplyLock = ref(false)
 const isApplyBusy = computed(() => props.submittingLeave || localApplyLock.value)
+const isResubmitMode = computed(() => Boolean(props.initialDraft))
 const isLeaveTimeInvalid = computed(() =>
   Boolean(leaveForm.start_time && leaveForm.end_time && leaveForm.end_time <= leaveForm.start_time),
 )
 
+function snapshotLeaveForm(f) {
+  return JSON.stringify({
+    leave_type: String(f.leave_type ?? ''),
+    activity_id: String(f.activity_id ?? ''),
+    start_time: String(f.start_time ?? '').trim(),
+    end_time: String(f.end_time ?? '').trim(),
+    destination: String(f.destination ?? '').trim(),
+    emergency_contact: String(f.emergency_contact ?? '').trim(),
+    reason: String(f.reason ?? '').trim(),
+    proof_file_name: String(f.proof_file_name ?? '').trim(),
+  })
+}
+
+const isApplyDirty = computed(() => {
+  if (!props.showApply || isApplyBusy.value || !applyInitialSnapshot.value) return false
+  return snapshotLeaveForm(leaveForm) !== applyInitialSnapshot.value
+})
+
+const validLeaveTypeKeys = computed(() =>
+  props.leaveTypes.map(([val]) => String(val || '').toUpperCase()),
+)
+
+function applyDraftToForm(draft) {
+  const base = defaultForm()
+  if (!draft || typeof draft !== 'object') {
+    Object.assign(leaveForm, base)
+    return
+  }
+  const rawType = String(draft.leave_type || '').toUpperCase()
+  const resolvedType = validLeaveTypeKeys.value.includes(rawType) ? rawType : base.leave_type
+  Object.assign(leaveForm, {
+    leave_type: resolvedType,
+    activity_id: draft.activity_id ? String(draft.activity_id) : '',
+    start_time: toDatetimeLocalValue(draft.start_time) || base.start_time,
+    end_time: toDatetimeLocalValue(draft.end_time) || base.end_time,
+    destination: String(draft.destination || '').trim(),
+    emergency_contact: String(draft.emergency_contact || '').trim(),
+    reason: String(draft.reason || '').trim(),
+    proof_file_name: String(draft.proof_file_name || '').trim(),
+  })
+}
+
 const reviewDecision = ref('APPROVED')
 const reviewComment = ref('')
+const reviewInitialSnapshot = ref('')
 const reviewError = ref('')
 const reviewCommentRef = ref(null)
 const localReviewLock = ref(false)
 const isReviewBusy = computed(() => props.reviewSubmitting || localReviewLock.value)
 
 const reviewLeave = computed(() => props.reviewTarget?.leave || null)
+
+function snapshotReviewForm() {
+  return JSON.stringify({
+    decision: reviewDecision.value,
+    comment: reviewComment.value.trim(),
+  })
+}
+
+const isReviewDirty = computed(() => {
+  if (!reviewLeave.value || isReviewBusy.value || !reviewInitialSnapshot.value) return false
+  return snapshotReviewForm() !== reviewInitialSnapshot.value
+})
+
+const reportBackLeave = computed(() => props.reportBackTarget || null)
+const returnNote = ref('')
+const returnNoteRef = ref(null)
+const localReportBackLock = ref(false)
+const isReportBackBusy = computed(() => props.reportBackSubmitting || localReportBackLock.value)
+const isReportBackDirty = computed(() =>
+  Boolean(reportBackLeave.value && !isReportBackBusy.value && returnNote.value.trim().length > 0),
+)
+const activeReturnPresets = computed(() =>
+  props.isTeacher ? TEACHER_RETURN_PRESETS : STUDENT_RETURN_PRESETS,
+)
+const returnNotePlaceholder = computed(() =>
+  props.isTeacher ? '已核实学生安全返校归寝' : '已安全返回沧海校区宿舍',
+)
+
+const withdrawLeave = computed(() => props.withdrawTarget || null)
+const localWithdrawLock = ref(false)
+const isWithdrawBusy = computed(() => props.withdrawSubmitting || localWithdrawLock.value)
 
 const reviewConflicts = computed(() => {
   const list = reviewLeave.value?.conflicting_activities
@@ -112,10 +231,10 @@ function defaultReviewNote(leave, decision) {
   return ''
 }
 
-function focusReviewTextarea(selectAll = false) {
+function focusTextarea(elRef, selectAll = false) {
   nextTick(() => {
     nextTick(() => {
-      const el = reviewCommentRef.value
+      const el = elRef.value
       if (!(el instanceof HTMLTextAreaElement) || el.disabled) return
       el.focus({ preventScroll: true })
       if (selectAll && el.value) {
@@ -128,13 +247,21 @@ function focusReviewTextarea(selectAll = false) {
   })
 }
 
-watch(() => props.showApply, (open) => {
-  localApplyLock.value = false
-  if (open) {
-    leaveFormError.value = ''
-    Object.assign(leaveForm, defaultForm())
-  }
-})
+watch(
+  () => [props.showApply, props.initialDraft],
+  ([open, draft]) => {
+    localApplyLock.value = false
+    if (open) {
+      leaveFormError.value = ''
+      applyDraftToForm(draft)
+      applyInitialSnapshot.value = snapshotLeaveForm(leaveForm)
+    } else {
+      applyInitialSnapshot.value = ''
+      Object.assign(leaveForm, defaultForm())
+    }
+  },
+  { immediate: true },
+)
 
 watch(() => props.submittingLeave, (busy) => {
   if (!busy) localApplyLock.value = false
@@ -142,6 +269,14 @@ watch(() => props.submittingLeave, (busy) => {
 
 watch(() => props.reviewSubmitting, (busy) => {
   if (!busy) localReviewLock.value = false
+})
+
+watch(() => props.reportBackSubmitting, (busy) => {
+  if (!busy) localReportBackLock.value = false
+})
+
+watch(() => props.withdrawSubmitting, (busy) => {
+  if (!busy) localWithdrawLock.value = false
 })
 
 watch(
@@ -156,12 +291,29 @@ watch(reviewComment, () => {
 watch(() => props.reviewTarget, (target) => {
   localReviewLock.value = false
   reviewError.value = ''
-  if (!target?.leave) return
+  if (!target?.leave) {
+    reviewComment.value = ''
+    reviewInitialSnapshot.value = ''
+    return
+  }
   const decision = target.decision === 'REJECTED' ? 'REJECTED' : 'APPROVED'
   reviewDecision.value = decision
   reviewComment.value = defaultReviewNote(target.leave, decision)
-  if (decision === 'REJECTED') focusReviewTextarea(false)
+  reviewInitialSnapshot.value = snapshotReviewForm()
+  if (decision === 'REJECTED') focusTextarea(reviewCommentRef, false)
 }, { immediate: true })
+
+watch(() => props.reportBackTarget, (target) => {
+  localReportBackLock.value = false
+  returnNote.value = ''
+  if (target) {
+    focusTextarea(returnNoteRef, false)
+  }
+}, { immediate: true })
+
+watch(() => props.withdrawTarget, () => {
+  localWithdrawLock.value = false
+})
 
 function handleCreateLeave() {
   if (props.isTeacher || isApplyBusy.value) return
@@ -208,14 +360,14 @@ function switchReviewDecision(nextDecision) {
   reviewDecision.value = nextDecision
   reviewError.value = ''
   if (shouldReplace) reviewComment.value = defaultReviewNote(leave, nextDecision)
-  if (nextDecision === 'REJECTED') focusReviewTextarea(false)
+  if (nextDecision === 'REJECTED') focusTextarea(reviewCommentRef, false)
 }
 
 function applyReviewPreset(preset) {
   if (isReviewBusy.value || !preset?.text) return
   reviewComment.value = preset.text
   reviewError.value = ''
-  focusReviewTextarea(false)
+  focusTextarea(reviewCommentRef, false)
 }
 
 function submitReviewDecision() {
@@ -225,7 +377,7 @@ function submitReviewDecision() {
   const trimmed = reviewComment.value.trim()
   if (reviewDecision.value === 'REJECTED' && !trimmed) {
     reviewError.value = '驳回请假申请时请填写具体理由，或点击上方常见规范理由快捷填入。'
-    focusReviewTextarea(false)
+    focusTextarea(reviewCommentRef, false)
     return
   }
   reviewError.value = ''
@@ -235,19 +387,70 @@ function submitReviewDecision() {
     if (!props.reviewSubmitting) localReviewLock.value = false
   })
 }
+
+function applyReturnPreset(preset) {
+  if (isReportBackBusy.value || !preset?.text) return
+  returnNote.value = preset.text.slice(0, 200)
+  focusTextarea(returnNoteRef, false)
+}
+
+function submitReportBackConfirm() {
+  const leave = reportBackLeave.value
+  if (!leave?.leave_id || isReportBackBusy.value) return
+  localReportBackLock.value = true
+  emit('confirm-report-back', {
+    leave,
+    return_note: returnNote.value.trim().slice(0, 200),
+  })
+  nextTick(() => {
+    if (!props.reportBackSubmitting) localReportBackLock.value = false
+  })
+}
+
+function submitWithdrawConfirm() {
+  const leave = withdrawLeave.value
+  if (!leave?.leave_id || isWithdrawBusy.value) return
+  localWithdrawLock.value = true
+  emit('confirm-withdraw', leave)
+  nextTick(() => {
+    if (!props.withdrawSubmitting) localWithdrawLock.value = false
+  })
+}
 </script>
 
 <template>
   <BaseModal
     v-if="!isTeacher"
     :model-value="showApply"
-    title="提交请假申请"
-    :subtitle="`申请人：${myDisplayName}`"
+    :title="isResubmitMode ? '修改并重新提交请假申请' : '提交请假申请'"
+    :subtitle="
+      isResubmitMode && initialDraft?.leave_no
+        ? `申请人：${myDisplayName} · 基于已驳回单 ${initialDraft.leave_no}`
+        : `申请人：${myDisplayName}`
+    "
     max-width="580px"
     :close-on-overlay="!isApplyBusy"
+    :dirty="isApplyDirty"
+    :discard-message="isResubmitMode ? '请假修改内容尚未重新提交，关闭后修改将丢失，确认放弃吗？' : '当前请假申请尚未提交，关闭后填写内容将丢失，确认放弃吗？'"
     @update:model-value="(v) => { if (!isApplyBusy && !v) emit('close-apply') }"
   >
     <form id="create-leave-form" class="modal-form" novalidate @submit.prevent="handleCreateLeave">
+      <div v-if="isResubmitMode" class="resubmit-reject-notice" role="status">
+        <div class="resubmit-reject-head">
+          <AlertTriangle :size="15" class="conflict-icon" aria-hidden="true" />
+          <span>
+            教师原驳回意见{{
+              initialDraft?.reviewer_teacher_name || initialDraft?.reviewer_name
+                ? `（${initialDraft.reviewer_teacher_name || initialDraft.reviewer_name}）`
+                : ''
+            }}
+          </span>
+        </div>
+        <p class="resubmit-reject-body">
+          {{ initialDraft?.review_comment || '未填写具体驳回说明，请核对请假时段、佐证材料与事由后重新提交。' }}
+        </p>
+      </div>
+
       <div class="form-grid-2">
         <div class="field">
           <label class="field-label" for="leave-form-type">请假类型</label>
@@ -311,18 +514,20 @@ function submitReviewDecision() {
       <button type="button" class="ed-btn ed-btn--outline" :disabled="isApplyBusy" @click="emit('close-apply')">取消</button>
       <button type="submit" form="create-leave-form" class="ed-btn ed-btn--accent" :disabled="isApplyBusy" :aria-busy="isApplyBusy">
         <Loader2 v-if="isApplyBusy" :size="14" class="btn-spin" aria-hidden="true" />
-        <span>{{ isApplyBusy ? '提交中…' : '提交请假申请' }}</span>
+        <span>{{ isApplyBusy ? '提交中…' : isResubmitMode ? '重新提交请假申请' : '提交请假申请' }}</span>
       </button>
     </template>
   </BaseModal>
 
   <BaseModal
-    v-else
+    v-if="isTeacher"
     :model-value="Boolean(reviewLeave)"
     :title="reviewDecision === 'APPROVED' ? '批准请假申请' : '驳回请假申请'"
     :subtitle="reviewLeave ? `${reviewLeave.real_name || reviewLeave.student_name} · ${typeMeta(reviewLeave.leave_type).label}` : ''"
     max-width="520px"
     :close-on-overlay="!isReviewBusy"
+    :dirty="isReviewDirty"
+    discard-message="请假审批意见尚未提交，关闭后修改内容将丢失，确认放弃吗？"
     @update:model-value="(v) => { if (!isReviewBusy && !v) emit('close-review') }"
   >
     <form id="review-leave-form" class="modal-form" novalidate @submit.prevent="submitReviewDecision">
@@ -464,10 +669,201 @@ function submitReviewDecision() {
       </button>
     </template>
   </BaseModal>
+
+  <BaseModal
+    :model-value="Boolean(reportBackLeave)"
+    :title="isTeacher ? '教师核验返校销假' : '返校销假核验确认'"
+    :subtitle="
+      reportBackLeave
+        ? `${reportBackLeave.leave_no || `LV-${reportBackLeave.leave_id}`} · ${typeMeta(reportBackLeave.leave_type).label}`
+        : ''
+    "
+    max-width="520px"
+    :close-on-overlay="!isReportBackBusy"
+    :dirty="isReportBackDirty"
+    discard-message="返校销假备注尚未提交，关闭后备注内容将丢失，确认放弃吗？"
+    @update:model-value="(v) => { if (!isReportBackBusy && !v) emit('close-report-back') }"
+  >
+    <form id="report-back-form" class="modal-form" novalidate @submit.prevent="submitReportBackConfirm">
+      <div v-if="reportBackLeave" class="review-context-summary">
+        <div class="review-summary-row">
+          <span class="summary-label">请假单号</span>
+          <span class="summary-val mono-meta tabular-nums">{{ reportBackLeave.leave_no || `LV-${reportBackLeave.leave_id}` }}</span>
+        </div>
+        <div class="review-summary-row">
+          <span class="summary-label">申请人</span>
+          <span class="summary-val">
+            {{ reportBackLeave.real_name || reportBackLeave.student_name || myDisplayName }}
+            <template v-if="reportBackLeave.student_no">（{{ reportBackLeave.student_no }}）</template>
+          </span>
+        </div>
+        <div class="review-summary-row">
+          <span class="summary-label">应返校时间</span>
+          <span class="summary-val tabular-nums">{{ formatDateTime(reportBackLeave.end_time) }}</span>
+        </div>
+        <div class="review-summary-row">
+          <span class="summary-label">请假去向</span>
+          <span class="summary-val">{{ reportBackLeave.destination || '—' }}</span>
+        </div>
+        <div class="review-summary-row">
+          <span class="summary-label">核销通道</span>
+          <span class="summary-val summary-channel-text">
+            <ShieldCheck :size="14" class="channel-icon" aria-hidden="true" />
+            <span>{{ isTeacher ? '教师核验销假' : '学生自助销假' }}</span>
+          </span>
+        </div>
+      </div>
+
+      <div v-if="reportBackLeave?.is_overdue_report_back" class="overdue-modal-callout" role="status">
+        <AlertTriangle :size="15" class="conflict-icon" aria-hidden="true" />
+        <span class="note-text">
+          该假条已逾期 <strong class="tabular-nums">{{ formatOverdueHours(reportBackLeave.overdue_hours) }}</strong> 小时未销假，建议在下方补充延迟返校或核验说明。
+        </span>
+      </div>
+
+      <div class="field">
+        <div class="comment-label-row">
+          <label class="field-label" for="report-back-note-input">返校位置与核验备注（选填）</label>
+          <span class="comment-hint mono-meta tabular-nums">{{ returnNote.length }} / 200</span>
+        </div>
+
+        <div class="reason-preset-row" role="group" aria-label="常用销假备注快捷填入">
+          <button
+            v-for="preset in activeReturnPresets"
+            :key="preset.label"
+            type="button"
+            class="preset-chip"
+            :class="{ 'is-selected': returnNote.trim() === preset.text }"
+            :disabled="isReportBackBusy"
+            :title="preset.text"
+            @click="applyReturnPreset(preset)"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
+
+        <textarea
+          id="report-back-note-input"
+          ref="returnNoteRef"
+          v-model="returnNote"
+          name="return_note"
+          maxlength="200"
+          autocomplete="off"
+          class="ed-textarea"
+          :disabled="isReportBackBusy"
+          :placeholder="returnNotePlaceholder"
+        ></textarea>
+      </div>
+    </form>
+    <template #footer>
+      <button type="button" class="ed-btn ed-btn--outline" :disabled="isReportBackBusy" @click="emit('close-report-back')">取消</button>
+      <button
+        type="submit"
+        form="report-back-form"
+        class="ed-btn"
+        :class="isTeacher ? 'btn-jade-solid' : 'ed-btn--accent'"
+        :disabled="isReportBackBusy"
+        :aria-busy="isReportBackBusy"
+      >
+        <Loader2 v-if="isReportBackBusy" :size="14" class="btn-spin" aria-hidden="true" />
+        <Undo2 v-else :size="14" aria-hidden="true" />
+        <span>{{ isReportBackBusy ? '登记中…' : isTeacher ? '确认核验返校' : '确认返校销假' }}</span>
+      </button>
+    </template>
+  </BaseModal>
+
+  <BaseModal
+    v-if="!isTeacher"
+    :model-value="Boolean(withdrawLeave)"
+    title="撤回待审请假申请"
+    :subtitle="withdrawLeave ? `请假单号：${withdrawLeave.leave_no || `LV-${withdrawLeave.leave_id}`}` : ''"
+    max-width="460px"
+    :close-on-overlay="!isWithdrawBusy"
+    @update:model-value="(v) => { if (!isWithdrawBusy && !v) emit('close-withdraw') }"
+  >
+    <div v-if="withdrawLeave" class="modal-form">
+      <div class="resubmit-reject-notice" role="status">
+        <div class="resubmit-reject-head">
+          <AlertTriangle :size="15" class="conflict-icon" aria-hidden="true" />
+          <span>确认撤回该条待审批的请假申请？</span>
+        </div>
+        <p class="resubmit-reject-body">
+          撤回后该待审申请将直接删除且不再流转至教师审批队列；若行程变更，可随时重新填写并提交。
+        </p>
+      </div>
+
+      <div class="review-context-summary">
+        <div class="review-summary-row">
+          <span class="summary-label">请假类型</span>
+          <span class="summary-val">{{ typeMeta(withdrawLeave.leave_type).label }}</span>
+        </div>
+        <div class="review-summary-row">
+          <span class="summary-label">请假时段</span>
+          <span class="summary-val tabular-nums">{{ formatDateRange(withdrawLeave.start_time, withdrawLeave.end_time) }}</span>
+        </div>
+        <div class="review-summary-row">
+          <span class="summary-label">前往地点</span>
+          <span class="summary-val">{{ withdrawLeave.destination || '—' }}</span>
+        </div>
+      </div>
+    </div>
+    <template #footer>
+      <button type="button" class="ed-btn ed-btn--outline" :disabled="isWithdrawBusy" @click="emit('close-withdraw')">暂不撤回</button>
+      <button type="button" class="ed-btn ed-btn--accent" :disabled="isWithdrawBusy" :aria-busy="isWithdrawBusy" @click="submitWithdrawConfirm">
+        <Loader2 v-if="isWithdrawBusy" :size="14" class="btn-spin" aria-hidden="true" />
+        <span>{{ isWithdrawBusy ? '撤回中…' : '确认撤回申请' }}</span>
+      </button>
+    </template>
+  </BaseModal>
 </template>
 
 <style scoped>
 .modal-form { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+.resubmit-reject-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-top: 2px solid var(--accent);
+  box-shadow: var(--shadow-inset-top);
+  min-width: 0;
+}
+
+.resubmit-reject-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.resubmit-reject-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.52;
+  color: var(--ink-primary);
+  overflow-wrap: break-word;
+}
+
+.overdue-modal-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  background-color: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  border-top: 2px solid var(--danger);
+  box-shadow: var(--shadow-inset-top);
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.48;
+  min-width: 0;
+}
 
 .activity-exempt-note {
   display: flex;
@@ -476,7 +872,8 @@ function submitReviewDecision() {
   padding: 9px 12px;
   background-color: var(--tech-blue-soft);
   border: 1px solid var(--tech-blue-border);
-  border-left: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
+  box-shadow: var(--shadow-inset-top);
   color: var(--tech-blue);
   font-size: 13px;
   font-weight: 500;
@@ -491,7 +888,8 @@ function submitReviewDecision() {
   padding: 9px 12px;
   background-color: var(--danger-soft);
   border: 1px solid var(--danger-border);
-  border-left: 3px solid var(--danger);
+  border-top: 2px solid var(--danger);
+  box-shadow: var(--shadow-inset-top);
   color: var(--danger);
   font-size: 13px;
   font-weight: 600;
@@ -506,14 +904,15 @@ function submitReviewDecision() {
   padding: 10px 12px;
   background-color: var(--accent-soft);
   border: 1px solid var(--accent-border);
-  border-left: 3px solid var(--accent);
+  border-top: 2px solid var(--accent);
+  box-shadow: var(--shadow-inset-top);
   min-width: 0;
 }
 
 .review-conflict-box.is-reject-mode {
   background-color: var(--danger-soft);
   border-color: var(--danger-border);
-  border-left-color: var(--danger);
+  border-top-color: var(--danger);
 }
 
 .conflict-box-head {
@@ -595,7 +994,7 @@ function submitReviewDecision() {
 
 .conflict-linked-pill {
   padding: 0 5px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--tech-blue);
   background-color: var(--tech-blue-soft);
@@ -621,23 +1020,33 @@ function submitReviewDecision() {
 }
 
 .note-icon,
-.conflict-icon { flex-shrink: 0; }
-.note-icon { margin-top: 2px; }
+.conflict-icon,
+.channel-icon { flex-shrink: 0; }
+.note-icon,
+.overdue-modal-callout .conflict-icon { margin-top: 2px; }
 .note-text { min-width: 0; overflow-wrap: break-word; }
 
 .review-context-summary {
   padding: 10px 12px;
   background-color: var(--bg-canvas);
   border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-inset-top);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
 .review-summary-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; min-width: 0; }
 .summary-label { color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
 .summary-val { color: var(--ink-primary); font-weight: 500; text-align: right; min-width: 0; overflow-wrap: break-word; }
+.summary-channel-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--jade);
+  font-weight: 600;
+}
 .summary-val--clamp {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -645,7 +1054,12 @@ function submitReviewDecision() {
   overflow: hidden;
 }
 
-.decision-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--border-default); }
+.decision-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
+}
 
 .decision-btn {
   display: inline-flex;
@@ -660,12 +1074,18 @@ function submitReviewDecision() {
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap);
+  transition:
+    background-color 180ms var(--ease-editorial),
+    color 180ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial),
+    transform 160ms var(--ease-editorial);
 }
 
 .decision-btn + .decision-btn { border-left: 1px solid var(--border-default); }
-.decision-btn.is-approved { background-color: var(--tech-blue); color: var(--ink-on-brand); }
-.decision-btn.is-rejected { background-color: var(--accent); color: var(--ink-on-brand); }
+.decision-btn:hover:not(:disabled):not(.is-approved):not(.is-rejected) { background-color: var(--surface-hover); color: var(--ink-primary); }
+.decision-btn:active:not(:disabled) { transform: scale(0.988); box-shadow: var(--shadow-inset-press); }
+.decision-btn.is-approved { background-color: var(--tech-blue); color: var(--ink-on-brand); box-shadow: var(--shadow-inset-brand); }
+.decision-btn.is-rejected { background-color: var(--accent); color: var(--ink-on-brand); box-shadow: var(--shadow-inset-brand); }
 .decision-btn:disabled { opacity: 0.65; cursor: not-allowed; }
 
 .comment-label-row {
@@ -695,26 +1115,36 @@ function submitReviewDecision() {
 .preset-chip {
   display: inline-flex;
   align-items: center;
-  min-height: 26px;
-  padding: 2px 9px;
+  min-height: 28px;
+  padding: 2px 10px;
   font-size: 12px;
   font-weight: 500;
   color: var(--ink-secondary);
   background-color: var(--bg-canvas);
   border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-inset-top);
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
   transition:
-    background-color 140ms var(--ease-snap),
-    border-color 140ms var(--ease-snap),
-    color 140ms var(--ease-snap);
+    transform 160ms var(--ease-editorial),
+    background-color 180ms var(--ease-editorial),
+    border-color 180ms var(--ease-editorial),
+    color 180ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial);
 }
 
 .preset-chip:hover:not(:disabled) {
   background-color: var(--surface-hover);
   border-color: var(--tech-blue-border);
   color: var(--tech-blue);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
+}
+
+.preset-chip:active:not(:disabled) {
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press);
 }
 
 .preset-chip.is-reject:hover:not(:disabled) {
@@ -740,6 +1170,23 @@ function submitReviewDecision() {
   cursor: not-allowed;
 }
 
+.btn-jade-solid {
+  background-color: var(--jade);
+  border: 1px solid var(--jade);
+  color: var(--ink-on-brand);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-xs);
+}
+
+.btn-jade-solid:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--jade) 82%, var(--ink-primary));
+  border-color: color-mix(in srgb, var(--jade) 82%, var(--ink-primary));
+  box-shadow: var(--shadow-inset-brand), var(--shadow-sm);
+}
+
+.btn-jade-solid:active:not(:disabled) {
+  box-shadow: var(--shadow-inset-press), var(--shadow-xs);
+}
+
 .btn-spin {
   flex-shrink: 0;
   animation: leave-modal-spin 760ms linear infinite;
@@ -753,6 +1200,9 @@ function submitReviewDecision() {
 @media (prefers-reduced-motion: reduce) {
   .decision-btn,
   .preset-chip { transition-duration: 0.01ms !important; }
+  .decision-btn:active:not(:disabled),
+  .preset-chip:hover:not(:disabled),
+  .preset-chip:active:not(:disabled) { transform: none; }
   .btn-spin { animation: none; }
 }
 </style>

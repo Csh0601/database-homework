@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import contextlib
+import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+import pymysql
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.auth import get_current_user, get_optional_user
 from backend.db import query_all, query_one, record_sql_trace
+from backend.services.rate_limit import api_rate_limiter, extract_client_ip
 from backend.services.kernel_audit import (
     ACTIVITY_STATUS_ZH,
     ANNOUNCEMENT_TYPE_ZH,
@@ -21,12 +24,10 @@ from backend.services.kernel_audit import (
     EXPLAIN_PRESET_MAP,
     LEAVE_TYPE_ZH,
     NOTICE_LEVEL_ZH,
-    SAFE_IDENT_RE,
-    TABLE_LAYOUT_MAP,
-    assemble_schema_topology,
     execute_cdc_tamper_demo,
     get_cdc_audit_report,
     get_rbac_grants_report,
+    get_schema_topology_payload,
     open_db_connection,
     parse_explain_analyze,
     parse_explain_json,
@@ -42,11 +43,226 @@ from backend.utils import (
     to_int,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/kernel", tags=["Database Kernel Lab"])
 
 _ARENA_LOCK = threading.Lock()
 _ARENA_SLOT_TABLE = "_tmp_arena_slot"
 _ARENA_LOG_TABLE = "_tmp_arena_slot_log"
+
+_FT_BOOLEAN_META_RE = re.compile(r'[+\-@<>()~*"]+')
+_FT_WHITESPACE_RE = re.compile(r"\s+")
+_DOC_NO_PREFIX_RE = re.compile(r"^[A-Za-z]{1,5}\d[\w-]*$")
+_INNODB_FT_STOPWORDS = frozenset({
+    "a", "about", "an", "are", "as", "at", "be", "by", "com", "de", "en",
+    "for", "from", "how", "i", "in", "is", "it", "la", "of", "on", "or",
+    "that", "the", "this", "to", "was", "what", "when", "where", "who",
+    "will", "with", "und", "www",
+})
+
+_V12_EXPLAIN_PRESETS: Tuple[Dict[str, Any], ...] = (
+    {
+        "preset_id": "fulltext_ngram_activity_search",
+        "title": "活动全文检索 FULLTEXT ngram 倒排索引",
+        "category": "FULLTEXT_NGRAM",
+        "target_object": "ft_activity_search",
+        "target_table": "activity",
+        "domain": "activity_ops",
+        "description": (
+            "验证 MySQL 8.0 v12 新增中文 `FULLTEXT KEY ft_activity_search (title, subtitle, location, description) "
+            "WITH PARSER ngram` 倒排索引：`MATCH(...) AGAINST ('+\"科研\"' IN BOOLEAN MODE)` 直接命中 `fulltext` 访问类型，"
+            "彻底替代全表前缀通配 `LIKE '%%科研%%'` 扫描。"
+        ),
+        "expected_highlight": "fulltext 命中 ft_activity_search (ngram) · 告别 LIKE 全表扫描",
+        "sql": (
+            "SELECT activity_id, class_id, title, location, activity_status, start_time "
+            "FROM activity "
+            "WHERE class_id = %s "
+            "AND MATCH(title, subtitle, location, description) AGAINST (%s IN BOOLEAN MODE) "
+            "LIMIT 10"
+        ),
+        "params": (1, '+"科研"'),
+        "sql_preview": (
+            "SELECT activity_id, class_id, title, location, activity_status, start_time\n"
+            "FROM activity\n"
+            "WHERE class_id = 1\n"
+            "  AND MATCH(title, subtitle, location, description) AGAINST ('+\"科研\"' IN BOOLEAN MODE)\n"
+            "LIMIT 10;"
+        ),
+        "primary_table_hint": "activity",
+    },
+    {
+        "preset_id": "fund_monthly_trans_ym_covering",
+        "title": "月度现金流 STORED 生成列 trans_ym 覆盖索引 + 窗口函数",
+        "category": "GENERATED_COVERING_INDEX",
+        "target_object": "idx_fund_trans_acc_ym_type_amt",
+        "target_table": "fund_transaction",
+        "domain": "finance_ledger",
+        "description": (
+            "验证 MySQL 8.0 v12 `STORED` 生成列 `trans_ym` 与覆盖索引 "
+            "`idx_fund_trans_acc_ym_type_amt(account_id, trans_ym, trans_type, amount)`：按月聚合直接走二级索引零回表"
+            "（`using_index=true`），消除 `DATE_FORMAT(trans_time, '%Y-%m')` 函数索引失效，并结合窗口函数一步产出月末累计结余。"
+        ),
+        "expected_highlight": "ref 命中 idx_fund_trans_acc_ym_type_amt · STORED 生成列覆盖索引 + 窗口累计",
+        "sql": (
+            "SELECT trans_ym AS month, "
+            "ROUND(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE 0 END), 2) AS income, "
+            "ROUND(SUM(CASE WHEN trans_type = 'EXPENSE' THEN amount ELSE 0 END), 2) AS expense, "
+            "ROUND(SUM(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE -amount END)) "
+            "OVER (ORDER BY trans_ym ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 2) AS ending_balance "
+            "FROM fund_transaction "
+            "WHERE account_id = %s "
+            "GROUP BY trans_ym "
+            "ORDER BY trans_ym ASC"
+        ),
+        "params": (1,),
+        "sql_preview": (
+            "SELECT trans_ym AS month,\n"
+            "       ROUND(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE 0 END), 2) AS income,\n"
+            "       ROUND(SUM(CASE WHEN trans_type = 'EXPENSE' THEN amount ELSE 0 END), 2) AS expense,\n"
+            "       ROUND(SUM(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE -amount END))\n"
+            "             OVER (ORDER BY trans_ym ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 2) AS ending_balance\n"
+            "FROM fund_transaction\n"
+            "WHERE account_id = 1\n"
+            "GROUP BY trans_ym\n"
+            "ORDER BY trans_ym ASC;"
+        ),
+        "primary_table_hint": "fund_transaction",
+    },
+    {
+        "preset_id": "checkin_record_covering_rollup",
+        "title": "考勤状态覆盖索引零回表统计 (idx_chkrec_sess_status_stu)",
+        "category": "COVERING_INDEX",
+        "target_object": "idx_chkrec_sess_status_stu",
+        "target_table": "checkin_record",
+        "domain": "activity_ops",
+        "description": (
+            "验证 MySQL 8.0 v12 覆盖索引 `idx_chkrec_sess_status_stu(session_id, attendance_status, student_id)`："
+            "按签到场次统计各考勤状态人数时，查询与分组列全部命中二级索引树（`Using index` 零回表、零临时表、零 filesort），"
+            "彻底避免全表 4,168 行考勤流水扫描与临时表聚合开销。"
+        ),
+        "expected_highlight": "ref 命中 idx_chkrec_sess_status_stu · Covering Index 零回表零临时表",
+        "sql": (
+            "SELECT session_id, attendance_status, COUNT(student_id) AS student_cnt "
+            "FROM checkin_record "
+            "WHERE session_id = %s "
+            "GROUP BY session_id, attendance_status "
+            "ORDER BY attendance_status ASC"
+        ),
+        "params": (1,),
+        "sql_preview": (
+            "SELECT session_id, attendance_status, COUNT(student_id) AS student_cnt\n"
+            "FROM checkin_record\n"
+            "WHERE session_id = 1\n"
+            "GROUP BY session_id, attendance_status\n"
+            "ORDER BY attendance_status ASC;"
+        ),
+        "primary_table_hint": "checkin_record",
+    },
+)
+
+_PUBLIC_V12_PRESET_KEYS: Tuple[str, ...] = (
+    "preset_id",
+    "title",
+    "category",
+    "target_object",
+    "target_table",
+    "domain",
+    "description",
+    "expected_highlight",
+    "sql_preview",
+)
+_V12_PUBLIC_PRESETS: Tuple[Dict[str, Any], ...] = tuple(
+    {k: p[k] for k in _PUBLIC_V12_PRESET_KEYS} for p in _V12_EXPLAIN_PRESETS
+)
+_COMBINED_EXPLAIN_PRESET_MAP: Dict[str, Dict[str, Any]] = {
+    **EXPLAIN_PRESET_MAP,
+    **{p["preset_id"]: p for p in _V12_EXPLAIN_PRESETS},
+}
+_V12_TRANS_YM_AB_OPT_SQL = (
+    "SELECT trans_ym AS month, "
+    "ROUND(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE 0 END), 2) AS income, "
+    "ROUND(SUM(CASE WHEN trans_type = 'EXPENSE' THEN amount ELSE 0 END), 2) AS expense "
+    "FROM fund_transaction "
+    "WHERE account_id = %s "
+    "GROUP BY trans_ym "
+    "ORDER BY trans_ym ASC"
+)
+_V12_TRANS_YM_AB_OPT_PREVIEW = (
+    "SELECT trans_ym AS month,\n"
+    "       ROUND(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE 0 END), 2) AS income,\n"
+    "       ROUND(SUM(CASE WHEN trans_type = 'EXPENSE' THEN amount ELSE 0 END), 2) AS expense\n"
+    "FROM fund_transaction\n"
+    "WHERE account_id = 1\n"
+    "GROUP BY trans_ym\n"
+    "ORDER BY trans_ym ASC;"
+)
+_COMBINED_EXPLAIN_AB_SPECS: Dict[str, Dict[str, Any]] = {
+    **EXPLAIN_AB_SPECS,
+    "fund_monthly_trans_ym_covering": {
+        "target_index": "idx_fund_trans_acc_ym_type_amt",
+        "ignore_indexes": ("idx_fund_trans_acc_ym_type_amt", "idx_fund_trans_acc_time_type"),
+        "baseline_label": "A 组 · 基线态（IGNORE INDEX 禁用 trans_ym 覆盖索引，全表扫描回表聚合）",
+        "optimized_label": "B 组 · 优化态（命中 STORED 生成列覆盖索引 idx_fund_trans_acc_ym_type_amt）",
+        "baseline_sql": _V12_TRANS_YM_AB_OPT_SQL.replace(
+            "FROM fund_transaction",
+            "FROM fund_transaction IGNORE INDEX (idx_fund_trans_acc_ym_type_amt, idx_fund_trans_acc_time_type)",
+            1,
+        ),
+        "baseline_sql_preview": (
+            "EXPLAIN ANALYZE\n"
+            + _V12_TRANS_YM_AB_OPT_PREVIEW.replace(
+                "FROM fund_transaction",
+                "FROM fund_transaction IGNORE INDEX (idx_fund_trans_acc_ym_type_amt, idx_fund_trans_acc_time_type)",
+                1,
+            )
+        ),
+        "optimized_sql": _V12_TRANS_YM_AB_OPT_SQL,
+        "optimized_sql_preview": f"EXPLAIN ANALYZE\n{_V12_TRANS_YM_AB_OPT_PREVIEW}",
+    },
+    "checkin_record_covering_rollup": {
+        "target_index": "idx_chkrec_sess_status_stu",
+        "ignore_indexes": ("idx_chkrec_sess_status_stu", "uk_sess_stu", "idx_chkrec_stu_status_sess"),
+        "baseline_label": "A 组 · 基线态（IGNORE INDEX 禁用考勤覆盖索引，全表扫描回表临时表聚合）",
+        "optimized_label": "B 组 · 优化态（命中覆盖索引 idx_chkrec_sess_status_stu，Using index 零回表）",
+        "baseline_sql": _COMBINED_EXPLAIN_PRESET_MAP["checkin_record_covering_rollup"]["sql"].replace(
+            "FROM checkin_record",
+            "FROM checkin_record IGNORE INDEX (idx_chkrec_sess_status_stu, uk_sess_stu, idx_chkrec_stu_status_sess)",
+            1,
+        ),
+        "baseline_sql_preview": (
+            "EXPLAIN ANALYZE\n"
+            + _COMBINED_EXPLAIN_PRESET_MAP["checkin_record_covering_rollup"]["sql_preview"].replace(
+                "FROM checkin_record",
+                "FROM checkin_record IGNORE INDEX (idx_chkrec_sess_status_stu, uk_sess_stu, idx_chkrec_stu_status_sess)",
+                1,
+            )
+        ),
+        "optimized_sql": _COMBINED_EXPLAIN_PRESET_MAP["checkin_record_covering_rollup"]["sql"],
+        "optimized_sql_preview": (
+            "EXPLAIN ANALYZE\n"
+            + _COMBINED_EXPLAIN_PRESET_MAP["checkin_record_covering_rollup"]["sql_preview"]
+        ),
+    },
+}
+
+
+def _build_ngram_boolean_query(kw: str) -> Optional[str]:
+    """安全构造 MySQL FULLTEXT ngram BOOLEAN MODE 检索式；剥离危险元字符，有效长度 < 2 返回 None 回退 LIKE。"""
+    cleaned = _FT_BOOLEAN_META_RE.sub(" ", str(kw or ""))
+    cleaned = _FT_WHITESPACE_RE.sub(" ", cleaned).strip()
+    if len(cleaned.replace(" ", "")) < 2:
+        return None
+    if cleaned.lower() in _INNODB_FT_STOPWORDS:
+        return None
+    tokens = [
+        tok
+        for tok in cleaned.split(" ")
+        if len(tok) >= 2 and tok.lower() not in _INNODB_FT_STOPWORDS
+    ]
+    if not tokens:
+        return None
+    return " ".join(f'+"{tok}"' for tok in tokens)
 
 
 class ExplainPresetRequest(BaseModel):
@@ -101,178 +317,23 @@ def _require_explain_value(row: Optional[Dict[str, Any]], detail: str) -> Any:
     return row["EXPLAIN"]
 
 
-@router.get("/schema-topology", summary="获取数据库内核 v11.0.0 跨届全量拓扑元数据与 24 表无碰撞坐标")
+@router.get("/schema-topology", summary="获取数据库内核 v12.0.0 跨届全量拓扑元数据与 26 表无碰撞坐标")
 def get_schema_topology(
+    force_refresh: bool = Query(default=False, description="是否跳过 DDL 元数据 180s 缓存强制实时重查"),
     current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> Dict[str, Any]:
-    """实时查询 MySQL 8.0 information_schema 元数据（24 表 / 257 列 / 46 外键 / 12 复合索引 / 5 视图 / 15 触发器 / 5 存储过程 / 3 存储函数 / 1 定时事件）并组装拓扑视图。"""
-    table_rows = query_all(
-        """
-        SELECT
-            TABLE_NAME AS table_name, ENGINE AS engine, TABLE_ROWS AS approx_rows,
-            DATA_LENGTH AS data_length, INDEX_LENGTH AS index_length,
-            AUTO_INCREMENT AS auto_increment, TABLE_COLLATION AS table_collation,
-            TABLE_COMMENT AS table_comment
-        FROM information_schema.TABLES
-        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'
-        ORDER BY TABLE_NAME ASC
-        """,
-        tag="Q1: 读取 24 张基表元数据 (information_schema.TABLES)",
-    )
-
-    base_table_names = [str(r["table_name"]) for r in table_rows]
-    safe_table_names = [t for t in base_table_names if SAFE_IDENT_RE.fullmatch(t) and t in TABLE_LAYOUT_MAP]
-    for t in base_table_names:
-        if t not in safe_table_names and SAFE_IDENT_RE.fullmatch(t):
-            safe_table_names.append(t)
-
-    exact_row_map: Dict[str, int] = {}
-    if safe_table_names:
-        union_sql = " UNION ALL ".join(
-            f"SELECT '{t}' AS table_name, COUNT(*) AS exact_rows FROM `{t}`" for t in safe_table_names
-        )
-        count_rows = query_all(union_sql, tag="Q1b: 精确实时统计 24 张基表行数 (UNION ALL COUNT)")
-        exact_row_map = {str(r["table_name"]): to_int(r.get("exact_rows")) for r in count_rows}
-
-    column_rows = query_all(
-        """
-        SELECT
-            c.TABLE_NAME AS table_name, c.COLUMN_NAME AS column_name,
-            c.ORDINAL_POSITION AS ordinal_position, c.COLUMN_TYPE AS column_type,
-            c.DATA_TYPE AS data_type, c.IS_NULLABLE AS is_nullable,
-            c.COLUMN_KEY AS column_key, c.COLUMN_DEFAULT AS column_default,
-            c.EXTRA AS extra, c.COLUMN_COMMENT AS column_comment
-        FROM information_schema.COLUMNS c
-        JOIN information_schema.TABLES t
-          ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
-        WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
-        ORDER BY c.TABLE_NAME ASC, c.ORDINAL_POSITION ASC
-        """,
-        tag="Q2: 读取 257 字段结构定义 (information_schema.COLUMNS)",
-    )
-
-    fk_rows = query_all(
-        """
-        SELECT
-            kcu.CONSTRAINT_NAME AS constraint_name, kcu.TABLE_NAME AS source_table,
-            kcu.COLUMN_NAME AS source_column, kcu.REFERENCED_TABLE_NAME AS target_table,
-            kcu.REFERENCED_COLUMN_NAME AS target_column,
-            rc.UPDATE_RULE AS update_rule, rc.DELETE_RULE AS delete_rule
-        FROM information_schema.KEY_COLUMN_USAGE kcu
-        JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
-          ON kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA
-         AND kcu.TABLE_NAME = rc.TABLE_NAME
-         AND kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME
-        WHERE kcu.TABLE_SCHEMA = DATABASE() AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
-        ORDER BY kcu.TABLE_NAME ASC, kcu.CONSTRAINT_NAME ASC, kcu.ORDINAL_POSITION ASC
-        """,
-        tag="Q3: 读取 46 条外键拓扑与级联策略 (KEY_COLUMN_USAGE ⋈ REFERENTIAL_CONSTRAINTS)",
-    )
-
-    stat_rows = query_all(
-        """
-        SELECT
-            TABLE_NAME AS table_name, INDEX_NAME AS index_name, NON_UNIQUE AS non_unique,
-            INDEX_TYPE AS index_type, SEQ_IN_INDEX AS seq_in_index, COLUMN_NAME AS column_name,
-            COLLATION AS collation, CARDINALITY AS cardinality, NULLABLE AS nullable,
-            INDEX_COMMENT AS index_comment
-        FROM information_schema.STATISTICS
-        WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME LIKE %s
-        ORDER BY TABLE_NAME ASC, INDEX_NAME ASC, SEQ_IN_INDEX ASC
-        """,
-        ("idx_%",),
-        tag="Q4: 读取 12 个复合索引与 DESC 排序方向 (information_schema.STATISTICS)",
-    )
-
-    view_rows = query_all(
-        """
-        SELECT
-            TABLE_NAME AS view_name, VIEW_DEFINITION AS view_definition,
-            CHECK_OPTION AS check_option, IS_UPDATABLE AS is_updatable,
-            SECURITY_TYPE AS security_type
-        FROM information_schema.VIEWS
-        WHERE TABLE_SCHEMA = DATABASE()
-        ORDER BY TABLE_NAME ASC
-        """,
-        tag="Q5: 读取 5 个业务视图定义 (information_schema.VIEWS)",
-    )
-
-    trigger_rows = query_all(
-        """
-        SELECT
-            TRIGGER_NAME AS trigger_name, EVENT_MANIPULATION AS event_manipulation,
-            EVENT_OBJECT_TABLE AS event_object_table, ACTION_TIMING AS action_timing,
-            ACTION_ORDER AS action_order, ACTION_STATEMENT AS action_statement
-        FROM information_schema.TRIGGERS
-        WHERE TRIGGER_SCHEMA = DATABASE()
-        ORDER BY EVENT_OBJECT_TABLE ASC, ACTION_TIMING ASC, ACTION_ORDER ASC, TRIGGER_NAME ASC
-        """,
-        tag="Q6: 读取 15 个业务约束与审计触发器 (information_schema.TRIGGERS)",
-    )
-
-    routine_param_rows = query_all(
-        """
-        SELECT
-            r.ROUTINE_NAME AS routine_name, r.ROUTINE_TYPE AS routine_type,
-            r.DTD_IDENTIFIER AS return_type, r.IS_DETERMINISTIC AS is_deterministic,
-            r.ROUTINE_DEFINITION AS routine_definition, r.SQL_DATA_ACCESS AS sql_data_access,
-            r.SECURITY_TYPE AS security_type, r.ROUTINE_COMMENT AS routine_comment,
-            p.ORDINAL_POSITION AS ordinal_position, p.PARAMETER_MODE AS parameter_mode,
-            p.PARAMETER_NAME AS parameter_name, p.DTD_IDENTIFIER AS param_type
-        FROM information_schema.ROUTINES r
-        LEFT JOIN information_schema.PARAMETERS p
-          ON p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA
-         AND p.SPECIFIC_NAME = r.ROUTINE_NAME
-         AND p.ROUTINE_TYPE = r.ROUTINE_TYPE
-         AND p.ORDINAL_POSITION > 0
-        WHERE r.ROUTINE_SCHEMA = DATABASE() AND r.ROUTINE_TYPE IN ('PROCEDURE', 'FUNCTION')
-        ORDER BY FIELD(r.ROUTINE_TYPE, 'PROCEDURE', 'FUNCTION'), r.ROUTINE_NAME ASC, p.ORDINAL_POSITION ASC
-        """,
-        tag="Q7: 读取 5 个存储过程与 3 个存储函数及参数签名 (ROUTINES ⋈ PARAMETERS)",
-    )
-
-    check_rows = query_all(
-        """
-        SELECT
-            tc.TABLE_NAME AS table_name, tc.CONSTRAINT_NAME AS constraint_name,
-            cc.CHECK_CLAUSE AS check_clause
-        FROM information_schema.TABLE_CONSTRAINTS tc
-        JOIN information_schema.CHECK_CONSTRAINTS cc
-          ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
-         AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
-        WHERE tc.TABLE_SCHEMA = DATABASE() AND tc.CONSTRAINT_TYPE = 'CHECK'
-        ORDER BY tc.TABLE_NAME ASC, tc.CONSTRAINT_NAME ASC
-        """,
-        tag="Q8: 读取 41 条 CHECK 约束规则 (TABLE_CONSTRAINTS ⋈ CHECK_CONSTRAINTS)",
-    )
-
-    event_rows = query_all(
-        """
-        SELECT
-            EVENT_NAME AS event_name, EVENT_TYPE AS event_type,
-            INTERVAL_VALUE AS interval_value, INTERVAL_FIELD AS interval_field,
-            STATUS AS status, EVENT_COMMENT AS event_comment,
-            EVENT_DEFINITION AS event_definition
-        FROM information_schema.EVENTS
-        WHERE EVENT_SCHEMA = DATABASE()
-        ORDER BY EVENT_NAME ASC
-        """,
-        tag="Q9: 读取 1 个定时调度事件 (information_schema.EVENTS)",
-    )
-
-    return assemble_schema_topology(
-        table_rows=table_rows,
-        base_table_names=base_table_names,
-        exact_row_map=exact_row_map,
-        column_rows=column_rows,
-        fk_rows=fk_rows,
-        stat_rows=stat_rows,
-        view_rows=view_rows,
-        trigger_rows=trigger_rows,
-        routine_param_rows=routine_param_rows,
-        check_rows=check_rows,
-        event_rows=event_rows,
-    )
+    """查询 MySQL 8.0 information_schema 元数据（180s 线程安全 DDL 缓存 + 基表行数实时统计）并组装拓扑视图。"""
+    should_refresh = force_refresh if isinstance(force_refresh, bool) else False
+    topology = get_schema_topology_payload(force_refresh=should_refresh)
+    existing_ids = {str(p.get("preset_id") or "") for p in (topology.get("explain_presets") or [])}
+    merged_presets = list(topology.get("explain_presets") or [])
+    for item in _V12_PUBLIC_PRESETS:
+        if item["preset_id"] not in existing_ids:
+            merged_presets.append(dict(item))
+    topology["explain_presets"] = merged_presets
+    if isinstance(topology.get("summary"), dict):
+        topology["summary"]["explain_preset_count"] = len(merged_presets)
+    return topology
 
 
 @router.post("/explain-preset", summary="执行白名单预设的 EXPLAIN FORMAT=JSON 并返回结构化计划与实测耗时")
@@ -282,7 +343,7 @@ def run_explain_preset(
 ) -> Dict[str, Any]:
     """按白名单 preset_id 执行只读 EXPLAIN FORMAT=JSON 解析与实测查询。"""
     preset_id = payload.preset_id.strip()
-    preset = _require_preset(preset_id, EXPLAIN_PRESET_MAP, f"不支持的 EXPLAIN 预设 ID: {preset_id}")
+    preset = _require_preset(preset_id, _COMBINED_EXPLAIN_PRESET_MAP, f"不支持的 EXPLAIN 预设 ID: {preset_id}")
 
     sql: str = preset["sql"]
     params: Tuple[Any, ...] = preset["params"]
@@ -369,6 +430,9 @@ def _search_finance(
     limit: int,
     viewer_role: str,
     viewer_sid: Optional[Any],
+    *,
+    ft_query: Optional[str] = None,
+    is_doc_no_query: bool = False,
 ) -> List[Dict[str, Any]]:
     is_manager = viewer_role in {"COMMITTEE", "TEACHER"}
     if not is_manager and not (viewer_role == "STUDENT" and viewer_sid is not None):
@@ -394,9 +458,22 @@ def _search_finance(
         else []
     )
 
+    use_claim_ft = bool(ft_query) and not is_doc_no_query
+    if use_claim_ft:
+        claim_match_clause = (
+            "MATCH(c.claim_title, c.vendor_name, c.claim_reason) AGAINST (%s IN BOOLEAN MODE) "
+            "AND (c.claim_no LIKE %s OR c.claim_title LIKE %s OR c.vendor_name LIKE %s OR c.claim_reason LIKE %s)"
+        )
+        claim_match_params: Tuple[Any, ...] = (ft_query, like_param, like_param, like_param, like_param)
+    else:
+        claim_match_clause = (
+            "(c.claim_no LIKE %s OR c.claim_title LIKE %s OR c.vendor_name LIKE %s OR c.claim_reason LIKE %s)"
+        )
+        claim_match_params = (like_param, like_param, like_param, like_param)
+
     if is_manager:
         claim_rows = query_all(
-            """
+            f"""
             SELECT /*+ JOIN_ORDER(a, b, c) */
                 c.claim_id, c.claim_no, c.claim_title, c.vendor_name,
                 c.claim_amount, c.audit_status
@@ -404,16 +481,16 @@ def _search_finance(
             JOIN fund_budget b ON b.account_id = a.account_id
             JOIN expense_claim c ON c.budget_id = b.budget_id
             WHERE a.class_id = %s
-              AND (c.claim_no LIKE %s OR c.claim_title LIKE %s OR c.vendor_name LIKE %s OR c.claim_reason LIKE %s)
+              AND {claim_match_clause}
             ORDER BY c.claim_id DESC
             LIMIT %s
             """,
-            (class_id, like_param, like_param, like_param, like_param, limit),
-            tag="GLOBAL_SEARCH_EXPENSE_CLAIMS",
+            (class_id, *claim_match_params, limit),
+            tag="GLOBAL_SEARCH_EXPENSE_CLAIMS_NGRAM" if use_claim_ft else "GLOBAL_SEARCH_EXPENSE_CLAIMS",
         )
     else:
         claim_rows = query_all(
-            """
+            f"""
             SELECT
                 c.claim_id, c.claim_no, c.claim_title, c.vendor_name,
                 c.claim_amount, c.audit_status
@@ -421,12 +498,12 @@ def _search_finance(
             JOIN fund_budget b ON b.budget_id = c.budget_id
             JOIN class_fund_account a ON a.account_id = b.account_id
             WHERE a.class_id = %s AND c.applicant_id = %s
-              AND (c.claim_no LIKE %s OR c.claim_title LIKE %s OR c.vendor_name LIKE %s OR c.claim_reason LIKE %s)
+              AND {claim_match_clause}
             ORDER BY c.claim_id DESC
             LIMIT %s
             """,
-            (class_id, int(viewer_sid), like_param, like_param, like_param, like_param, limit),
-            tag="GLOBAL_SEARCH_EXPENSE_CLAIMS_SELF_ONLY",
+            (class_id, int(viewer_sid), *claim_match_params, limit),
+            tag="GLOBAL_SEARCH_EXPENSE_CLAIMS_SELF_NGRAM" if use_claim_ft else "GLOBAL_SEARCH_EXPENSE_CLAIMS_SELF_ONLY",
         )
 
     budget_items = [
@@ -465,27 +542,43 @@ def _search_leaves(
     limit: int,
     viewer_role: str,
     viewer_sid: Optional[Any],
+    *,
+    ft_query: Optional[str] = None,
+    is_doc_no_query: bool = False,
 ) -> List[Dict[str, Any]]:
     if viewer_role == "TEACHER":
-        owner_clause, owner_params, tag = "", (), "GLOBAL_SEARCH_LEAVES_MASKED"
+        owner_clause, owner_params, base_tag = "", (), "GLOBAL_SEARCH_LEAVES_MASKED"
     elif viewer_role in {"STUDENT", "COMMITTEE"} and viewer_sid is not None:
-        owner_clause, owner_params, tag = "AND s.student_id = %s", (int(viewer_sid),), "GLOBAL_SEARCH_LEAVES_SELF_ONLY"
+        owner_clause, owner_params, base_tag = "AND s.student_id = %s", (int(viewer_sid),), "GLOBAL_SEARCH_LEAVES_SELF_ONLY"
     else:
         return []
 
+    use_leave_ft = bool(ft_query) and not is_doc_no_query
+    if use_leave_ft:
+        leave_match_clause = (
+            "MATCH(lr.destination, lr.reason) AGAINST (%s IN BOOLEAN MODE) "
+            "AND (lr.leave_no LIKE %s OR lr.reason LIKE %s OR lr.destination LIKE %s)"
+        )
+        leave_match_params: Tuple[Any, ...] = (ft_query, like_param, like_param, like_param)
+        tag = f"{base_tag}_NGRAM"
+    else:
+        leave_match_clause = "(lr.leave_no LIKE %s OR lr.reason LIKE %s OR lr.destination LIKE %s)"
+        leave_match_params = (like_param, like_param, like_param)
+        tag = base_tag
+
     rows = query_all(
         f"""
-        SELECT /*+ JOIN_ORDER(s, lr) */
+        SELECT
             lr.leave_id, lr.leave_no, lr.leave_type, lr.destination,
             lr.reason, lr.approval_status, s.real_name
         FROM student s
         JOIN leave_request lr ON lr.student_id = s.student_id
         WHERE s.class_id = %s {owner_clause}
-          AND (lr.leave_no LIKE %s OR lr.reason LIKE %s OR lr.destination LIKE %s)
+          AND {leave_match_clause}
         ORDER BY lr.created_at DESC, lr.leave_id DESC
         LIMIT %s
         """,
-        (class_id, *owner_params, like_param, like_param, like_param, limit),
+        (class_id, *owner_params, *leave_match_params, limit),
         tag=tag,
     )
     items: List[Dict[str, Any]] = []
@@ -508,11 +601,26 @@ def _search_leaves(
 
 @router.get("/search", summary="跨 7 表（6 大业务域）实时全局参数化检索")
 def global_cross_table_search(
+    request: Request,
     q: str = Query(..., min_length=1, max_length=60, description="全局检索关键词"),
     limit: int = Query(5, ge=1, le=12, description="每个业务域最多返回条数"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """跨 7 张业务表执行 RBAC 分级隔离的参数化全局检索。"""
+    """跨 7 张业务表执行 RBAC 分级隔离的参数化全局检索（v12 启用 5 路 FULLTEXT ngram 加速 + LIKE 精确保底）。"""
+    client_ip = extract_client_ip(request)
+    allowed, retry_after = api_rate_limiter.check_and_hit(
+        "kernel_search",
+        client_ip,
+        limit=120,
+        window_sec=60,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"全局检索请求过于频繁，请在 {retry_after} 秒后重试",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     keyword = q.strip()
     if not keyword:
         return {"query": "", "total_hits": 0, "groups": []}
@@ -521,20 +629,34 @@ def global_cross_table_search(
     viewer_role = str(current_user.get("role") or "").upper()
     viewer_sid = current_user.get("student_id")
     like_param = escape_like_pattern(keyword)
+    ft_query = _build_ngram_boolean_query(keyword)
+    is_doc_no_query = bool(_DOC_NO_PREFIX_RE.fullmatch(keyword))
+
+    if ft_query:
+        act_where = (
+            "MATCH(a.title, a.subtitle, a.location, a.description) AGAINST (%s IN BOOLEAN MODE) "
+            "AND (a.title LIKE %s OR a.subtitle LIKE %s OR a.location LIKE %s)"
+        )
+        act_params: Tuple[Any, ...] = (class_id, ft_query, like_param, like_param, like_param, limit)
+        act_tag = "GLOBAL_SEARCH_ACTIVITIES_NGRAM"
+    else:
+        act_where = "(a.title LIKE %s OR a.subtitle LIKE %s OR a.location LIKE %s)"
+        act_params = (class_id, like_param, like_param, like_param, limit)
+        act_tag = "GLOBAL_SEARCH_ACTIVITIES"
 
     activity_rows = query_all(
-        """
+        f"""
         SELECT
             a.activity_id, a.title, a.subtitle, a.location, a.activity_status,
             a.current_participants, a.max_participants, a.reward_points
         FROM activity a
         WHERE a.class_id = %s
-          AND (a.title LIKE %s OR a.subtitle LIKE %s OR a.location LIKE %s)
+          AND {act_where}
         ORDER BY a.start_time DESC, a.activity_id DESC
         LIMIT %s
         """,
-        (class_id, like_param, like_param, like_param, limit),
-        tag="GLOBAL_SEARCH_ACTIVITIES",
+        act_params,
+        tag=act_tag,
     )
     activity_items = [
         {
@@ -552,17 +674,29 @@ def global_cross_table_search(
         for r in activity_rows
     ]
 
+    if ft_query:
+        notice_where = (
+            "MATCH(title, content, category_tag) AGAINST (%s IN BOOLEAN MODE) "
+            "AND (title LIKE %s OR content LIKE %s OR category_tag LIKE %s)"
+        )
+        notice_params: Tuple[Any, ...] = (class_id, ft_query, like_param, like_param, like_param, limit)
+        notice_tag = "GLOBAL_SEARCH_NOTICES_NGRAM"
+    else:
+        notice_where = "(title LIKE %s OR content LIKE %s OR category_tag LIKE %s)"
+        notice_params = (class_id, like_param, like_param, like_param, limit)
+        notice_tag = "GLOBAL_SEARCH_NOTICES"
+
     notice_rows = query_all(
-        """
+        f"""
         SELECT notice_id, title, content, notice_level, category_tag
         FROM notice
         WHERE class_id = %s
-          AND (title LIKE %s OR content LIKE %s OR category_tag LIKE %s)
+          AND {notice_where}
         ORDER BY is_pinned DESC, published_at DESC, notice_id DESC
         LIMIT %s
         """,
-        (class_id, like_param, like_param, like_param, limit),
-        tag="GLOBAL_SEARCH_NOTICES",
+        notice_params,
+        tag=notice_tag,
     )
     notice_items = [
         {
@@ -575,17 +709,29 @@ def global_cross_table_search(
         for r in notice_rows
     ]
 
+    if ft_query:
+        ann_where = (
+            "MATCH(title, summary_excerpt, content) AGAINST (%s IN BOOLEAN MODE) "
+            "AND (title LIKE %s OR summary_excerpt LIKE %s OR content LIKE %s)"
+        )
+        ann_params: Tuple[Any, ...] = (class_id, ft_query, like_param, like_param, like_param, limit)
+        ann_tag = "GLOBAL_SEARCH_ANNOUNCEMENTS_NGRAM"
+    else:
+        ann_where = "(title LIKE %s OR summary_excerpt LIKE %s OR content LIKE %s)"
+        ann_params = (class_id, like_param, like_param, like_param, limit)
+        ann_tag = "GLOBAL_SEARCH_ANNOUNCEMENTS"
+
     announcement_rows = query_all(
-        """
+        f"""
         SELECT announcement_id, title, announcement_type, summary_excerpt, content, view_count
         FROM class_announcement
         WHERE class_id = %s
-          AND (title LIKE %s OR summary_excerpt LIKE %s OR content LIKE %s)
+          AND {ann_where}
         ORDER BY is_featured DESC, published_at DESC, announcement_id DESC
         LIMIT %s
         """,
-        (class_id, like_param, like_param, like_param, limit),
-        tag="GLOBAL_SEARCH_ANNOUNCEMENTS",
+        ann_params,
+        tag=ann_tag,
     )
     announcement_items = [
         {
@@ -601,10 +747,34 @@ def global_cross_table_search(
     raw_groups = [
         {"key": "students", "label": "同窗名录", "items": _search_students(class_id, like_param, limit, viewer_role, viewer_sid)},
         {"key": "activities", "label": "班团活动", "items": activity_items},
-        {"key": "finance", "label": "阳光班费与报销", "items": _search_finance(class_id, like_param, limit, viewer_role, viewer_sid)},
+        {
+            "key": "finance",
+            "label": "阳光班费与报销",
+            "items": _search_finance(
+                class_id,
+                like_param,
+                limit,
+                viewer_role,
+                viewer_sid,
+                ft_query=ft_query,
+                is_doc_no_query=is_doc_no_query,
+            ),
+        },
         {"key": "notices", "label": "通知督办", "items": notice_items},
         {"key": "announcements", "label": "班级公示", "items": announcement_items},
-        {"key": "leaves", "label": "请假记录（脱敏）", "items": _search_leaves(class_id, like_param, limit, viewer_role, viewer_sid)},
+        {
+            "key": "leaves",
+            "label": "请假记录（脱敏）",
+            "items": _search_leaves(
+                class_id,
+                like_param,
+                limit,
+                viewer_role,
+                viewer_sid,
+                ft_query=ft_query,
+                is_doc_no_query=is_doc_no_query,
+            ),
+        },
     ]
     groups = [g for g in raw_groups if g["items"]]
     return {
@@ -616,10 +786,12 @@ def global_cross_table_search(
 
 @router.get("/cdc-audit", summary="JSON CDC 哈希链实时全量验真")
 def verify_cdc_audit_chain(
+    force_refresh: bool = Query(default=False, description="是否跳过链尾指纹缓存强制全量重算 SHA-256"),
     current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
 ) -> Dict[str, Any]:
-    """核验 sys_audit_change_log 全量 SHA-256 链式哈希完整性。"""
-    return get_cdc_audit_report()
+    """核验 sys_audit_change_log 全量 SHA-256 链式哈希完整性（支持链尾指纹命中复用）。"""
+    should_refresh = force_refresh if isinstance(force_refresh, bool) else False
+    return get_cdc_audit_report(force_refresh=should_refresh)
 
 
 @router.post("/cdc-tamper-demo", summary="无损沙盒模拟恶意 DBA 暗改历史账目并瞬间揪出破损节点")
@@ -683,15 +855,20 @@ def _run_arena_side(
                     if use_lock:
                         conn.rollback()
                     status_label = "BLOCKED" if use_lock else "REJECTED"
-        except Exception as exc:
+        except (pymysql.MySQLError, RuntimeError, ValueError) as exc:
             err_msg = str(exc)
+            logger.debug("Concurrency arena worker %s (%s) failed: %s", thread_id, mode, exc)
             if use_lock and getattr(conn, "open", False):
-                with contextlib.suppress(Exception):
+                try:
                     conn.rollback()
+                except (pymysql.MySQLError, RuntimeError, ValueError) as rb_exc:
+                    logger.debug("Concurrency arena worker %s (%s) rollback failed: %s", thread_id, mode, rb_exc)
         finally:
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2) if t0 > 0 else 0.0
-            with contextlib.suppress(Exception):
+            try:
                 conn.close()
+            except (pymysql.MySQLError, RuntimeError, ValueError) as close_exc:
+                logger.debug("Concurrency arena worker %s (%s) connection close failed: %s", thread_id, mode, close_exc)
 
         return {
             "thread_id": thread_id,
@@ -716,8 +893,10 @@ def _run_arena_side(
             cur.execute(f"SELECT COUNT(*) AS cnt FROM `{_ARENA_LOG_TABLE}` WHERE arena_mode = %s", (mode,))
             log_row = cur.fetchone() or {"cnt": 0}
     finally:
-        with contextlib.suppress(Exception):
+        try:
             verify_conn.close()
+        except (pymysql.MySQLError, RuntimeError, ValueError) as close_exc:
+            logger.debug("Concurrency arena verify_conn (%s) close failed: %s", mode, close_exc)
 
     winners = sum(1 for r in thread_results if r["status"] == "WIN")
     blocked_or_rejected = sum(1 for r in thread_results if r["status"] in ("BLOCKED", "REJECTED"))
@@ -808,11 +987,14 @@ def run_concurrency_arena(
                     cur.execute(f"DROP TABLE IF EXISTS `{_ARENA_SLOT_TABLE}`")
                     cur.execute("SHOW TABLES LIKE '_tmp_arena%'")
                     cleanup_verified = len(cur.fetchall()) == 0
-            except Exception:
+            except (pymysql.MySQLError, RuntimeError, ValueError) as exc:
                 cleanup_verified = False
+                logger.debug("Concurrency arena sandbox cleanup failed: %s", exc)
             finally:
-                with contextlib.suppress(Exception):
+                try:
                     admin_conn.close()
+                except (pymysql.MySQLError, RuntimeError, ValueError) as close_exc:
+                    logger.debug("Concurrency arena admin_conn close failed: %s", close_exc)
 
     record_sql_trace(
         sql=(
@@ -857,16 +1039,16 @@ def run_explain_ab_benchmark(
     preset_id = req.preset_id.strip()
     ab_spec = _require_preset(
         preset_id,
-        EXPLAIN_AB_SPECS,
+        _COMBINED_EXPLAIN_AB_SPECS,
         f"preset_id='{preset_id}' 不支持 IGNORE INDEX A/B 对比（仅支持复合索引预设）",
     )
     preset = _require_preset(
         preset_id,
-        EXPLAIN_PRESET_MAP,
+        _COMBINED_EXPLAIN_PRESET_MAP,
         f"preset_id='{preset_id}' 不支持 IGNORE INDEX A/B 对比（仅支持复合索引预设）",
     )
 
-    opt_sql: str = preset["sql"]
+    opt_sql: str = ab_spec.get("optimized_sql") or preset["sql"]
     base_sql: str = ab_spec["baseline_sql"]
     params: Tuple[Any, ...] = preset["params"]
 
@@ -908,7 +1090,7 @@ def run_explain_ab_benchmark(
         "target_table": preset["target_table"],
         "target_index": ab_spec["target_index"],
         "ignored_indexes": list(ab_spec["ignore_indexes"]),
-        "allowed_presets": list(EXPLAIN_AB_SPECS.keys()),
+        "allowed_presets": list(_COMBINED_EXPLAIN_AB_SPECS.keys()),
         "baseline": {
             "label": ab_spec.get("baseline_label", "A 组 · 基线态（IGNORE INDEX 禁用复合索引）"),
             "sql_preview": ab_spec["baseline_sql_preview"],
@@ -916,7 +1098,7 @@ def run_explain_ab_benchmark(
         },
         "optimized": {
             "label": ab_spec.get("optimized_label", f"B 组 · 优化态（命中 {ab_spec['target_index']}）"),
-            "sql_preview": f"EXPLAIN ANALYZE\n{preset['sql_preview']}",
+            "sql_preview": ab_spec.get("optimized_sql_preview") or f"EXPLAIN ANALYZE\n{preset['sql_preview']}",
             **optimized,
         },
         "comparison": {

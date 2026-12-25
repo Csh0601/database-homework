@@ -785,6 +785,9 @@ LEAVE_REQUESTS: List[Dict[str, Any]] = [
         "review_comment": "情况属实，准予事假。往返途中注意乘车安全，返校后及时找班长核对本学期选课与实验分组安排。",
         "reviewed_at": "2026-09-05 16:30:00",
         "report_back_time": "2026-09-07 19:15:00",
+        "return_confirm_by": None,
+        "return_channel": "STUDENT_SELF",
+        "return_note": "已安全返抵沧海校区宿舍，完成线上定位销假并向班长领取例会纪要",
         "created_at": "2026-09-05 14:10:00",
     },
     {
@@ -808,6 +811,9 @@ LEAVE_REQUESTS: List[Dict[str, Any]] = [
         "review_comment": "批准病假，安心休息按时服药，今晚互讲夜纸质题单已请学习委员留存一份转交。",
         "reviewed_at": "2026-10-24 15:40:00",
         "report_back_time": "2026-10-25 11:20:00",
+        "return_confirm_by": 1,
+        "return_channel": "TEACHER_CONFIRM",
+        "return_note": "已当面/电话核验病愈返校归寝，准予销假归档",
         "created_at": "2026-10-24 13:05:00",
     },
     {
@@ -973,6 +979,9 @@ LEAVE_REQUESTS: List[Dict[str, Any]] = [
         "review_comment": "准假，办妥户籍手续后按时返校销假，并向2025级班长确认学业导师对接事项。",
         "reviewed_at": "2026-09-11 16:20:00",
         "report_back_time": "2026-09-13 17:10:00",
+        "return_confirm_by": None,
+        "return_channel": "STUDENT_SELF",
+        "return_note": "已按期从佛山安全返抵沧海校区宿舍，完成线上定位销假",
         "created_at": "2026-09-11 11:30:00",
     },
     {
@@ -996,6 +1005,9 @@ LEAVE_REQUESTS: List[Dict[str, Any]] = [
         "review_comment": "批准病假，减少走动注意抬高患肢休息，期中错题笔记请同寝室同学代带回宿舍。",
         "reviewed_at": "2026-10-21 16:50:00",
         "report_back_time": "2026-10-22 11:30:00",
+        "return_confirm_by": None,
+        "return_channel": "STUDENT_SELF",
+        "return_note": "已安全返抵沧海社区宿舍并恢复正常上课，完成线上自主销假",
         "created_at": "2026-10-21 15:00:00",
     },
     {
@@ -1159,6 +1171,9 @@ LEAVE_REQUESTS: List[Dict[str, Any]] = [
         "review_comment": "批准病假，多喝温水好好休息，退烧康复后在系统点击销假，班委竞选结果由团支书同步至班级群。",
         "reviewed_at": "2026-09-13 16:40:00",
         "report_back_time": "2026-09-14 10:50:00",
+        "return_confirm_by": 1,
+        "return_channel": "TEACHER_CONFIRM",
+        "return_note": "已当面/电话核验退烧康复返校归寝，准予销假归档",
         "created_at": "2026-09-13 15:20:00",
     },
     {
@@ -1182,6 +1197,9 @@ LEAVE_REQUESTS: List[Dict[str, Any]] = [
         "review_comment": "准予事假，周一早课前务必按时返校销假，并找2026级学习委员领取期中模拟自测卷补做。",
         "reviewed_at": "2026-10-24 18:30:00",
         "report_back_time": "2026-10-26 08:15:00",
+        "return_confirm_by": None,
+        "return_channel": "STUDENT_SELF",
+        "return_note": "已于周一早课前安全返抵沧海校区宿舍，完成线上定位销假",
         "created_at": "2026-10-24 15:45:00",
     },
     {
@@ -2007,6 +2025,19 @@ def _validate_module_invariants(sql_text: str) -> Dict[str, int]:
             assert c_dt <= rev_dt
             if lv["report_back_time"] is not None:
                 assert rev_dt < _parse_dt(lv["report_back_time"])
+        ret_by = lv.get("return_confirm_by")
+        ret_ch = lv.get("return_channel")
+        ret_note = lv.get("return_note")
+        if lv["target_status"] == "REPORTED_BACK":
+            assert lv["report_back_time"] is not None
+            assert ret_ch in ("STUDENT_SELF", "TEACHER_CONFIRM")
+            if ret_ch == "TEACHER_CONFIRM":
+                assert ret_by is not None and 1 <= int(ret_by) <= 58
+            else:
+                assert ret_by is None
+            assert ret_note is not None and len(ret_note) <= 200
+        else:
+            assert ret_by is None and ret_ch is None and ret_note is None
         if lv["activity_id"] == 7 and lv["target_status"] in ("APPROVED", "REPORTED_BACK"):
             act7_approved_leaves.append(lv["student_id"])
 
@@ -2131,14 +2162,15 @@ def generate_sql() -> str:
             "INSERT INTO leave_request (\n"
             "    leave_id, student_id, activity_id, reviewer_teacher_id, leave_no, leave_type,\n"
             "    start_time, end_time, destination, emergency_contact, reason, proof_file_name,\n"
-            "    approval_status, review_comment, reviewed_at, report_back_time, created_at\n"
+            "    approval_status, review_comment, reviewed_at, report_back_time,\n"
+            "    return_confirm_by, return_channel, return_note, created_at\n"
             ")\n"
             f"SELECT {_sql_int(lid)}, s.student_id, {aid_sql}, NULL, {_sql_str(lv['leave_no'])}, {_sql_str(lv['leave_type'])},\n"
             f"       {_sql_str(lv['start_time'])}, {_sql_str(lv['end_time'])}, {_sql_str(lv['destination'])},\n"
             f"       {contact_expr},\n"
             f"       {_sql_str(lv['reason'])},\n"
             f"       {proof_expr},\n"
-            f"       'PENDING', NULL, NULL, NULL, {_sql_str(lv['created_at'])}\n"
+            f"       'PENDING', NULL, NULL, NULL, NULL, NULL, NULL, {_sql_str(lv['created_at'])}\n"
             f"FROM student s WHERE s.student_id = {_sql_int(sid)};"
         )
 
@@ -2170,7 +2202,10 @@ def generate_sql() -> str:
                     f"SET @sim_biz_time = {_sql_str(rb_time)};\n"
                     f"UPDATE leave_request\n"
                     f"   SET approval_status = 'REPORTED_BACK',\n"
-                    f"       report_back_time = {_sql_str(rb_time)}\n"
+                    f"       report_back_time = {_sql_str(rb_time)},\n"
+                    f"       return_confirm_by = {_sql_int(lv.get('return_confirm_by'))},\n"
+                    f"       return_channel = {_sql_str(lv.get('return_channel'))},\n"
+                    f"       return_note = {_sql_str(lv.get('return_note'))}\n"
                     f" WHERE leave_id = {_sql_int(lid)};"
                 )
                 cdc_events.append((rb_time, lid * 10 + 2, stmt_rb))

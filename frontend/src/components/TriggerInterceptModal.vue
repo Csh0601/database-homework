@@ -1,30 +1,21 @@
 <script setup>
-import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref } from 'vue'
 import { ShieldAlert, X } from 'lucide-vue-next'
 import {
   lastTriggerIntercept,
   clearTriggerIntercept,
 } from '../api/client'
+import { useFocusTrap } from '../composables/useFocusTrap'
 
 const intercept = computed(() => lastTriggerIntercept.value)
+const isOpen = computed(() => Boolean(intercept.value))
 const dialogRef = ref(null)
-let previouslyFocusedEl = null
-let isUnmounted = false
 
-watch(
-  intercept,
-  async (val) => {
-    if (val) {
-      previouslyFocusedEl = typeof document !== 'undefined' ? document.activeElement : null
-      await nextTick()
-      if (isUnmounted || !intercept.value) return
-      dialogRef.value?.focus({ preventScroll: true })
-    } else if (previouslyFocusedEl && typeof previouslyFocusedEl.focus === 'function') {
-      previouslyFocusedEl.focus({ preventScroll: true })
-      previouslyFocusedEl = null
-    }
-  },
-)
+useFocusTrap({
+  activeRef: isOpen,
+  containerRef: dialogRef,
+  onEscape: clearTriggerIntercept,
+})
 
 function cleanBusinessMessage(raw) {
   const s = String(raw || '').trim()
@@ -140,22 +131,6 @@ const displayReason = computed(() => {
   const cleaned = cleanBusinessMessage(intercept.value?.message)
   return cleaned || plainSummary.value.explanation
 })
-
-function handleKeydown(e) {
-  if (e.key === 'Escape' && intercept.value) {
-    clearTriggerIntercept()
-  }
-}
-
-onMounted(() => {
-  window.addEventListener('keydown', handleKeydown)
-})
-
-onBeforeUnmount(() => {
-  isUnmounted = true
-  window.removeEventListener('keydown', handleKeydown)
-  previouslyFocusedEl = null
-})
 </script>
 
 <template>
@@ -182,18 +157,18 @@ onBeforeUnmount(() => {
                 <ShieldAlert :size="19" :stroke-width="1.9" aria-hidden="true" />
               </div>
               <div class="intercept-titles">
-                <div class="intercept-eyebrow">
-                  <span class="intercept-badge-tag">数据库内核规则拦截</span>
-                  <span class="intercept-sqlstate-plate">
-                    <span class="intercept-sqlstate-key">SQLSTATE</span>
-                    <span class="intercept-sqlstate-code tabular-nums">{{ intercept.sqlState || '45000' }}</span>
-                  </span>
-                  <span v-if="intercept.timestamp" class="intercept-time tabular-nums">
-                    {{ intercept.timestamp }}
+                <div class="intercept-title-row">
+                  <h2 id="intercept-title" class="intercept-title">{{ plainSummary.headline }}</h2>
+                  <span class="intercept-state-tag tabular-nums">
+                    规则拦截 · {{ intercept.sqlState || '45000' }}
                   </span>
                 </div>
-                <h2 id="intercept-title" class="intercept-title">{{ plainSummary.headline }}</h2>
-                <div class="intercept-sub">本次操作未生效，原有记录保持不变</div>
+                <p class="intercept-sub">
+                  <span>本次操作未生效，原有记录保持不变</span>
+                  <span v-if="intercept.timestamp" class="intercept-time tabular-nums">
+                    · {{ intercept.timestamp }}
+                  </span>
+                </p>
               </div>
             </div>
 
@@ -312,7 +287,7 @@ onBeforeUnmount(() => {
 
 .intercept-head {
   padding: 18px 24px 16px;
-  background: linear-gradient(180deg, #F5F7FA 0%, var(--bg-subtle) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--bg-subtle) 100%);
   border-bottom: 1px solid var(--border-default);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.92),
@@ -345,7 +320,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  margin-top: 2px;
+  margin-top: 1px;
 }
 
 .intercept-titles {
@@ -356,56 +331,12 @@ onBeforeUnmount(() => {
   flex: 1 1 0%;
 }
 
-.intercept-eyebrow {
+.intercept-title-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 7px 8px;
+  gap: 6px 10px;
   min-width: 0;
-}
-
-.intercept-badge-tag {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--accent-ink);
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-}
-
-.intercept-sqlstate-plate {
-  display: inline-flex;
-  align-items: stretch;
-  border: 1px solid var(--border-brand-navy);
-  border-radius: var(--radius-none);
-  background-color: var(--surface-card);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1;
-  letter-spacing: 0.04em;
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.intercept-sqlstate-key {
-  padding: 3px 6px;
-  background-color: var(--tech-blue);
-  color: var(--ink-on-brand);
-  font-weight: 600;
-}
-
-.intercept-sqlstate-code {
-  padding: 3px 7px;
-  background-color: var(--accent-soft);
-  color: var(--accent-ink);
-  font-weight: 700;
-}
-
-.intercept-time {
-  color: var(--ink-muted);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
 }
 
 .intercept-title {
@@ -421,13 +352,42 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
+.intercept-state-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-none);
+  background-color: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .intercept-sub {
+  margin: 0;
   min-width: 0;
-  font-size: 12.5px;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  font-size: 13px;
   color: var(--ink-secondary);
-  line-height: 1.45;
+  line-height: 1.48;
   word-break: break-word;
   overflow-wrap: anywhere;
+}
+
+.intercept-time {
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .intercept-close {
@@ -444,15 +404,15 @@ onBeforeUnmount(() => {
   cursor: pointer;
   flex-shrink: 0;
   transition:
-    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 180ms var(--ease-editorial),
+    border-color 180ms var(--ease-editorial),
+    color 180ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial),
+    transform 120ms var(--ease-editorial);
 }
 
 .intercept-close :deep(svg) {
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 220ms var(--ease-editorial);
 }
 
 .intercept-close:hover {
@@ -511,15 +471,15 @@ onBeforeUnmount(() => {
 }
 
 .reason-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: var(--accent-ink);
 }
 
 .reason-trigger-chip {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.3;
   color: var(--tech-blue);
   background-color: rgba(255, 255, 255, 0.78);
@@ -568,8 +528,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
   user-select: none;
   transition:
-    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    color 160ms var(--ease-editorial),
+    background-color 160ms var(--ease-editorial);
 }
 
 .rule-details-summary:hover {
@@ -679,10 +639,10 @@ onBeforeUnmount(() => {
   justify-content: center;
   cursor: pointer;
   transition:
-    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 180ms var(--ease-editorial),
+    border-color 180ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial),
+    transform 140ms var(--ease-editorial);
 }
 
 .intercept-confirm-btn:hover {
@@ -702,7 +662,7 @@ onBeforeUnmount(() => {
 }
 
 .intercept-modal-enter-active {
-  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 240ms var(--ease-editorial);
 }
 
 .intercept-modal-leave-active {
@@ -712,8 +672,8 @@ onBeforeUnmount(() => {
 .intercept-modal-enter-active .intercept-card {
   will-change: opacity, transform;
   transition:
-    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 220ms var(--ease-editorial),
+    transform 260ms var(--ease-editorial);
 }
 
 .intercept-modal-leave-active .intercept-card {
@@ -749,6 +709,15 @@ onBeforeUnmount(() => {
 
   .intercept-foot {
     padding: 11px 22px;
+  }
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .intercept-close {
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
   }
 }
 

@@ -1,9 +1,8 @@
 <script setup>
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { Search, MapPin, Mail, Phone, Copy, Check, GraduationCap, Compass } from 'lucide-vue-next'
-import { pushToast } from '../../api/client'
+import { ref, computed, watch } from 'vue'
+import { Search, X, MapPin, Mail, Phone, Copy, Check, GraduationCap, Compass } from 'lucide-vue-next'
 import { useCurrentUser } from '../../composables/useCurrentUser'
-import { copyToClipboard } from '../../utils/format'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
 import BaseDrawer from '../ui/BaseDrawer.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import EmptyState from '../ui/EmptyState.vue'
@@ -23,10 +22,13 @@ const { isStudent } = useCurrentUser()
 const searchInputRef = ref(null)
 const searchQuery = ref('')
 const roleFilter = ref('ALL')
-const copiedKey = ref('')
-const copyAnnouncement = ref('')
-let copyResetTimer = null
-let isUnmounted = false
+
+const {
+  copiedKey,
+  announcement: copyAnnouncement,
+  copy: copyText,
+  reset: clearCopyState,
+} = useCopyFeedback({ duration: 1800 })
 
 const teachersList = computed(() => (Array.isArray(props.teachers) ? props.teachers : []))
 
@@ -152,42 +154,23 @@ const filteredTeachers = computed(() => {
   })
 })
 
-function clearCopyState() {
-  if (copyResetTimer) {
-    clearTimeout(copyResetTimer)
-    copyResetTimer = null
-  }
-  copiedKey.value = ''
-  copyAnnouncement.value = ''
-}
-
 async function handleCopy(teacher, kind, rawValue, labelText) {
   const val = String(rawValue || '').trim()
   if (!val) return
-  const ok = await copyToClipboard(val)
-  if (isUnmounted || !props.modelValue) return
-  const key = `${teacher.teacher_id}-${kind}`
-  if (ok) {
-    if (copyResetTimer) clearTimeout(copyResetTimer)
-    copiedKey.value = key
-    copyAnnouncement.value = `已复制 ${teacher.real_name} 的${labelText}`
-    copyResetTimer = setTimeout(() => {
-      copyResetTimer = null
-      copiedKey.value = ''
-      copyAnnouncement.value = ''
-    }, 1800)
-    pushToast({
-      type: 'success',
+  await copyText(val, {
+    key: `${teacher.teacher_id}-${kind}`,
+    announcementText: `已复制 ${teacher.real_name} 的${labelText}`,
+    shouldCommit: () => props.modelValue,
+    successToast: {
       title: `已复制${labelText}`,
       message: `${teacher.real_name}：${val}`,
-    })
-  } else {
-    pushToast({
+    },
+    errorToast: {
       type: 'warning',
       title: '复制失败',
       message: '未能自动复制，请手动选中复制',
-    })
-  }
+    },
+  })
 }
 
 function handleSearchEsc(event) {
@@ -212,11 +195,6 @@ watch(
     if (!open) clearCopyState()
   },
 )
-
-onBeforeUnmount(() => {
-  isUnmounted = true
-  clearCopyState()
-})
 </script>
 
 <template>
@@ -249,11 +227,12 @@ onBeforeUnmount(() => {
           <button
             v-if="searchQuery"
             type="button"
-            class="fd-clear-btn mono-meta"
+            class="ed-search-clear fd-clear-btn"
             aria-label="清空检索关键词"
+            title="清空检索"
             @click="clearSearch"
           >
-            清空
+            <X :size="14" aria-hidden="true" />
           </button>
         </div>
 
@@ -422,23 +401,8 @@ onBeforeUnmount(() => {
 
 .fd-search-wrap { width: 100%; }
 .fd-search-input { width: 100%; height: 36px; padding-left: 32px; background-color: var(--surface-card); }
-.fd-search-input.has-clear { padding-right: 54px; }
+.fd-search-input.has-clear { padding-right: 36px; }
 
-.fd-clear-btn {
-  position: absolute;
-  right: 6px;
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-canvas);
-  color: var(--ink-secondary);
-  font-size: 11px;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms var(--ease-snap), border-color 140ms var(--ease-snap), color 140ms var(--ease-snap);
-}
-.fd-clear-btn:hover { background-color: var(--tech-blue); border-color: var(--tech-blue); color: var(--ink-on-brand); }
 .fd-clear-btn:focus-visible, .fd-pill:focus-visible, .fc-copy-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .fd-filter-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
@@ -505,7 +469,7 @@ onBeforeUnmount(() => {
 .fc-name { margin: 0; font-family: var(--font-display); font-size: 16.5px; font-weight: 700; line-height: 1.25; color: var(--ink-primary); white-space: nowrap; flex-shrink: 0; }
 .fc-title { font-size: 12.5px; color: var(--ink-secondary); min-width: 0; overflow-wrap: anywhere; }
 .fc-role-badge { flex-shrink: 0; }
-.fc-no { font-size: 11px; color: var(--ink-muted); white-space: nowrap; }
+.fc-no { font-size: 11.5px; color: var(--ink-muted); white-space: nowrap; }
 
 .fc-my-mentor-badge {
   display: inline-flex;
@@ -515,7 +479,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--accent);
   background-color: var(--accent);
   color: var(--ink-on-brand);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.35;
   white-space: nowrap;
@@ -576,7 +540,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-default);
   background-color: var(--surface-card);
   color: var(--ink-secondary);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;

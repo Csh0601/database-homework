@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   Check,
   Clock,
@@ -9,11 +9,14 @@ import {
   Copy,
   FileText,
   Receipt,
+  Undo2,
+  RotateCcw,
 } from 'lucide-vue-next'
 import BaseDrawer from '../ui/BaseDrawer.vue'
 import SzuJointBrand from '../ui/SzuJointBrand.vue'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
+import { getCappedStaggerMs } from '../../composables/useMotion'
 import {
-  copyToClipboard,
   formatMoney,
   formatMoneyCompact,
   formatDate,
@@ -31,33 +34,45 @@ const props = defineProps({
   },
   record: { type: Object, default: null },
   account: { type: Object, default: () => ({}) },
+  classInfo: { type: Object, default: () => ({}) },
   isTeacher: { type: Boolean, default: false },
+  isCommittee: { type: Boolean, default: false },
+  myStudentId: { type: [Number, String], default: null },
   busyKey: { type: String, default: '' },
 })
 
-const emit = defineEmits(['update:modelValue', 'close', 'approve-claim', 'reject-claim'])
+const emit = defineEmits([
+  'update:modelValue',
+  'close',
+  'approve-claim',
+  'reject-claim',
+  'withdraw-claim',
+  'resubmit-claim',
+])
 
-const copied = ref(false)
+const { copied, copy: copyCode, reset: resetCopy } = useCopyFeedback({ errorToast: false })
 const stampOpenSeq = ref(0)
-let copyTimer = null
+const confirmWithdraw = ref(false)
 
 watch(
   () => props.modelValue,
   (open) => {
     if (open) stampOpenSeq.value += 1
+    else confirmWithdraw.value = false
   },
 )
 
 watch(
   () => props.record,
   () => {
-    copied.value = false
+    resetCopy()
+    confirmWithdraw.value = false
   },
 )
 
-onBeforeUnmount(() => {
-  if (copyTimer) clearTimeout(copyTimer)
-})
+const resolvedClassDisplay = computed(
+  () => String(props.classInfo?.class_name || '').trim() || SZU_BRAND.classDisplay,
+)
 
 const isClaim = computed(() => props.type === 'claim')
 const claimStatus = computed(() => String(props.record?.audit_status || 'PENDING').toUpperCase())
@@ -168,7 +183,7 @@ const receiptRows = computed(() => {
         strong: true,
       },
       { label: '审核教师', value: auditorName },
-      { label: '所属专户', value: formatFinanceAccountName(props.account?.account_name) },
+      { label: '所属专户', value: formatFinanceAccountName(props.account?.account_name, props.classInfo) },
     ]
     if (rec.claim_reason) rows.push({ label: '用途说明', value: rec.claim_reason, full: true })
     rows.push({
@@ -195,7 +210,7 @@ const receiptRows = computed(() => {
     { label: '商户 / 对手方', value: rec.counterparty || rec.vendor_name || '班级班费共管专户' },
     { label: '数电发票号码', value: rec.invoice_no || (isLedgerIncome.value ? '收款入账凭证' : '—'), mono: Boolean(rec.invoice_no) },
     { label: '交易后账户结余', value: formatMoney(rec.balance_after ?? 0), mono: true, strong: true },
-    { label: '所属专户', value: formatFinanceAccountName(props.account?.account_name) },
+    { label: '所属专户', value: formatFinanceAccountName(props.account?.account_name, props.classInfo) },
     { label: '审核教师与意见', value: auditorText, full: true },
   ]
 })
@@ -257,20 +272,35 @@ const isLedgerLocked = computed(() => !isClaim.value || claimStatus.value === 'A
 const canApproveFromDrawer = computed(
   () => isClaim.value && props.isTeacher && props.record && claimStatus.value === 'PENDING',
 )
+const isMyOwnCommitteeClaim = computed(() => {
+  if (!isClaim.value || !props.isCommittee || props.isTeacher || !props.record) return false
+  const sid = Number(props.myStudentId)
+  return Number.isFinite(sid) && sid > 0 && Number(props.record.applicant_id) === sid
+})
+const canWithdrawFromDrawer = computed(() => isMyOwnCommitteeClaim.value && claimStatus.value === 'PENDING')
+const canResubmitFromDrawer = computed(() => isMyOwnCommitteeClaim.value && claimStatus.value === 'REJECTED')
+const isWithdrawingFromDrawer = computed(
+  () => Boolean(props.record?.claim_id && props.busyKey === `clm_wd_${props.record.claim_id}`),
+)
+
+function handleConfirmDrawerWithdraw() {
+  if (!canWithdrawFromDrawer.value || isWithdrawingFromDrawer.value || !props.record) return
+  confirmWithdraw.value = false
+  emit('withdraw-claim', props.record)
+}
+
+function handleDrawerResubmit() {
+  if (!canResubmitFromDrawer.value || !props.record) return
+  emit('resubmit-claim', props.record)
+}
 
 function closeDrawer() {
   emit('update:modelValue', false)
   emit('close')
 }
 
-async function copyVerificationCode() {
-  const ok = await copyToClipboard(verificationCode.value)
-  if (!ok) return
-  copied.value = true
-  if (copyTimer) clearTimeout(copyTimer)
-  copyTimer = setTimeout(() => {
-    copied.value = false
-  }, 1800)
+function copyVerificationCode() {
+  return copyCode(verificationCode.value)
 }
 </script>
 
@@ -299,7 +329,7 @@ async function copyVerificationCode() {
                 <FileText v-else :size="15" :stroke-width="2" />
               </span>
               <div class="paper-brand-copy">
-                <div class="paper-org">{{ SZU_BRAND.classDisplay }} · 班级班费台账</div>
+                <div class="paper-org">{{ resolvedClassDisplay }} · 班级班费台账</div>
                 <div class="paper-kind mono-meta">{{ isClaim ? '报销申请电子凭证' : '资金收支电子回单' }}</div>
               </div>
             </div>
@@ -357,9 +387,10 @@ async function copyVerificationCode() {
         <ol class="voucher-timeline">
           <li
             v-for="(step, idx) in timelineSteps"
-            :key="step.key"
+            :key="`${stampAnimKey}-${step.key}`"
             class="tl-item"
             :class="`is-${step.state}`"
+            :style="{ '--tl-delay': `${getCappedStaggerMs(idx, 45, 220)}ms` }"
           >
             <div class="tl-rail-col" aria-hidden="true">
               <span class="tl-node">
@@ -424,6 +455,50 @@ async function copyVerificationCode() {
             驳回
           </button>
         </div>
+        <div v-else-if="canWithdrawFromDrawer" class="drawer-teacher-actions">
+          <Transition name="drawer-confirm" mode="out-in">
+            <div v-if="confirmWithdraw" key="drawer-confirm" class="drawer-withdraw-confirm" role="group" aria-label="确认撤回待审报销">
+              <span class="drawer-confirm-text">确认撤回待审报销？</span>
+              <button
+                type="button"
+                class="ed-btn ed-btn--accent ed-btn--sm"
+                :disabled="isWithdrawingFromDrawer"
+                @click="handleConfirmDrawerWithdraw"
+              >
+                {{ isWithdrawingFromDrawer ? '撤回中…' : '确认撤回' }}
+              </button>
+              <button
+                type="button"
+                class="ed-btn ed-btn--outline ed-btn--sm"
+                :disabled="isWithdrawingFromDrawer"
+                @click="confirmWithdraw = false"
+              >
+                取消
+              </button>
+            </div>
+            <button
+              v-else
+              key="drawer-trigger"
+              type="button"
+              class="ed-btn ed-btn--outline ed-btn--sm"
+              :disabled="isWithdrawingFromDrawer"
+              @click="confirmWithdraw = true"
+            >
+              <Undo2 :size="14" aria-hidden="true" />
+              <span>撤回申请</span>
+            </button>
+          </Transition>
+        </div>
+        <div v-else-if="canResubmitFromDrawer" class="drawer-teacher-actions">
+          <button
+            type="button"
+            class="ed-btn ed-btn--accent ed-btn--sm"
+            @click="handleDrawerResubmit"
+          >
+            <RotateCcw :size="14" aria-hidden="true" />
+            <span>基于原单重提</span>
+          </button>
+        </div>
         <button type="button" class="ed-btn ed-btn--outline ed-btn--sm drawer-close-btn" @click="closeDrawer">
           关闭凭证
         </button>
@@ -441,7 +516,7 @@ async function copyVerificationCode() {
 .paper-voucher {
   position: relative;
   overflow: hidden;
-  background: linear-gradient(180deg, #FBFCFD 0%, var(--bg-canvas) 48%, #F1F3F6 100%);
+  background: linear-gradient(180deg, #FEFDFB 0%, #FAF8F3 48%, #F3EFE6 100%);
   border: 1px solid var(--tech-blue);
   border-top: 2px solid var(--accent);
   box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
@@ -451,36 +526,49 @@ async function copyVerificationCode() {
   position: absolute;
   left: 0;
   right: 0;
-  top: 44%;
-  height: 18px;
+  top: 43%;
+  height: 22px;
   pointer-events: none;
   z-index: 0;
   background: linear-gradient(
     180deg,
     transparent 0%,
-    rgba(20, 28, 38, 0.035) 46%,
-    rgba(255, 255, 255, 0.62) 52%,
+    rgba(20, 28, 38, 0.045) 45%,
+    rgba(20, 28, 38, 0.018) 49%,
+    rgba(255, 255, 255, 0.78) 53%,
     transparent 100%
   );
 }
+.paper-voucher::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.026;
+  background-image: var(--paper-grain-svg);
+  background-size: var(--paper-grain-size);
+}
 .paper-perforation {
-  height: 7px;
+  position: relative;
+  z-index: 1;
+  height: 8px;
   width: 100%;
-  background-size: 14px 7px;
+  background-size: 12px 8px;
   background-repeat: repeat-x;
-  opacity: 0.12;
+  opacity: 0.16;
 }
 .paper-perforation--top {
-  border-top: 1px solid rgba(24, 47, 83, 0.24);
+  border-top: 1px solid rgba(24, 47, 83, 0.28);
   background-image:
-    linear-gradient(135deg, #182F53 25%, transparent 25%),
-    linear-gradient(225deg, #182F53 25%, transparent 25%);
+    linear-gradient(135deg, #182F53 26%, transparent 26%),
+    linear-gradient(225deg, #182F53 26%, transparent 26%);
 }
 .paper-perforation--bottom {
-  border-bottom: 1px solid rgba(24, 47, 83, 0.24);
+  border-bottom: 1px solid rgba(24, 47, 83, 0.28);
   background-image:
-    linear-gradient(45deg, #182F53 25%, transparent 25%),
-    linear-gradient(315deg, #182F53 25%, transparent 25%);
+    linear-gradient(45deg, #182F53 26%, transparent 26%),
+    linear-gradient(315deg, #182F53 26%, transparent 26%);
 }
 .paper-inner {
   position: relative;
@@ -500,7 +588,7 @@ async function copyVerificationCode() {
   gap: 8px 12px;
 }
 .paper-voucher-code {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.05em;
   color: var(--tech-blue);
@@ -546,18 +634,28 @@ async function copyVerificationCode() {
   word-break: break-word;
 }
 .paper-kind {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   margin-top: 2px;
 }
 @keyframes voucherStampDrop {
   from {
-    transform: scale(1.24) rotate(-14deg);
+    transform: translate3d(4px, -6px, 0) scale(1.18) rotate(-11deg);
     opacity: 0;
   }
   to {
-    transform: scale(1) rotate(-8deg);
+    transform: translate3d(0, 0, 0) scale(1) rotate(-8deg);
     opacity: 1;
+  }
+}
+@keyframes voucherTlStepIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
 }
 .voucher-stamp {
@@ -573,12 +671,12 @@ async function copyVerificationCode() {
   border: 2px solid currentColor;
   outline: 1px solid currentColor;
   outline-offset: -4px;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.36), 0 1px 3px rgba(20, 28, 38, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.44), 0 2px 6px -2px rgba(20, 28, 38, 0.14);
   white-space: nowrap;
   flex-shrink: 0;
   transform: rotate(-8deg);
   transform-origin: center center;
-  animation: voucherStampDrop 320ms var(--ease-editorial) 110ms both;
+  animation: voucherStampDrop 280ms var(--ease-out-expo) 90ms both;
 }
 .voucher-stamp.is-jade { color: var(--jade); background-color: var(--jade-soft); }
 .voucher-stamp.is-brass { color: var(--brass); background-color: var(--brass-soft); }
@@ -589,16 +687,16 @@ async function copyVerificationCode() {
   padding: 13px 15px 12px;
   background-color: var(--surface-card);
   border: 1px solid var(--border-brand-navy);
-  border-left: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
   box-shadow: var(--shadow-inset-top), var(--shadow-xs);
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
 }
-.paper-amount-band.is-jade { border-left-color: var(--jade); }
-.paper-amount-band.is-accent { border-left-color: var(--accent); }
-.paper-amount-band.is-brass { border-left-color: var(--brass); }
+.paper-amount-band.is-jade { border-color: var(--jade-border); border-top-color: var(--jade); background-color: var(--jade-soft); }
+.paper-amount-band.is-accent { border-color: var(--accent-border); border-top-color: var(--accent); background-color: var(--accent-soft); }
+.paper-amount-band.is-brass { border-color: var(--brass-border); border-top-color: var(--brass); background-color: var(--brass-soft); }
 .paper-amount-meta {
   display: flex;
   align-items: center;
@@ -613,7 +711,7 @@ async function copyVerificationCode() {
   white-space: nowrap;
 }
 .paper-amount-dir {
-  font-size: 10.5px;
+  font-size: 11.5px;
   letter-spacing: 0.06em;
   color: var(--ink-muted);
   white-space: nowrap;
@@ -640,7 +738,7 @@ async function copyVerificationCode() {
   padding: 8px 10px;
   background-color: var(--accent-soft);
   border: 1px solid var(--accent-border);
-  border-left: 3px solid var(--accent);
+  border-top: 2px solid var(--accent);
   color: var(--accent);
   font-size: 12px;
   font-weight: 500;
@@ -655,27 +753,28 @@ async function copyVerificationCode() {
 .paper-divider {
   position: relative;
   height: 1px;
-  margin: 2px 0;
-  border-top: 1px dashed rgba(24, 47, 83, 0.26);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.88);
+  margin: 3px 0;
+  border-top: 1px dashed rgba(24, 47, 83, 0.32);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.92);
 }
 .paper-divider::before,
 .paper-divider::after {
   content: '';
   position: absolute;
-  top: -6px;
-  width: 7px;
-  height: 11px;
-  background-color: var(--surface-card);
+  top: -7px;
+  width: 9px;
+  height: 13px;
+  background-color: var(--surface-elevated);
   border: 1px solid var(--tech-blue);
+  box-shadow: inset 0 1px 2px rgba(20, 28, 38, 0.08);
   pointer-events: none;
 }
 .paper-divider::before {
-  left: -22px;
+  left: -23px;
   border-left: none;
 }
 .paper-divider::after {
-  right: -22px;
+  right: -23px;
   border-right: none;
 }
 .paper-kv-grid {
@@ -702,7 +801,7 @@ async function copyVerificationCode() {
   border-top: 1px solid var(--border-subtle);
 }
 .paper-kv-label {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
 }
 .paper-kv-val {
@@ -746,7 +845,7 @@ async function copyVerificationCode() {
   color: var(--ink-primary);
 }
 .section-meta {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -762,6 +861,7 @@ async function copyVerificationCode() {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr);
   column-gap: 12px;
+  animation: voucherTlStepIn 240ms var(--ease-out-expo) var(--tl-delay, 0ms) both;
 }
 .tl-rail-col {
   display: flex;
@@ -799,8 +899,8 @@ async function copyVerificationCode() {
 .tl-item.is-done .tl-node {
   background-color: var(--jade);
   border-color: var(--jade);
-  color: #FFFFFF;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 0 0 3px rgba(31, 106, 88, 0.12);
+  color: var(--ink-on-brand);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), var(--shadow-xs);
 }
 .tl-item.is-done .tl-line {
   background: linear-gradient(180deg, var(--jade) 0%, rgba(31, 106, 88, 0.45) 100%);
@@ -809,7 +909,7 @@ async function copyVerificationCode() {
   background-color: var(--tech-blue-soft);
   border-color: var(--tech-blue);
   color: var(--tech-blue);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 0 0 3px rgba(24, 47, 83, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), var(--shadow-xs);
 }
 .tl-item.is-active .tl-line {
   background: linear-gradient(180deg, rgba(24, 47, 83, 0.4) 0%, rgba(24, 47, 83, 0.14) 100%);
@@ -817,8 +917,8 @@ async function copyVerificationCode() {
 .tl-item.is-warn .tl-node {
   background-color: var(--brass);
   border-color: var(--brass);
-  color: #FFFFFF;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 0 0 3px rgba(138, 106, 47, 0.16);
+  color: var(--ink-on-brand);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), var(--shadow-xs);
 }
 .tl-item.is-warn .tl-line {
   background-color: rgba(138, 106, 47, 0.34);
@@ -826,8 +926,8 @@ async function copyVerificationCode() {
 .tl-item.is-rejected .tl-node {
   background-color: var(--accent);
   border-color: var(--accent);
-  color: #FFFFFF;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 3px rgba(122, 12, 53, 0.14);
+  color: var(--ink-on-brand);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), var(--shadow-xs);
 }
 .tl-item.is-rejected .tl-line {
   background-color: rgba(122, 12, 53, 0.32);
@@ -858,7 +958,7 @@ async function copyVerificationCode() {
 .tl-item.is-rejected .tl-title { color: var(--accent); }
 .tl-item.is-active .tl-title { color: var(--tech-blue); }
 .tl-step-tag {
-  font-size: 10.5px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -893,7 +993,7 @@ async function copyVerificationCode() {
   min-width: 0;
 }
 .verify-label {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--stage-muted);
 }
 .verify-code {
@@ -957,6 +1057,37 @@ async function copyVerificationCode() {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.drawer-withdraw-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 10px;
+  background: linear-gradient(180deg, #FDF8FA 0%, var(--accent-soft) 100%);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
+}
+.drawer-confirm-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.drawer-confirm-enter-active {
+  transition: opacity 180ms var(--ease-out-expo), transform 200ms var(--ease-out-expo);
+}
+.drawer-confirm-leave-active {
+  transition: opacity 120ms var(--ease-in-fast), transform 120ms var(--ease-in-fast);
+}
+.drawer-confirm-enter-from {
+  opacity: 0;
+  transform: translate3d(6px, 0, 0);
+}
+.drawer-confirm-leave-to {
+  opacity: 0;
+  transform: translate3d(-4px, 0, 0);
 }
 .drawer-close-btn {
   margin-left: auto;
@@ -966,29 +1097,43 @@ async function copyVerificationCode() {
   .paper-head { flex-direction: column; align-items: flex-start; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .voucher-stamp {
+  .voucher-stamp,
+  .tl-item {
     animation: none;
-    transform: rotate(-8deg);
     opacity: 1;
   }
+  .voucher-stamp {
+    transform: rotate(-8deg);
+  }
+  .tl-item {
+    transform: none;
+  }
   .tl-node,
-  .verify-copy-btn {
+  .verify-copy-btn,
+  .drawer-confirm-enter-active,
+  .drawer-confirm-leave-active {
     transition: none;
   }
-  .tl-item:hover .tl-node {
+  .tl-item:hover .tl-node,
+  .drawer-confirm-enter-from,
+  .drawer-confirm-leave-to {
     transform: none;
   }
 }
 @media print {
   .voucher-stack { -webkit-print-color-adjust: exact; print-color-adjust: exact; color: #141C26; }
   .verify-copy-btn, .drawer-footer-bar, .drawer-teacher-actions, .drawer-close-btn { display: none !important; }
-  .voucher-stamp {
+  .voucher-stamp,
+  .tl-item {
     animation: none !important;
-    transform: rotate(-8deg);
     opacity: 1;
+  }
+  .voucher-stamp {
+    transform: rotate(-8deg);
     box-shadow: none;
   }
   .paper-voucher::before,
+  .paper-voucher::after,
   .paper-divider::before,
   .paper-divider::after {
     display: none;
@@ -1004,9 +1149,9 @@ async function copyVerificationCode() {
     print-color-adjust: exact;
   }
   .paper-voucher { border-top: 2px solid #7A0C35; }
-  .verify-card { border-left: 3px solid #7A0C35; }
+  .verify-card { border-top: 2px solid #7A0C35; }
   .paper-perforation { opacity: 0.28; }
-  .paper-icon { background-color: #EFF1F4; color: #182F53; border: 1px solid #182F53; }
+  .paper-icon { background-color: #F5F4F0; color: #182F53; border: 1px solid #182F53; }
   .paper-org, .paper-kv-val, .tl-section-title, .tl-title { color: #141C26; }
   .paper-kind, .paper-amount-label, .paper-kv-label, .section-meta, .tl-note, .tl-step-tag, .verify-label { color: #425063; }
   .paper-amount-band, .paper-kv-grid { background-color: #FFFFFF; border-color: rgba(24, 47, 83, 0.25); box-shadow: none; }

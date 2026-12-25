@@ -209,7 +209,7 @@ const chartOption = computed(() => {
         type: 'shadow',
         shadowStyle: { color: 'rgba(24, 47, 83, 0.055)' },
       },
-      backgroundColor: 'rgba(255, 255, 255, 0.92)',
+      backgroundColor: 'rgba(253, 252, 250, 0.94)',
       borderColor: 'rgba(24, 47, 83, 0.16)',
       borderWidth: 1,
       padding: [11, 14],
@@ -237,7 +237,7 @@ const chartOption = computed(() => {
         return (
           `<div style="display:flex;align-items:baseline;justify-content:space-between;gap:14px;padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid rgba(20,28,38,0.09);white-space:nowrap">` +
           `<span style="font-family:'JetBrains Mono',Consolas,monospace;font-weight:700;font-size:12.5px;color:${SZU_PALETTE.inkPrimary};letter-spacing:0.02em">${esc(row.month)}</span>` +
-          `<span style="font-size:11px;color:${SZU_PALETTE.inkMuted}">月度流水</span>` +
+          `<span style="font-size:11.5px;color:${SZU_PALETTE.inkMuted}">月度流水</span>` +
           `</div>` +
           `<div style="display:flex;flex-direction:column;gap:4px;line-height:1.5">` +
           `<div style="${rowStyle}"><span style="${labelStyle}">${dot(SZU_PALETTE.aiCyan)}月度入账</span><span style="${valBase};color:${SZU_PALETTE.aiCyan}">${formatMoney(row.income)}</span></div>` +
@@ -255,7 +255,7 @@ const chartOption = computed(() => {
       axisTick: { show: true, alignWithLabel: true, length: 4, lineStyle: { color: 'rgba(24, 47, 83, 0.28)' } },
       axisLabel: {
         color: SZU_PALETTE.inkSecondary,
-        fontSize: narrow ? 10 : dense ? 10.5 : 11.5,
+        fontSize: 11.5,
         fontFamily: "'JetBrains Mono', monospace",
         margin: narrow ? 8 : 10,
         interval:
@@ -275,7 +275,7 @@ const chartOption = computed(() => {
       splitLine: { lineStyle: { color: 'rgba(24, 47, 83, 0.09)', type: 'dashed' } },
       axisLabel: {
         color: SZU_PALETTE.inkMuted,
-        fontSize: narrow ? 10.5 : 11.5,
+        fontSize: 11.5,
         fontFamily: "'JetBrains Mono', monospace",
         margin: narrow ? 8 : 10,
         hideOverlap: true,
@@ -503,6 +503,7 @@ const chartOption = computed(() => {
 
 <style scoped>
 .cashflow-panel {
+  background-color: var(--surface-card);
   border: 1px solid var(--hairline-strong);
   border-top: 2px solid var(--tech-blue);
   padding: 18px 22px 16px;

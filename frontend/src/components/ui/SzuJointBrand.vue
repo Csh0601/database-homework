@@ -20,7 +20,7 @@ const szuSrc = computed(() => {
   return isOnDark.value ? LOGO_PATHS.szuEmblemWhite : LOGO_PATHS.szuEmblem
 })
 
-const aiSrc = computed(() => '/branding/szu-ai-logo.png')
+const aiSrc = computed(() => LOGO_PATHS.aiEmblem)
 const bdscSrc = computed(() => LOGO_PATHS.bdscEmblem)
 
 const mainTitleText = computed(() => {
@@ -92,12 +92,12 @@ const subTitleText = computed(() => props.subtitle || SZU_BRAND.lab)
 .crest-trio {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--crest-gap, 8px);
   flex-shrink: 0;
 }
 
 .is-xl .crest-trio {
-  gap: 10px;
+  gap: var(--crest-gap, 10px);
 }
 
 .crest-slot {
@@ -119,32 +119,32 @@ const subTitleText = computed(() => props.subtitle || SZU_BRAND.lab)
 .crest-img {
   display: block;
   width: auto;
-  height: 34px;
+  height: var(--crest-h, 34px);
   object-fit: contain;
 }
 
 .crest-img.is-round-emblem {
-  width: 34px;
-  height: 34px;
+  width: var(--crest-h, 34px);
+  height: var(--crest-h, 34px);
   border-radius: 50%;
 }
 
-.is-sm .crest-img { height: 28px; }
-.is-sm .crest-img.is-round-emblem { width: 28px; height: 28px; }
-.is-sm .crest-slot.is-wordmark .crest-img { height: 30px; }
+.is-sm .crest-img { height: var(--crest-h, 28px); }
+.is-sm .crest-img.is-round-emblem { width: var(--crest-h, 28px); height: var(--crest-h, 28px); }
+.is-sm .crest-slot.is-wordmark .crest-img { height: var(--crest-word-h, 30px); }
 
-.is-md .crest-img { height: 36px; }
-.is-md .crest-img.is-round-emblem { width: 36px; height: 36px; }
-.is-md .crest-slot.is-wordmark .crest-img { height: 38px; }
+.is-md .crest-img { height: var(--crest-h, 36px); }
+.is-md .crest-img.is-round-emblem { width: var(--crest-h, 36px); height: var(--crest-h, 36px); }
+.is-md .crest-slot.is-wordmark .crest-img { height: var(--crest-word-h, 38px); }
 
-.is-lg .crest-img { height: 40px; }
-.is-lg .crest-img.is-round-emblem { width: 40px; height: 40px; }
-.is-lg .crest-slot.is-wordmark .crest-img { height: 42px; }
+.is-lg .crest-img { height: var(--crest-h, 40px); }
+.is-lg .crest-img.is-round-emblem { width: var(--crest-h, 40px); height: var(--crest-h, 40px); }
+.is-lg .crest-slot.is-wordmark .crest-img { height: var(--crest-word-h, 42px); }
 
 .is-xl { gap: 12px; }
-.is-xl .crest-img { height: 44px; }
-.is-xl .crest-img.is-round-emblem { width: 44px; height: 44px; }
-.is-xl .crest-slot.is-wordmark .crest-img { height: 45px; }
+.is-xl .crest-img { height: var(--crest-h, 44px); }
+.is-xl .crest-img.is-round-emblem { width: var(--crest-h, 44px); height: var(--crest-h, 44px); }
+.is-xl .crest-slot.is-wordmark .crest-img { height: var(--crest-word-h, 45px); }
 
 .is-on-dark .crest-slot.is-ai,
 .is-on-dark .crest-slot.is-bdsc {
@@ -152,19 +152,15 @@ const subTitleText = computed(() => props.subtitle || SZU_BRAND.lab)
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.34);
 }
 
-.is-on-dark .crest-slot.is-bdsc .crest-img {
-  filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.28));
-}
-
 .crest-sep {
   width: 1px;
-  height: 22px;
+  height: var(--crest-sep-h, 22px);
   background-color: var(--tech-blue-border);
   flex-shrink: 0;
 }
 
 .is-xl .crest-sep {
-  height: 28px;
+  height: var(--crest-sep-h, 28px);
   margin: 0 1px;
 }
 
@@ -205,7 +201,7 @@ const subTitleText = computed(() => props.subtitle || SZU_BRAND.lab)
 }
 
 .is-sm .brand-line-main { font-size: 13px; }
-.is-sm .brand-line-sub { font-size: 11px; }
+.is-sm .brand-line-sub { font-size: 11.5px; }
 
 .is-lg .brand-line-main,
 .is-xl .brand-line-main {

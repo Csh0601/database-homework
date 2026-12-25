@@ -26,22 +26,68 @@ const createSubmitted = ref(false)
 const touchedCreate = ref({})
 const sessionSubmitted = ref(false)
 const touchedSession = ref({})
+const createInitialSnapshot = ref('')
+const sessionInitialSnapshot = ref('')
+
+const formModel = computed(() => props.createForm || props.publishForm || {})
+
+function snapshotActivityForm(f) {
+  if (!f) return ''
+  return JSON.stringify({
+    title: String(f.title ?? '').trim(),
+    subtitle: String(f.subtitle ?? '').trim(),
+    category_id: f.category_id ?? '',
+    budget_id: f.budget_id ?? '',
+    location: String(f.location ?? '').trim(),
+    start_time: String(f.start_time ?? '').trim(),
+    end_time: String(f.end_time ?? '').trim(),
+    reg_deadline: String(f.reg_deadline ?? '').trim(),
+    max_participants: f.max_participants ?? '',
+    reward_points: f.reward_points ?? '',
+    is_mandatory: Boolean(f.is_mandatory),
+    description: String(f.description ?? '').trim(),
+  })
+}
+
+function snapshotSessionForm(f) {
+  if (!f) return ''
+  return JSON.stringify({
+    session_title: String(f.session_title ?? '').trim(),
+    checkin_code: String(f.checkin_code ?? '').trim(),
+    duration_minutes: f.duration_minutes ?? '',
+    checkin_method: String(f.checkin_method ?? 'CODE'),
+  })
+}
 
 watch(
-  () => props.showCreate,
-  () => {
+  () => [props.showCreate, props.editingActivity?.activity_id],
+  ([open]) => {
     createSubmitted.value = false
     touchedCreate.value = {}
+    createInitialSnapshot.value = open ? snapshotActivityForm(formModel.value) : ''
   },
+  { immediate: true },
 )
 
 watch(
-  () => props.showSession,
-  () => {
+  () => [props.showSession, props.sessionTarget?.activity_id],
+  ([open]) => {
     sessionSubmitted.value = false
     touchedSession.value = {}
+    sessionInitialSnapshot.value = open ? snapshotSessionForm(props.sessionForm) : ''
   },
+  { immediate: true },
 )
+
+const isCreateDirty = computed(() => {
+  if (!props.showCreate || props.creating || !createInitialSnapshot.value) return false
+  return snapshotActivityForm(formModel.value) !== createInitialSnapshot.value
+})
+
+const isSessionDirty = computed(() => {
+  if (!props.showSession || props.creatingSession || !sessionInitialSnapshot.value) return false
+  return snapshotSessionForm(props.sessionForm) !== sessionInitialSnapshot.value
+})
 
 function touchCreate(field) {
   touchedCreate.value = { ...touchedCreate.value, [field]: true }
@@ -50,8 +96,6 @@ function touchCreate(field) {
 function touchSession(field) {
   touchedSession.value = { ...touchedSession.value, [field]: true }
 }
-
-const formModel = computed(() => props.createForm || props.publishForm || {})
 
 const isEditMode = computed(() =>
   Boolean(
@@ -307,6 +351,8 @@ function handleSubmitSession() {
     :subtitle="modalSubtitle"
     max-width="640px"
     :close-on-overlay="!creating"
+    :dirty="isCreateDirty"
+    :discard-message="isEditMode ? '活动修改尚未保存，关闭后修改内容将丢失，确认放弃吗？' : '当前活动草稿尚未发布，关闭后填写内容将丢失，确认放弃吗？'"
     @close="closeCreateModal"
   >
     <form id="act-create-form" class="modal-form act-modal-scope" novalidate @submit.prevent="handleSubmitActivity">
@@ -552,6 +598,8 @@ function handleSubmitSession() {
     subtitle="开启限时现场口令自助签到通道"
     max-width="480px"
     :close-on-overlay="!creatingSession"
+    :dirty="isSessionDirty"
+    discard-message="签到场次配置尚未开启，关闭后修改内容将丢失，确认放弃吗？"
     @close="closeSessionModal"
   >
     <form id="act-session-form" class="modal-form act-modal-scope" novalidate @submit.prevent="handleSubmitSession">

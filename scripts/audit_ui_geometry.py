@@ -549,7 +549,7 @@ GEOMETRY_AUDIT_JS = r"""
     '.spotlight-title-btn', '.hero-title-btn', '.race-row', '.brand-anchor',
     '.act-card', '.candidate-card', '.wb-approval-card', '.wb-action-card',
     '.wb-quick-card', '.wb-row-btn', '.wb-list-item', '.wb-row-item',
-    '.poll-card', '.record-row', '.hero-primary-cta',
+    '.poll-card', '.record-row', '.hero-primary-cta', '.counter-cell',
     '[role="option"]', '[id^="cmd-opt-"]', '.cmd-item', '.cmd-option',
   ].join(', ');
 
@@ -1258,19 +1258,87 @@ class UIGeometryAuditor:
             page.keyboard.press("Escape")
             page.wait_for_timeout(250)
 
+    def _audit_conch_20_chambers(
+        self, page: Page, vp: str, role_key: str, role_label: str
+    ) -> None:
+        """Verify all 20 conch spiral chambers are filled with unique real campus photos (no empty placeholders)."""
+        try:
+            res = page.evaluate(
+                """() => {
+                  const pieces = Array.from(document.querySelectorAll('.conch-svg .conch-chamber-piece'));
+                  const emptyInner = document.querySelectorAll('.conch-svg .conch-inner-chamber').length;
+                  const hrefs = [];
+                  for (const p of pieces) {
+                    const img = p.querySelector('image.chamber-photo-img');
+                    const href = img ? (img.getAttribute('href') || img.getAttribute('xlink:href') || '') : '';
+                    if (href) hrefs.push(href);
+                  }
+                  return {
+                    chamberCount: pieces.length,
+                    emptyInnerCount: emptyInner,
+                    uniquePhotoCount: new Set(hrefs).size,
+                  };
+                }"""
+            )
+        except Exception:
+            return
+
+        if res.get("chamberCount", 0) != 20 or res.get("uniquePhotoCount", 0) != 20 or res.get("emptyInnerCount", 0) > 0:
+            self.findings.append(
+                AuditFinding(
+                    viewport=vp,
+                    role_key=role_key,
+                    role_label=role_label,
+                    module_key="welcome",
+                    page_state="欢迎封面 · 20 腔黄金海螺满格核验",
+                    category="broken_image",
+                    severity="P0",
+                    selector="svg.conch-svg .conch-chamber-piece",
+                    text="海螺腔室未满足 20 腔全满格实景图要求",
+                    detail=(
+                        f"实测腔室数={res.get('chamberCount')}（预期 20），"
+                        f"去重实景图数={res.get('uniquePhotoCount')}（预期 20），"
+                        f"空白占位金块数={res.get('emptyInnerCount')}（预期 0）"
+                    ),
+                    component_file="frontend/src/components/welcome/ConchSpiralGallery.vue",
+                    metrics=res,
+                )
+            )
+
     def _audit_lightbox_all_slides(
         self, page: Page, vp: str, role_key: str, role_label: str
     ) -> None:
-        """Sweep all conch lightbox slides to guard against img.lightbox-main-img overlapping nav buttons."""
+        """Sweep all 20 conch lightbox slides to guard against nav overlap, viewport overflow, or broken images."""
         thumbs = page.locator(".lightbox-filmstrip .lightbox-thumb-btn")
         total = thumbs.count()
         if total == 0:
             return
 
+        if total != 20:
+            self.findings.append(
+                AuditFinding(
+                    viewport=vp,
+                    role_key=role_key,
+                    role_label=role_label,
+                    module_key="welcome_lightbox",
+                    page_state="欢迎封面 · 海螺放大灯箱（20 图胶片条计数校验）",
+                    category="broken_image",
+                    severity="P0",
+                    selector=".lightbox-filmstrip .lightbox-thumb-btn",
+                    text=f"灯箱缩略图胶片条数量异常（{total} != 20）",
+                    detail=f"预期展示全部 20 张深大实景缩略图，实测仅渲染 {total} 张",
+                    component_file="frontend/src/components/welcome/ConchSpiralGallery.vue",
+                    metrics={"total": total},
+                )
+            )
+
         check_js = r"""
         () => {
           const stage = document.querySelector('.lightbox-stage');
-          if (!stage) return [];
+          if (!stage) return { overlaps: [], overflows: [], broken: [] };
+          const winW = window.innerWidth;
+          const winH = window.innerHeight;
+          const stageRect = stage.getBoundingClientRect();
           const imgs = Array.from(stage.querySelectorAll('img.lightbox-main-img')).filter(img => {
             if (img.classList.contains('lightbox-photo-leave-active')) return false;
             const cs = window.getComputedStyle(img);
@@ -1283,9 +1351,30 @@ class UIGeometryAuditor:
             return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.position !== 'absolute';
           });
           const overlaps = [];
+          const overflows = [];
+          const broken = [];
+          if (imgs.length === 0) {
+            broken.push({ alt: 'missing-main-img', src: '', naturalWidth: 0 });
+          }
           for (const img of imgs) {
             const ir = img.getBoundingClientRect();
             const alt = img.getAttribute('alt') || img.getAttribute('src') || 'lightbox-main-img';
+            const src = img.getAttribute('src') || '';
+            if (!img.complete || img.naturalWidth <= 0) {
+              broken.push({ alt, src, naturalWidth: img.naturalWidth || 0 });
+            }
+            if (ir.left < -1 || ir.right > winW + 1 || ir.top < -1 || ir.bottom > winH + 1 ||
+                ir.left < stageRect.left - 2 || ir.right > stageRect.right + 2) {
+              overflows.push({
+                alt,
+                imgLeft: Math.round(ir.left),
+                imgRight: Math.round(ir.right),
+                imgTop: Math.round(ir.top),
+                imgBottom: Math.round(ir.bottom),
+                winW,
+                winH,
+              });
+            }
             for (const btn of navBtns) {
               const br = btn.getBoundingClientRect();
               const ow = Math.min(ir.right, br.right) - Math.max(ir.left, br.left);
@@ -1306,36 +1395,82 @@ class UIGeometryAuditor:
               }
             }
           }
-          return overlaps;
+          return { overlaps, overflows, broken };
         }
         """
 
         for idx in range(total):
             thumb = thumbs.nth(idx)
+            try:
+                thumb.scroll_into_view_if_needed(timeout=3000)
+            except Exception:
+                pass
             if not thumb.is_visible():
                 continue
-            # Skip already-active initial slide (already audited by full GEOMETRY_AUDIT_JS)
-            if thumb.get_attribute("aria-current") == "true":
-                continue
+
+            if thumb.get_attribute("aria-current") != "true":
+                try:
+                    thumb.click(timeout=3000)
+                except Exception:
+                    page.wait_for_timeout(180)
+
             try:
-                thumb.click(timeout=3000)
                 page.wait_for_function(
                     """() => {
                         const leaving = document.querySelectorAll('.lightbox-stage img.lightbox-main-img.lightbox-photo-leave-active');
                         const active = document.querySelector('.lightbox-stage img.lightbox-main-img:not(.lightbox-photo-leave-active)');
                         return leaving.length === 0 && Boolean(active && active.complete && active.naturalWidth > 0);
                     }""",
-                    timeout=2500,
+                    timeout=3000,
                 )
             except Exception:
-                page.wait_for_timeout(220)
+                page.wait_for_timeout(240)
 
             try:
-                overlaps = page.evaluate(check_js)
+                check_res = page.evaluate(check_js)
             except Exception:
-                overlaps = []
+                check_res = {"overlaps": [], "overflows": [], "broken": []}
 
-            for ov in overlaps:
+            for brk in check_res.get("broken", []):
+                self.findings.append(
+                    AuditFinding(
+                        viewport=vp,
+                        role_key=role_key,
+                        role_label=role_label,
+                        module_key="welcome_lightbox",
+                        page_state=f"欢迎封面 · 海螺放大灯箱（第 {idx + 1:02d}/{total} 张）",
+                        category="broken_image",
+                        severity="P0",
+                        selector="img.lightbox-main-img",
+                        text=f"灯箱第 {idx + 1:02d}/{total} 张「{brk['alt'][:28]}」加载失败",
+                        detail=f"src={brk['src']} naturalWidth={brk['naturalWidth']}，图片未成功加载",
+                        component_file="frontend/src/components/welcome/ConchSpiralGallery.vue",
+                        metrics={"slideIndex": idx + 1, "src": brk["src"]},
+                    )
+                )
+
+            for ovf in check_res.get("overflows", []):
+                self.findings.append(
+                    AuditFinding(
+                        viewport=vp,
+                        role_key=role_key,
+                        role_label=role_label,
+                        module_key="welcome_lightbox",
+                        page_state=f"欢迎封面 · 海螺放大灯箱（第 {idx + 1:02d}/{total} 张）",
+                        category="page_horizontal_overflow",
+                        severity="P0",
+                        selector="img.lightbox-main-img",
+                        text=f"灯箱第 {idx + 1:02d}/{total} 张「{ovf['alt'][:28]}」超出可视边界",
+                        detail=(
+                            f"img bounds=[{ovf['imgLeft']},{ovf['imgTop']}..{ovf['imgRight']},{ovf['imgBottom']}] "
+                            f"超出视口 {ovf['winW']}x{ovf['winH']} 或 .lightbox-stage"
+                        ),
+                        component_file="frontend/src/components/welcome/ConchSpiralGallery.vue",
+                        metrics={"slideIndex": idx + 1, **ovf},
+                    )
+                )
+
+            for ov in check_res.get("overlaps", []):
                 btn_role = "上一张(is-prev)" if ov["mod"] == "is-prev" else "下一张(is-next)"
                 self.findings.append(
                     AuditFinding(
@@ -1343,13 +1478,13 @@ class UIGeometryAuditor:
                         role_key=role_key,
                         role_label=role_label,
                         module_key="welcome_lightbox",
-                        page_state=f"欢迎封面 · 海螺放大灯箱（第 {idx + 1:02d}/12 张）",
+                        page_state=f"欢迎封面 · 海螺放大灯箱（第 {idx + 1:02d}/{total} 张）",
                         category="lightbox_nav_overlap",
                         severity="P0",
                         selector=f"img.lightbox-main-img <-> button.lightbox-nav-btn.{ov['mod']}",
-                        text=f"灯箱第 {idx + 1:02d} 张「{ov['alt'][:28]}」遮挡{btn_role}按钮",
+                        text=f"灯箱第 {idx + 1:02d}/{total} 张「{ov['alt'][:28]}」遮挡{btn_role}按钮",
                         detail=(
-                            f".lightbox-stage 第 {idx + 1:02d}/12 张 img.lightbox-main-img "
+                            f".lightbox-stage 第 {idx + 1:02d}/{total} 张 img.lightbox-main-img "
                             f"(left={ov['imgLeft']}, right={ov['imgRight']}, width={ov['imgWidth']}px) "
                             f"与 .lightbox-nav-btn.{ov['mod']} (left={ov['btnLeft']}, right={ov['btnRight']}) "
                             f"发生矩形重叠 {ov['overlapW']}x{ov['overlapH']}px"
@@ -1401,10 +1536,11 @@ class UIGeometryAuditor:
             try:
                 self._current_ctx = (vp, role_label, "欢迎封面 (WelcomePortalView)")
                 page.goto(self.base_url, wait_until="domcontentloaded", timeout=15000)
-                # Wait for ConchSpiralGallery unfurl (810ms)
+                # Wait for 20-chamber ConchSpiralGallery unfurl (920ms)
                 self._audit_current_state(
-                    page, vp, role_key, role_label, "welcome", "欢迎封面 (WelcomePortalView)", extra_wait_ms=1100
+                    page, vp, role_key, role_label, "welcome", "欢迎封面 (WelcomePortalView)", extra_wait_ms=1150
                 )
+                self._audit_conch_20_chambers(page, vp, role_key, role_label)
 
                 # Open Conch Spiral Lightbox
                 zoom_btn = page.locator(".dock-zoom-btn, .dock-preview-trigger").first

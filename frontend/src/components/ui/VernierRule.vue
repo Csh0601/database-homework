@@ -1,17 +1,29 @@
 <script setup>
-defineProps({
-  index: { type: String, default: '' },
+import { computed } from 'vue'
+
+const props = defineProps({
+  index: { type: [String, Number], default: '' },
+  num: { type: [String, Number], default: '' },
+  showIndex: { type: Boolean, default: false },
   label: { type: String, default: '' },
   meta: { type: String, default: '' },
   accent: { type: Boolean, default: false },
+})
+
+const displayIndex = computed(() => {
+  if (!props.showIndex) return ''
+  const raw = props.index !== '' && props.index !== null && props.index !== undefined
+    ? props.index
+    : props.num
+  return raw === null || raw === undefined ? '' : String(raw).trim()
 })
 </script>
 
 <template>
   <div class="vernier-rule" :class="{ 'is-accent': accent }">
-    <div v-if="index || label || meta || $slots.right" class="vernier-rule__head">
+    <div v-if="displayIndex || label || meta || $slots.right" class="vernier-rule__head">
       <div class="vernier-rule__left">
-        <span v-if="index" class="vernier-rule__index">{{ index }}</span>
+        <span v-if="displayIndex" class="vernier-rule__index">{{ displayIndex }}</span>
         <span v-if="label" class="vernier-rule__label">{{ label }}</span>
       </div>
       <div v-if="meta || $slots.right" class="vernier-rule__right">
@@ -89,15 +101,15 @@ defineProps({
 }
 
 .vernier-rule__meta {
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
 }
 
 .vernier-rule__label {
   font-family: var(--font-display);
   font-size: 15.5px;
   font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: -0.01em;
+  line-height: 1.32;
+  letter-spacing: -0.012em;
   color: var(--vernier-ink, var(--ink-primary));
 }
 
@@ -106,7 +118,7 @@ defineProps({
   width: 100%;
   height: 9px;
   transform-origin: left center;
-  animation: vernierExpand 400ms var(--ease-out-expo) both;
+  animation: vernierExpand 380ms var(--ease-editorial) both;
 }
 
 .vernier-rule__line {
@@ -142,7 +154,7 @@ defineProps({
   align-items: flex-start;
   gap: 4px;
   opacity: 0.72;
-  animation: vernierMarkIn 260ms var(--ease-out-quart) 170ms both;
+  animation: vernierMarkIn 260ms var(--ease-editorial) 150ms both;
 }
 
 .vernier-rule__tick {
@@ -164,7 +176,7 @@ defineProps({
   align-items: center;
   gap: 5px;
   transform: translateX(-50%);
-  animation: vernierCenterIn 300ms var(--ease-out-quart) 140ms both;
+  animation: vernierCenterIn 280ms var(--ease-editorial) 120ms both;
 }
 
 .vernier-rule__mid-tick {
@@ -224,7 +236,7 @@ defineProps({
 @keyframes vernierCenterIn {
   from {
     opacity: 0;
-    transform: translateX(-50%) scale(0.7);
+    transform: translateX(-50%) scale(0.76);
   }
   to {
     opacity: 1;

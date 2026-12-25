@@ -1,7 +1,11 @@
-// 防 XSS 安全 Markdown 渲染：全链路 HTML 实体转义 + URL 协议白名单 + 代码/链接占位隔离
-const SAFE_LINK_RE = /^(?:https?:\/\/|mailto:|\/(?![/\\])|#)/i
+// 防 XSS 纵深安全 Markdown 渲染：输入全链路 HTML 转义 + URL 协议严格白名单 + 输出层标签/属性二次消毒
+const SAFE_HTTP_URL_RE = /^https?:\/\/[^/?#\s]+(?:[/?#][^\s]*)?$/i
+const SAFE_MAILTO_URL_RE = /^mailto:[^\s@]+@[^\s@]+(?:\?[^\s]*)?$/i
+const SAFE_RELATIVE_URL_RE = /^\/(?![/\\])[^\s]*$/
+const DANGEROUS_SCHEME_RE = /^(?:javascript|vbscript|data|file|blob|filesystem):/i
 const SAFE_LANG_RE = /^[a-zA-Z0-9_+#.-]{1,24}$/
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+const CONTROL_OR_INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\ufeff]/
+const FORBIDDEN_URL_CHAR_RE = /[\s"'<>`\\]/
 
 const INLINE_CODE_STYLE =
   'padding:1px 6px;border-radius:0px;background-color:rgba(15,75,169,0.07);border:1px solid rgba(15,75,169,0.18);font-family:var(--font-mono,monospace);font-size:0.88em;color:var(--ink-primary,#0B192C);'
@@ -10,10 +14,75 @@ const CODE_BLOCK_WRAP_STYLE =
   'margin:16px 0;border-radius:0px;background-color:var(--stage-dark,#081B36);color:var(--stage-ink,#F5F8FF);border:1px solid var(--hairline-strong,#0B192C);border-left:2px solid var(--accent,#7A0C35);overflow:hidden;'
 
 const CODE_BLOCK_HEADER_STYLE =
-  'padding:6px 14px;border-bottom:1px solid var(--stage-hairline,rgba(192,212,239,0.16));background-color:var(--stage-dark-2,#0E2952);font-family:var(--font-mono,monospace);font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:var(--stage-muted,#9AB0CC);border-radius:0px;'
+  'padding:6px 14px;border-bottom:1px solid var(--stage-hairline,rgba(192,212,239,0.16));background-color:var(--stage-dark-2,#0E2952);font-family:var(--font-mono,monospace);font-size:11.5px;letter-spacing:0.06em;text-transform:uppercase;color:var(--stage-muted,#9AB0CC);border-radius:0px;'
 
 const CODE_BLOCK_PRE_STYLE =
   'margin:0;padding:14px 16px;overflow-x:auto;font-family:var(--font-mono,monospace);font-size:12.5px;line-height:1.65;color:var(--stage-ink,#F5F8FF);background:transparent;border-radius:0px;'
+
+const TABLE_CENTER_STYLE = 'text-align:center;'
+
+const ALLOWED_STATIC_STYLES = new Set([
+  INLINE_CODE_STYLE,
+  CODE_BLOCK_WRAP_STYLE,
+  CODE_BLOCK_HEADER_STYLE,
+  CODE_BLOCK_PRE_STYLE,
+  TABLE_CENTER_STYLE,
+])
+
+const ALLOWED_TAGS = new Set([
+  'strong',
+  'em',
+  'del',
+  'code',
+  'a',
+  'img',
+  'pre',
+  'div',
+  'p',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'ul',
+  'ol',
+  'li',
+  'blockquote',
+  'hr',
+  'br',
+  'table',
+  'thead',
+  'tbody',
+  'tr',
+  'th',
+  'td',
+])
+
+const VOID_TAGS = new Set(['img', 'hr', 'br'])
+
+const ALLOWED_ATTRS_BY_TAG = {
+  a: new Set(['class', 'href', 'target', 'rel']),
+  img: new Set(['class', 'src', 'alt', 'loading', 'decoding', 'referrerpolicy']),
+  code: new Set(['class', 'style']),
+  div: new Set(['class', 'style']),
+  pre: new Set(['class', 'style']),
+  th: new Set(['class', 'style']),
+  td: new Set(['class', 'style']),
+  default: new Set(['class']),
+}
+
+const NAMED_HTML_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  colon: ':',
+  tab: '\t',
+  newline: '\n',
+  nbsp: ' ',
+  sol: '/',
+  bsol: '\\',
+}
 
 export function escapeHtml(str) {
   if (str === null || str === undefined) return ''
@@ -25,10 +94,123 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;')
 }
 
-function sanitizeLinkUrl(escapedUrl) {
-  const trimmed = String(escapedUrl || '').trim()
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !SAFE_LINK_RE.test(trimmed)) return null
-  return trimmed
+function decodeHtmlEntitiesOnce(input) {
+  return String(input || '')
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const cp = parseInt(hex, 16)
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const cp = parseInt(dec, 10)
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    .replace(/&([a-zA-Z]+);?/g, (match, name) => {
+      const key = name.toLowerCase()
+      return Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, key)
+        ? NAMED_HTML_ENTITIES[key]
+        : match
+    })
+}
+
+function decodeHtmlEntitiesDeep(input, maxPasses = 4) {
+  let cur = String(input || '')
+  for (let i = 0; i < maxPasses; i += 1) {
+    const next = decodeHtmlEntitiesOnce(cur)
+    if (next === cur) break
+    cur = next
+  }
+  return cur
+}
+
+export function sanitizeUrl(rawOrEscapedUrl, { allowMailto = true } = {}) {
+  const decoded = decodeHtmlEntitiesDeep(rawOrEscapedUrl).trim()
+  if (!decoded) return null
+  if (CONTROL_OR_INVISIBLE_RE.test(decoded) || FORBIDDEN_URL_CHAR_RE.test(decoded)) {
+    return null
+  }
+
+  // 清除任何可能残留的不可见或空白字符后再做协议识别，阻断大小写/实体/空白混淆绕过
+  const schemeProbe = decoded.replace(/[\u0000-\u0020\u007f-\u009f\u200b-\u200f\ufeff]+/g, '')
+  if (!schemeProbe || DANGEROUS_SCHEME_RE.test(schemeProbe)) {
+    return null
+  }
+
+  const isAllowed =
+    SAFE_HTTP_URL_RE.test(schemeProbe) ||
+    (allowMailto && SAFE_MAILTO_URL_RE.test(schemeProbe)) ||
+    SAFE_RELATIVE_URL_RE.test(schemeProbe)
+
+  if (!isAllowed) return null
+  return escapeHtml(decoded)
+}
+
+function sanitizeRenderedHtml(html) {
+  if (!html) return ''
+  return String(html).replace(/<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g, (fullMatch, slash, rawTag, rawAttrs) => {
+    const tag = rawTag.toLowerCase()
+    if (!ALLOWED_TAGS.has(tag)) {
+      return escapeHtml(fullMatch)
+    }
+    if (slash) {
+      return VOID_TAGS.has(tag) ? '' : `</${tag}>`
+    }
+
+    const allowedAttrs = ALLOWED_ATTRS_BY_TAG[tag] || ALLOWED_ATTRS_BY_TAG.default
+    const safeAttrs = []
+    const attrRe = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g
+    let m = attrRe.exec(rawAttrs)
+    while (m !== null) {
+      const attrName = m[1].toLowerCase()
+      const attrVal = m[2] ?? m[3] ?? m[4] ?? ''
+      m = attrRe.exec(rawAttrs)
+
+      // 彻底禁止所有 on* 事件属性与 srcdoc
+      if (attrName.startsWith('on') || attrName === 'srcdoc' || !allowedAttrs.has(attrName)) {
+        continue
+      }
+
+      if (attrName === 'href') {
+        const checked = sanitizeUrl(attrVal, { allowMailto: true })
+        if (!checked) continue
+        safeAttrs.push(`href="${checked}"`)
+        continue
+      }
+
+      if (attrName === 'src') {
+        const checked = sanitizeUrl(attrVal, { allowMailto: false })
+        if (!checked) continue
+        safeAttrs.push(`src="${checked}"`)
+        continue
+      }
+
+      if (attrName === 'style') {
+        if (!ALLOWED_STATIC_STYLES.has(attrVal)) continue
+        safeAttrs.push(`style="${attrVal}"`)
+        continue
+      }
+
+      if (attrName === 'target') {
+        if (attrVal === '_blank') safeAttrs.push('target="_blank"')
+        continue
+      }
+
+      if (attrName === 'rel') {
+        if (attrVal === 'noopener noreferrer') safeAttrs.push('rel="noopener noreferrer"')
+        continue
+      }
+
+      if (attrName === 'class') {
+        const cleanClass = attrVal.replace(/[^a-zA-Z0-9_\-\s]/g, '').trim()
+        if (cleanClass) safeAttrs.push(`class="${cleanClass}"`)
+        continue
+      }
+
+      safeAttrs.push(`${attrName}="${escapeHtml(decodeHtmlEntitiesOnce(attrVal))}"`)
+    }
+
+    const attrText = safeAttrs.length > 0 ? ` ${safeAttrs.join(' ')}` : ''
+    return VOID_TAGS.has(tag) ? `<${tag}${attrText} />` : `<${tag}${attrText}>`
+  })
 }
 
 function formatInlineStyles(text) {
@@ -44,7 +226,7 @@ export function formatInlineMarkdown(raw, options = {}) {
   const escaped = options.alreadyEscaped ? cleanedRaw : escapeHtml(cleanedRaw)
   if (!escaped) return ''
 
-  // 先提取行内代码与安全链接占位，防止后续内联样式正则破坏代码体或 href 属性
+  // 先提取行内代码、安全图片与安全链接占位，防止后续内联样式正则破坏代码体或 URL 属性
   const codeTokens = []
   let text = escaped.replace(/`([^`\n]+)`/g, (_, codeBody) => {
     const idx = codeTokens.length
@@ -52,10 +234,21 @@ export function formatInlineMarkdown(raw, options = {}) {
     return `\u0000CODE_${idx}\u0000`
   })
 
+  const mediaTokens = []
+  text = text.replace(/!\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (_, altText, url) => {
+    const safeUrl = sanitizeUrl(url, { allowMailto: false })
+    if (!safeUrl) return altText
+    const idx = mediaTokens.length
+    mediaTokens.push(
+      `<img class="md-img" src="${safeUrl}" alt="${altText}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`,
+    )
+    return `\u0000IMG_${idx}\u0000`
+  })
+
   const linkTokens = []
   text = text.replace(/\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (_, label, url) => {
-    const safeUrl = sanitizeLinkUrl(url)
-    if (!safeUrl) return label
+    const safeUrl = sanitizeUrl(url, { allowMailto: true })
+    if (!safeUrl) return formatInlineStyles(label)
     const targetAttr = /^https?:\/\//i.test(safeUrl) ? ' target="_blank" rel="noopener noreferrer"' : ''
     const idx = linkTokens.length
     linkTokens.push(`<a class="md-link" href="${safeUrl}"${targetAttr}>${formatInlineStyles(label)}</a>`)
@@ -64,7 +257,9 @@ export function formatInlineMarkdown(raw, options = {}) {
 
   text = formatInlineStyles(text)
   text = text.replace(/\u0000LINK_(\d+)\u0000/g, (_, idx) => linkTokens[Number(idx)] || '')
-  return text.replace(/\u0000CODE_(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || '')
+  text = text.replace(/\u0000IMG_(\d+)\u0000/g, (_, idx) => mediaTokens[Number(idx)] || '')
+  text = text.replace(/\u0000CODE_(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || '')
+  return sanitizeRenderedHtml(text)
 }
 
 function splitTableRow(line) {
@@ -84,7 +279,7 @@ function parseTableAlignments(separatorLine) {
 
 function buildCellAttr(align) {
   if (align === 'right') return ' class="num-col"'
-  if (align === 'center') return ' style="text-align:center;"'
+  if (align === 'center') return ` style="${TABLE_CENTER_STYLE}"`
   return ''
 }
 
@@ -116,7 +311,7 @@ function collectListBlock(lines, startIndex, itemRe, tag) {
 
 export function renderEditorialMarkdown(raw) {
   if (raw === null || raw === undefined) return ''
-  const normalized = String(raw).replace(/\r\n?/g, '\n')
+  const normalized = String(raw).replace(/\u0000/g, '').replace(/\r\n?/g, '\n')
   if (!normalized.trim()) return ''
 
   const lines = normalized.split('\n')
@@ -191,7 +386,7 @@ export function renderEditorialMarkdown(raw) {
         quotes.push(formatInlineMarkdown(lines[i].trim().replace(/^>\s?/, '')))
         i += 1
       }
-      blocks.push(`<blockquote class="md-quote">${quotes.join('<br/>')}</blockquote>`)
+      blocks.push(`<blockquote class="md-quote">${quotes.join('<br />')}</blockquote>`)
       continue
     }
 
@@ -221,7 +416,7 @@ export function renderEditorialMarkdown(raw) {
     i += 1
   }
 
-  return blocks.join('')
+  return sanitizeRenderedHtml(blocks.join(''))
 }
 
 export default renderEditorialMarkdown

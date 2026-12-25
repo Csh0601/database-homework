@@ -1,14 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台 - Windows 一键启动脚本
+    深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台 (v12.0.0) - Windows 一键启动脚本
 
 .DESCRIPTION
-    跨机零硬编码一键启动流程：
+    跨机零硬编码一键启动流程（v12.0.0 企业级生产运维标准）：
       1. 自动检查 Python 3，复用或按需创建 .venv 并安装 requirements.txt（支持 -NoVenv / -UseVenv）
       2. 自动检测 .env 配置（无 .env 时从 .env.example 生成或兼容零配置默认参数）
       3. 探测 MySQL 8.0 连通性；未建库时自动调用 scripts/init_database.py 纯 Python 导入，已建库则跳过不破坏数据
       4. 已有 frontend/dist/index.html 时无需 Node.js 直接运行；缺失或传 -RebuildFrontend 时自动 npm 构建
-      5. 启动 uvicorn backend.main:app，输出访问地址与 4 类演示账号速查表
+      5. 启动 uvicorn backend.main:app，优先探活 /api/health/ready（回退 /api/health），输出访问地址与 4 类演示账号速查表
 
 .EXAMPLE
     .\start_windows.ps1
@@ -48,8 +48,8 @@ Set-Location -LiteralPath $ProjectRoot
 function Write-Banner {
     Write-Host "============================================================================" -ForegroundColor Cyan
     Write-Host "  深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台" -ForegroundColor White
-    Write-Host "  SZU School of AI x BDSC · IEEE Honors Class Affairs Platform (v11.0)" -ForegroundColor Gray
-    Write-Host "  MySQL 8.0 InnoDB (24 Tables / 5 Views / 15 Triggers / 5 Procs / 3 Funcs)" -ForegroundColor DarkCyan
+    Write-Host "  SZU School of AI x BDSC · IEEE Honors Class Affairs Platform (v12.0.0)" -ForegroundColor Gray
+    Write-Host "  MySQL 8.0 InnoDB · 26 表 / 23,689 行 / 27 复合 + 5 全文索引 / 848 CDC 链" -ForegroundColor DarkCyan
     Write-Host "============================================================================" -ForegroundColor Cyan
     Write-Host ""
 }
@@ -175,25 +175,36 @@ function Load-DotEnvDefaults {
 function Show-AccessSummary([string]$AccessUrl, [string]$ListenHost, [int]$ListenPort) {
     Write-Host ""
     Write-Host "============================================================================" -ForegroundColor Green
-    Write-Host "  服务访问入口与 4 类演示账号速查（统一初始测试密码：123456）" -ForegroundColor White
+    Write-Host "  v12.0.0 服务访问入口与 4 类演示账号速查（统一初始测试密码：123456）" -ForegroundColor White
+    Write-Host "  数据底座：26 表 / 23,689 行 / 27 复合 + 5 全文索引 / 848 CDC 链" -ForegroundColor DarkGreen
     Write-Host "----------------------------------------------------------------------------" -ForegroundColor DarkGreen
     Write-Host "  平台首页       : $AccessUrl" -ForegroundColor Cyan
     Write-Host "  Swagger 文档   : $AccessUrl/docs" -ForegroundColor Cyan
-    Write-Host "  健康自检接口   : $AccessUrl/api/health" -ForegroundColor Cyan
+    Write-Host "  就绪探针接口   : $AccessUrl/api/health/ready" -ForegroundColor Cyan
+    Write-Host "  存活自检接口   : $AccessUrl/api/health" -ForegroundColor Cyan
     if ($ListenHost -eq "0.0.0.0" -or $ListenHost -eq "::") {
         Write-Host "  监听地址       : ${ListenHost}:${ListenPort}（已对局域网开放）" -ForegroundColor Gray
     }
     Write-Host "----------------------------------------------------------------------------" -ForegroundColor DarkGreen
     Write-Host "  [1] 普通学生         : 2024150065  (许明川 · 2024级学生)             / 123456" -ForegroundColor White
-    Write-Host "  [2] 班委干部         : 2024401016  (顾景行 · 2024级班长)           / 123456" -ForegroundColor White
-    Write-Host "                         2025681126  (林书瑶 · 2025级班长)           / 123456" -ForegroundColor White
-    Write-Host "  [3] 专职辅导员       : T2024001    (陆承安 · 跨三届统筹)     / 123456" -ForegroundColor White
+    Write-Host "  [2] 班委干部         : 2024401016  (顾景行 · 2024级班长)             / 123456" -ForegroundColor White
+    Write-Host "                         2025681126  (林书瑶 · 2025级班长)             / 123456" -ForegroundColor White
+    Write-Host "  [3] 专职辅导员       : T2024001    (陆承安 · 跨三届统筹)             / 123456" -ForegroundColor White
     Write-Host "  [4] 学业导师         : T2024007    (程砚秋 · 跨三届指导学生视图)     / 123456" -ForegroundColor White
     Write-Host "============================================================================" -ForegroundColor Green
     Write-Host ""
 }
 
-function Test-ServerAlreadyRunning([string]$HealthUrl) {
+function Test-ServerAlreadyRunning([string]$ReadyUrl, [string]$HealthUrl) {
+    # 优先检测 K8s/工业级就绪探针 /api/health/ready，不可用时安全回退 /api/health
+    try {
+        $resp = Invoke-WebRequest -Uri $ReadyUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        if ($resp.StatusCode -eq 200 -and $resp.Content -match '"status"\s*:\s*"ready"') {
+            return $true
+        }
+    } catch {
+        # Fallback to /api/health
+    }
     try {
         $resp = Invoke-WebRequest -Uri $HealthUrl -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
         if ($resp.StatusCode -eq 200 -and $resp.Content -match "mysql_online") {
@@ -327,6 +338,7 @@ $appPort = if ($Port -gt 0) {
 
 $displayHost = if ($appHost -eq "0.0.0.0" -or $appHost -eq "::") { "127.0.0.1" } else { $appHost }
 $accessUrl = "http://${displayHost}:${appPort}"
+$readyUrl = "${accessUrl}/api/health/ready"
 $healthUrl = "${accessUrl}/api/health"
 Write-Host ""
 
@@ -379,13 +391,13 @@ try:
         )
         tables = int(cur.fetchone()[0] or 0)
         students = 0
-        if tables >= 24:
+        if tables >= 26:
             try:
                 cur.execute(f"SELECT COUNT(*) FROM `{db_name}`.`student`")
                 students = int(cur.fetchone()[0] or 0)
             except Exception:
                 students = 0
-        if tables >= 24 and students > 0:
+        if tables >= 26 and students > 0:
             print(f"OK_READY|{host}|{port}|{user}|{db_name}|{tables}|{students}")
         else:
             print(f"NEED_INIT|{host}|{port}|{user}|{db_name}|{tables}|{students}")
@@ -448,9 +460,9 @@ if ($InitDb) {
     Write-Ok "数据库 '$dbName' 强制初始化完成。"
 } elseif ($dbState -eq "NEED_INIT") {
     if ($SkipDbInit) {
-        Write-WarnMsg "数据库 '$dbName' 尚未完整初始化（当前表数：$($p[5])），因指定 -SkipDbInit 已跳过自动建库。"
+        Write-WarnMsg "数据库 '$dbName' 尚未完整初始化（当前表数：$($p[5])，v12.0.0 标准 26 表），因指定 -SkipDbInit 已跳过自动建库。"
     } else {
-        Write-Info "检测到数据库 '$dbName' 尚未建库或为空（当前表数：$($p[5])），自动执行纯 Python 建库导入..."
+        Write-Info "检测到数据库 '$dbName' 尚未建库或未升级至 26 表（当前表数：$($p[5])），自动执行纯 Python 建库导入..."
         if (-not (Test-Path -LiteralPath $initScript)) {
             Write-ErrMsg "未找到初始化脚本：$initScript，请手动导入 database/01~03 SQL 文件。"
             exit 1
@@ -513,12 +525,12 @@ if ((Test-Path -LiteralPath $distIndex) -and (-not $RebuildFrontend)) {
 Write-Host ""
 
 # ------------------------------------------------------------------------------
-# Step 5: 启动 FastAPI Uvicorn 服务并打开浏览器
+# Step 5: 启动 FastAPI Uvicorn 服务并优先通过 /api/health/ready 探活
 # ------------------------------------------------------------------------------
-Write-Step "5/5" "启动 FastAPI + Vue 3 SPA 全栈服务 ($accessUrl)..."
+Write-Step "5/5" "启动 FastAPI + Vue 3 SPA 全栈服务 v12.0.0 ($accessUrl)..."
 
-if (Test-ServerAlreadyRunning $healthUrl) {
-    Write-Ok "检测到服务已在 $accessUrl 运行，无需重复启动！"
+if (Test-ServerAlreadyRunning -ReadyUrl $readyUrl -HealthUrl $healthUrl) {
+    Write-Ok "检测到服务已在 $accessUrl 就绪运行（探针 /api/health/ready 或 /api/health 响应正常），无需重复启动！"
     Show-AccessSummary -AccessUrl $accessUrl -ListenHost $appHost -ListenPort $appPort
     if (-not $NoBrowser) {
         Start-Process $accessUrl
@@ -534,13 +546,20 @@ if (-not $NoBrowser) {
     $openHelper = @"
 `$deadline = (Get-Date).AddSeconds(25)
 while ((Get-Date) -lt `$deadline) {
+    `$isReady = `$false
     try {
-        `$r = Invoke-WebRequest -Uri '$healthUrl' -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
-        if (`$r.StatusCode -eq 200) {
-            Start-Process '$accessUrl'
-            break
-        }
-    } catch {}
+        `$r = Invoke-WebRequest -Uri '$readyUrl' -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+        if (`$r.StatusCode -eq 200) { `$isReady = `$true }
+    } catch {
+        try {
+            `$r2 = Invoke-WebRequest -Uri '$healthUrl' -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            if (`$r2.StatusCode -eq 200) { `$isReady = `$true }
+        } catch {}
+    }
+    if (`$isReady) {
+        Start-Process '$accessUrl'
+        break
+    }
     Start-Sleep -Milliseconds 600
 }
 "@

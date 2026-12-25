@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
+import time
 from datetime import date, datetime
 from typing import Any, Dict, Optional, Tuple, Union
 
 from fastapi import HTTPException, status
+
+logger = logging.getLogger("szu_ieee.utils")
+
+_AUTO_CLOSE_TTL_SECONDS: float = 60.0
+_AUTO_CLOSE_LOCK = threading.Lock()
+_LAST_AUTO_CLOSE_MONOTONIC: float = 0.0
 
 _TZ_SUFFIX_RE = re.compile(r"(?:[+-]\d{2}:?\d{2}|[Zz])$")
 _FRACTIONAL_SEC_RE = re.compile(r"\.\d+$")
@@ -269,6 +278,62 @@ def build_pagination_meta(total: int, limit: int, offset: int) -> Dict[str, Any]
     }
 
 
+def parse_approval_decision(
+    decision: str,
+    *,
+    invalid_detail: str = "审批决定必须为 APPROVED（批准）或 REJECTED（驳回）",
+) -> str:
+    """统一规范审批动作：APPROVE/APPROVED -> APPROVED，REJECT/REJECTED -> REJECTED。"""
+    norm = str(decision or "").strip().upper()
+    if norm in {"APPROVE", "APPROVED"}:
+        return "APPROVED"
+    if norm in {"REJECT", "REJECTED"}:
+        return "REJECTED"
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=invalid_detail,
+    )
+
+
+def sql_in_placeholders(count: int) -> str:
+    """生成安全参数化 SQL IN 占位符串（如 count=3 -> '%s, %s, %s'）。"""
+    n = int(count)
+    if n <= 0:
+        raise ValueError(f"sql_in_placeholders 需要正整数 count，当前收到: {count}")
+    return ", ".join(["%s"] * n)
+
+
+def auto_close_expired_activities_throttled(
+    ttl_seconds: float = _AUTO_CLOSE_TTL_SECONDS,
+) -> bool:
+    """单例 60s 线程安全节流器：定期调用 sp_auto_close_expired_activities 自动归档过期活动与投票。"""
+    global _LAST_AUTO_CLOSE_MONOTONIC
+    now = time.monotonic()
+    if _LAST_AUTO_CLOSE_MONOTONIC > 0.0 and (now - _LAST_AUTO_CLOSE_MONOTONIC) < ttl_seconds:
+        return False
+    with _AUTO_CLOSE_LOCK:
+        now = time.monotonic()
+        if _LAST_AUTO_CLOSE_MONOTONIC > 0.0 and (now - _LAST_AUTO_CLOSE_MONOTONIC) < ttl_seconds:
+            return False
+        _LAST_AUTO_CLOSE_MONOTONIC = now
+
+    try:
+        from backend.db import execute_write
+
+        execute_write(
+            "CALL sp_auto_close_expired_activities(@ca, @cp)",
+            tag="节流惰性巡检自动归档已过期活动与评优投票 (60s TTL)",
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "惰性巡检 sp_auto_close_expired_activities 执行失败 (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
+        return False
+
+
 __all__ = [
     "normalize_datetime_str",
     "normalize_date_str",
@@ -287,4 +352,7 @@ __all__ = [
     "is_counselor_user",
     "clamp_pagination",
     "build_pagination_meta",
+    "parse_approval_decision",
+    "sql_in_placeholders",
+    "auto_close_expired_activities_throttled",
 ]

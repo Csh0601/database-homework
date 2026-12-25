@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -11,18 +12,24 @@ import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Generator, Iterable, List, NoReturn, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, FrozenSet, Generator, Iterable, List, NoReturn, Optional, Sequence, Tuple, Union
 
 import pymysql
 import pymysql.cursors
 from pymysql.connections import Connection
 
+logger = logging.getLogger("szu_ieee.backend.db")
+
 BACKEND_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BACKEND_DIR.parent
 _ENV_LOADED = False
+
+# 可安全重试的 MySQL 瞬断错误码：
+# 2006 = CR_SERVER_GONE_ERROR, 2013 = CR_SERVER_LOST, 2055 = CR_SERVER_LOST_EXTENDED
+TRANSIENT_MYSQL_ERRNOS: FrozenSet[int] = frozenset({2006, 2013, 2055})
 
 
 def _parse_dotenv_fallback(env_path: Path) -> None:
@@ -137,14 +144,20 @@ class DBJSONEncoder(json.JSONEncoder):
 
 sql_trace_list: ContextVar[Optional[List[Dict[str, Any]]]] = ContextVar("sql_trace_list", default=None)
 _tx_conn_var: ContextVar[Optional[Connection]] = ContextVar("db_tx_conn", default=None)
+_tx_state_var: ContextVar[Optional[Dict[str, bool]]] = ContextVar("db_tx_state", default=None)
 
-KNOWN_VIEWS = {
-    "v_activity_overview",
-    "v_class_fund_transparency",
-    "v_notice_unread_tracker",
-    "v_award_poll_leaderboard",
-    "v_mentor_mentee_overview",
-}
+# 纯只读存储过程集合（调用这些过程不修改数据，不触发写提交缓存失效）
+READONLY_PROCS: FrozenSet[str] = frozenset({"sp_student_engagement_ranking"})
+
+KNOWN_VIEWS: FrozenSet[str] = frozenset(
+    {
+        "v_activity_overview",
+        "v_class_fund_transparency",
+        "v_notice_unread_tracker",
+        "v_award_poll_leaderboard",
+        "v_mentor_mentee_overview",
+    }
+)
 
 _VIEW_REGEX = re.compile(r"\b(v_[a-zA-Z0-9_]+)\b", re.IGNORECASE)
 _PROC_REGEX = re.compile(r"\b(sp_[a-zA-Z0-9_]+)\b", re.IGNORECASE)
@@ -321,6 +334,80 @@ def _safe_close(conn: Optional[Connection]) -> None:
             pass
 
 
+def _extract_mysql_errno(err: BaseException) -> Optional[int]:
+    """提取 PyMySQL 异常中的整数错误码（如 2006 / 2013 / 2055 / 1644）。"""
+    if isinstance(err, pymysql.err.MySQLError) and err.args:
+        code = err.args[0]
+        if isinstance(code, int):
+            return code
+    return None
+
+
+_metrics_lock = threading.Lock()
+_db_runtime_metrics: Dict[str, Any] = {
+    "total_queries": 0,
+    "total_writes": 0,
+    "transient_retries": 0,
+    "last_error_at": None,
+}
+
+
+def _record_db_metric(
+    *,
+    queries: int = 0,
+    writes: int = 0,
+    transient_retries: int = 0,
+    mark_error: bool = False,
+) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat() if mark_error else None
+    with _metrics_lock:
+        if queries:
+            _db_runtime_metrics["total_queries"] += queries
+        if writes:
+            _db_runtime_metrics["total_writes"] += writes
+        if transient_retries:
+            _db_runtime_metrics["transient_retries"] += transient_retries
+        if now_iso is not None:
+            _db_runtime_metrics["last_error_at"] = now_iso
+
+
+def get_db_runtime_metrics() -> Dict[str, Any]:
+    """导出线程安全数据库运行时轻量指标，供 /api/health/ready 运维探针消费。"""
+    with _metrics_lock:
+        snapshot = dict(_db_runtime_metrics)
+    snapshot["pool_or_conn_mode"] = f"lifo_pool(maxsize={_pool._maxsize})"
+    snapshot["pool_idle_connections"] = _pool._pool.qsize()
+    snapshot["pool_maxsize"] = _pool._maxsize
+    return snapshot
+
+
+def _mark_tx_write() -> None:
+    """标记当前显式事务包含写操作，待最外层 commit 成功后统一触发缓存失效。"""
+    tx_state = _tx_state_var.get()
+    if tx_state is not None:
+        tx_state["had_write"] = True
+
+
+def _notify_write_committed() -> None:
+    """写操作提交后延迟通知只读聚合缓存立即失效（异常隔离，绝不阻断业务写库）。"""
+    try:
+        from backend.services.cache_invalidator import invalidate_class_read_caches
+    except ImportError:
+        try:
+            from services.cache_invalidator import invalidate_class_read_caches  # type: ignore[import-not-found]
+        except Exception as exc:
+            logger.debug("跳过写提交缓存失效通知（模块不可用）: %s", exc)
+            return
+    except Exception as exc:
+        logger.debug("导入写提交缓存失效器异常（已忽略）: %s", exc)
+        return
+
+    try:
+        invalidate_class_read_caches()
+    except Exception as exc:
+        logger.debug("执行写提交缓存失效失败（已忽略）: %s", exc)
+
+
 class MySQLConnectionPool:
     """基于 LifoQueue 的线程安全 PyMySQL 连接池，支持配置变更刷新与断线重连。"""
 
@@ -330,15 +417,30 @@ class MySQLConnectionPool:
         self._lock = threading.Lock()
         self._config_snapshot: Optional[Dict[str, Any]] = None
 
+    @staticmethod
+    def _ensure_connection_alive(conn: Connection) -> bool:
+        """轻量连接存活探测：执行 ping(reconnect=True) 并确保自动提交状态。"""
+        try:
+            conn.ping(reconnect=True)
+            if not conn.get_autocommit():
+                conn.autocommit(True)
+            return bool(getattr(conn, "open", True))
+        except Exception:
+            return False
+
     def _create_connection(self) -> Connection:
-        return pymysql.connect(
-            **get_db_config(),
-            cursorclass=pymysql.cursors.DictCursor,
-            autocommit=True,
-            connect_timeout=5,
-            read_timeout=20,
-            write_timeout=20,
-        )
+        try:
+            return pymysql.connect(
+                **get_db_config(),
+                cursorclass=pymysql.cursors.DictCursor,
+                autocommit=True,
+                connect_timeout=5,
+                read_timeout=20,
+                write_timeout=20,
+            )
+        except Exception:
+            _record_db_metric(mark_error=True)
+            raise
 
     def acquire(self) -> Connection:
         cfg = get_db_config()
@@ -356,13 +458,9 @@ class MySQLConnectionPool:
                 conn = self._pool.get_nowait()
             except queue.Empty:
                 break
-            try:
-                conn.ping(reconnect=True)
-                if not conn.get_autocommit():
-                    conn.autocommit(True)
+            if self._ensure_connection_alive(conn):
                 return conn
-            except Exception:
-                _safe_close(conn)
+            _safe_close(conn)
 
         return self._create_connection()
 
@@ -385,6 +483,11 @@ _proc_meta_cache: Dict[str, List[Dict[str, Any]]] = {}
 _proc_meta_lock = threading.Lock()
 
 
+def get_connection() -> Connection:
+    """获取经过存活探测的 MySQL 连接（池化复用并在失效时自动重建）。"""
+    return _pool.acquire()
+
+
 @contextmanager
 def _checkout_connection() -> Generator[Tuple[Connection, bool], None, None]:
     """优先复用当前事务连接；否则从连接池借出并在退出时归还。"""
@@ -393,7 +496,7 @@ def _checkout_connection() -> Generator[Tuple[Connection, bool], None, None]:
         yield tx_conn, True
         return
 
-    conn = _pool.acquire()
+    conn = get_connection()
     discard = False
     try:
         yield conn, False
@@ -421,6 +524,8 @@ def _record_and_raise_sql_error(
     explicit_proc: Optional[str] = None,
 ) -> NoReturn:
     is_trigger = isinstance(err, pymysql.err.OperationalError) and bool(err.args) and err.args[0] == 1644
+    if not is_trigger:
+        _record_db_metric(mark_error=True)
     msg = (str(err.args[1]) if len(err.args) > 1 else str(err)) if is_trigger else str(err)
     record_sql_trace(
         sql=sql,
@@ -439,37 +544,87 @@ def _record_and_raise_sql_error(
 
 
 def _execute_traced(sql: str, params: Any = None, mode: str = "all", tag: Optional[str] = None) -> Any:
-    with _checkout_connection() as (conn, _):
-        rendered = _format_sql_preview(conn, sql, params)
-        t0 = time.perf_counter()
-        try:
-            with conn.cursor() as cur:
-                affected = cur.execute(sql, params)
-                if mode == "all":
-                    result: Any = serialize_rows(cur.fetchall())
-                    row_count = len(result)
-                elif mode == "one":
-                    result = serialize_row(cur.fetchone())
-                    row_count = 1 if result is not None else 0
-                elif mode == "write":
-                    last_id = cur.lastrowid
-                    result = int(last_id) if (sql.lstrip().upper().startswith("INSERT") and last_id) else int(affected)
-                    row_count = affected
-                else:
-                    raise ValueError(f"不支持的 SQL 执行模式: {mode}")
+    if mode not in ("all", "one", "write"):
+        raise ValueError(f"不支持的 SQL 执行模式: {mode}")
 
-            record_sql_trace(
-                sql=sql,
-                rendered_sql=rendered,
-                params=params,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                status="OK",
-                row_count=row_count,
-                tag=tag,
-            )
-            return result
-        except Exception as err:
-            _record_and_raise_sql_error(err, sql=sql, rendered=rendered, params=params, t0=t0, tag=tag)
+    is_read = mode in ("all", "one")
+    _record_db_metric(queries=1 if is_read else 0, writes=0 if is_read else 1)
+
+    # 仅幂等只读查询（且不在显式事务内）允许在瞬断错误码时透明重连重试 1 次；
+    # 写操作与事务内操作绝不盲目重试，严守 ACID 幂等安全。
+    max_attempts = 2 if is_read else 1
+    for attempt in range(max_attempts):
+        retry_handled = False
+        should_invalidate_cache = False
+        try:
+            with _checkout_connection() as (conn, in_tx):
+                rendered = _format_sql_preview(conn, sql, params)
+                t0 = time.perf_counter()
+                try:
+                    with conn.cursor() as cur:
+                        affected = cur.execute(sql, params)
+                        if mode == "all":
+                            result: Any = serialize_rows(cur.fetchall())
+                            row_count = len(result)
+                        elif mode == "one":
+                            result = serialize_row(cur.fetchone())
+                            row_count = 1 if result is not None else 0
+                        else:
+                            last_id = cur.lastrowid
+                            result = int(last_id) if (sql.lstrip().upper().startswith("INSERT") and last_id) else int(affected)
+                            row_count = affected
+
+                    if mode == "write":
+                        if in_tx:
+                            _mark_tx_write()
+                        else:
+                            should_invalidate_cache = True
+
+                    record_sql_trace(
+                        sql=sql,
+                        rendered_sql=rendered,
+                        params=params,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        status="OK",
+                        row_count=row_count,
+                        tag=tag,
+                    )
+                except Exception as err:
+                    errno = _extract_mysql_errno(err)
+                    if (
+                        is_read
+                        and not in_tx
+                        and attempt == 0
+                        and errno in TRANSIENT_MYSQL_ERRNOS
+                    ):
+                        retry_handled = True
+                        _record_db_metric(transient_retries=1, mark_error=True)
+                        logger.warning(
+                            "MySQL transient error %s on read query, retrying once...",
+                            errno,
+                        )
+                        raise
+                    _record_and_raise_sql_error(err, sql=sql, rendered=rendered, params=params, t0=t0, tag=tag)
+        except pymysql.err.MySQLError as err:
+            if retry_handled:
+                continue
+            errno = _extract_mysql_errno(err)
+            if (
+                is_read
+                and _tx_conn_var.get() is None
+                and attempt == 0
+                and errno in TRANSIENT_MYSQL_ERRNOS
+            ):
+                _record_db_metric(transient_retries=1, mark_error=True)
+                logger.warning(
+                    "MySQL transient error %s on read query, retrying once...",
+                    errno,
+                )
+                continue
+            raise
+        if should_invalidate_cache:
+            _notify_write_committed()
+        return result
 
 
 def query_all(sql: str, params: Any = None, tag: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -571,8 +726,11 @@ def call_proc(
     if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", proc_name):
         raise ValueError(f"非法存储过程名称: {proc_name}")
 
+    _record_db_metric(writes=1)
     arg_list = list(args) if args is not None else []
-    with _checkout_connection() as (conn, _):
+    is_write_proc = proc_name.lower() not in READONLY_PROCS
+    should_invalidate_cache = False
+    with _checkout_connection() as (conn, in_tx):
         call_sql, in_values, out_var_names, out_param_labels, inout_inits = _prepare_proc_call(
             conn, proc_name, arg_list, out_count
         )
@@ -609,6 +767,12 @@ def call_proc(
                         out_map[label] = val
 
             primary_rows = result_sets[-1] if result_sets else []
+            if is_write_proc:
+                if in_tx:
+                    _mark_tx_write()
+                else:
+                    should_invalidate_cache = True
+
             record_sql_trace(
                 sql=call_sql,
                 rendered_sql=rendered,
@@ -619,9 +783,11 @@ def call_proc(
                 tag=tag or f"调用存储过程 {proc_name}",
                 explicit_proc=proc_name,
             )
-            if out_count > 0:
-                return {"rows": primary_rows, "result_sets": result_sets, "out": out_values, "out_map": out_map}
-            return primary_rows
+            proc_result: Union[List[Dict[str, Any]], Dict[str, Any]] = (
+                {"rows": primary_rows, "result_sets": result_sets, "out": out_values, "out_map": out_map}
+                if out_count > 0
+                else primary_rows
+            )
         except Exception as err:
             _record_and_raise_sql_error(
                 err,
@@ -633,6 +799,9 @@ def call_proc(
                 trigger_tag=tag or f"存储过程/触发器拦截 {proc_name}",
                 explicit_proc=proc_name,
             )
+    if should_invalidate_cache:
+        _notify_write_committed()
+    return proc_result
 
 
 class TransactionSession:
@@ -659,19 +828,23 @@ class TransactionSession:
 
 @contextmanager
 def transaction(tag: Optional[str] = None) -> Generator[TransactionSession, None, None]:
-    """显式事务上下文管理器（支持重入嵌套，正常提交、异常回滚）。"""
+    """显式事务上下文管理器（支持重入嵌套，正常提交、异常回滚，含写提交自动失效读缓存）。"""
     existing_conn = _tx_conn_var.get()
     if existing_conn is not None:
         yield TransactionSession(existing_conn)
         return
 
-    conn = _pool.acquire()
+    conn = get_connection()
     discard = False
+    tx_state: Dict[str, bool] = {"had_write": False}
+    committed_with_write = False
     token = _tx_conn_var.set(conn)
+    state_token = _tx_state_var.set(tx_state)
     try:
         conn.autocommit(False)
         yield TransactionSession(conn)
         conn.commit()
+        committed_with_write = bool(tx_state["had_write"])
     except Exception as err:
         try:
             conn.rollback()
@@ -681,8 +854,10 @@ def transaction(tag: Optional[str] = None) -> Generator[TransactionSession, None
             isinstance(err, pymysql.err.OperationalError) and (not err.args or err.args[0] != 1644)
         ):
             discard = True
+            _record_db_metric(mark_error=True)
         raise
     finally:
+        _tx_state_var.reset(state_token)
         _tx_conn_var.reset(token)
         try:
             if not discard and getattr(conn, "open", False):
@@ -690,6 +865,9 @@ def transaction(tag: Optional[str] = None) -> Generator[TransactionSession, None
         except Exception:
             discard = True
         _pool.release(conn, discard=discard)
+
+    if committed_with_write:
+        _notify_write_committed()
 
 
 # 确保 `backend.db` 与 `db` 共享同一模块单例与 ContextVar

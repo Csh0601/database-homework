@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
+import { getCappedStaggerMs } from '../../composables/useMotion'
 import { formatMoneyCompact } from '../../utils/format'
 
 const svgUid = `iso-sky-${Math.random().toString(36).slice(2, 8)}`
@@ -116,7 +117,7 @@ function pts(points) {
   return points.map((p) => `${p.x},${p.y}`).join(' ')
 }
 
-function estimateSvgTextWidth(text, fontSize = 11) {
+function estimateSvgTextWidth(text, fontSize = 11.5) {
   const str = String(text || '')
   let units = 0
   for (let i = 0; i < str.length; i += 1) {
@@ -261,9 +262,9 @@ const scene = computed(() => {
       y1: left.y,
       x2: right.x,
       y2: right.y,
-      labelX: left.x - 8,
-      labelY: left.y + 3,
-      estWidth: estimateSvgTextWidth(String(t.val), 9.5),
+      labelX: left.x - 10,
+      labelY: left.y + 4,
+      estWidth: estimateSvgTextWidth(String(t.val), 11.5),
     }
   })
 
@@ -284,11 +285,11 @@ const scene = computed(() => {
     ])
     const frontEdgeA = project(su0, vEnd, 0)
     const frontEdgeB = project(su1, vEnd, 0)
-    const labelPos = project(centerU, vEnd + 17, 0)
+    const labelPos = project(centerU, vEnd + 20, 0)
     const tickTop = project(centerU, vEnd, 0)
     const tickMajorBot = project(centerU, vEnd + 6.5, 0)
     const tickMinorBot = project(centerU, vEnd + 3.5, 0)
-    const estWidth = estimateSvgTextWidth(m.shortLabel, 11)
+    const estWidth = estimateSvgTextWidth(m.shortLabel, 11.5)
     return {
       monthKey: m.monthKey,
       shortLabel: m.shortLabel,
@@ -300,24 +301,24 @@ const scene = computed(() => {
       minorTick: { x1: tickTop.x, y1: tickTop.y, x2: tickMinorBot.x, y2: tickMinorBot.y },
       labelPos,
       estWidth,
-      badgeWidth: Math.max(38, Math.ceil(estWidth + 12)),
+      badgeWidth: Math.max(42, Math.ceil(estWidth + 14)),
     }
   })
 
   const rowLabels = dims.map((dim, rIdx) => {
     const vCenter = rIdx * rowPitch + towerD / 2
-    const pos = project(uStart - 10, vCenter, 0)
+    const pos = project(uStart - 12, vCenter, 0)
     return {
       key: dim.key,
       label: dim.label,
       swatch: dim.top,
       x: pos.x,
       y: pos.y,
-      estWidth: estimateSvgTextWidth(dim.label, 10),
+      estWidth: estimateSvgTextWidth(dim.label, 11.5),
     }
   })
 
-  const colDelayStep = count <= 1 ? 0 : Math.min(34, Math.max(18, Math.round(480 / (count - 1))))
+  const colStepMs = count <= 8 ? 32 : count <= 14 ? 26 : 20
   const towers = []
   for (let rIdx = 0; rIdx < dims.length; rIdx += 1) {
     const dim = dims[rIdx]
@@ -359,7 +360,7 @@ const scene = computed(() => {
 
       const baseCenter = project((u0 + u1) / 2, (v0 + v1) / 2, 0)
       const roofCenter = project((u0 + u1) / 2, (v0 + v1) / 2, h)
-      const riseDelay = Math.round(mIdx * colDelayStep + rIdx * 34)
+      const riseDelay = getCappedStaggerMs(mIdx, colStepMs, 340) + rIdx * 28
 
       towers.push({
         id: `${m.monthKey}-${dim.key}`,
@@ -390,11 +391,11 @@ const scene = computed(() => {
     p00, p10, p11, p01, b10, b11, b01,
     postTop,
     project(uStart, vStart, maxZ + 14),
-    ...towers.map((tw) => ({ x: tw.roofCenter.x, y: tw.roofCenter.y - 16 })),
+    ...towers.map((tw) => ({ x: tw.roofCenter.x, y: tw.roofCenter.y - 18 })),
   ]
   const leftEdges = [
     ...geomPoints.map((p) => p.x),
-    ...rowLabels.map((r) => r.x - 8 - r.estWidth),
+    ...rowLabels.map((r) => r.x - 9 - r.estWidth),
     ...elevationTicks.map((t) => t.labelX - t.estWidth),
     ...monthStrips.map((s) => s.labelPos.x - s.estWidth / 2),
   ]
@@ -405,7 +406,7 @@ const scene = computed(() => {
   const topEdges = geomPoints.map((p) => p.y)
   const bottomEdges = [
     ...geomPoints.map((p) => p.y),
-    ...monthStrips.map((s) => s.labelPos.y + 4),
+    ...monthStrips.map((s) => s.labelPos.y + 6),
   ]
 
   const minX = Math.floor(Math.min(...leftEdges) - 14)
@@ -435,7 +436,7 @@ const visibleMonthLabelKeys = computed(() => {
   const activeKey = props.activeMonth || ''
 
   const accepted = []
-  const minGapPad = 14
+  const minGapPad = 16
   const canPlace = (cand) =>
     accepted.every(
       (p) => Math.abs(cand.labelPos.x - p.labelPos.x) >= (cand.estWidth + p.estWidth) / 2 + minGapPad,
@@ -653,7 +654,7 @@ function handleSelectMonth(monthKey) {
             <span class="cursor-heading">
               <span
                 class="cursor-beacon"
-                :style="{ backgroundColor: cursorInfo.accent, boxShadow: `0 0 8px ${cursorInfo.accent}` }"
+                :style="{ backgroundColor: cursorInfo.accent }"
                 aria-hidden="true"
               />
               <span class="cursor-title mono-meta" :title="cursorInfo.title">{{ cursorInfo.title }}</span>
@@ -802,8 +803,8 @@ function handleSelectMonth(monthKey) {
           <g v-for="rl in scene.rowLabels" :key="`rl-${rl.key}`" class="svg-row-label">
             <rect :x="rl.x - 3" :y="rl.y - 3" width="5" height="5" :fill="rl.swatch" />
             <text
-              :x="rl.x - 8"
-              :y="rl.y + 3"
+              :x="rl.x - 9"
+              :y="rl.y + 4"
               text-anchor="end"
               class="svg-dim-text"
               :class="{ 'is-focused': focusedDim === rl.key }"
@@ -821,9 +822,9 @@ function handleSelectMonth(monthKey) {
           >
             <rect
               :x="strip.labelPos.x - strip.badgeWidth / 2"
-              :y="strip.labelPos.y - 10.5"
+              :y="strip.labelPos.y - 12"
               :width="strip.badgeWidth"
-              height="14.5"
+              height="16.5"
               fill="#0D192C"
               stroke="rgba(228, 208, 164, 0.72)"
               stroke-width="0.85"
@@ -943,7 +944,7 @@ function handleSelectMonth(monthKey) {
                 <text
                   v-if="isTowerHovered(tw)"
                   :x="tw.roofCenter.x"
-                  :y="tw.roofCenter.y - 8"
+                  :y="tw.roofCenter.y - 9"
                   text-anchor="middle"
                   class="svg-hover-val"
                 >
@@ -1016,7 +1017,7 @@ function handleSelectMonth(monthKey) {
   padding: 5px 10px;
   border: 1px solid rgba(203, 213, 225, 0.20);
   background: linear-gradient(180deg, rgba(30, 56, 96, 0.56), rgba(18, 34, 60, 0.66));
-  color: #CBD5E1;
+  color: var(--stage-muted);
   font-size: 11.5px;
   cursor: pointer;
   white-space: nowrap;
@@ -1092,7 +1093,7 @@ function handleSelectMonth(monthKey) {
   width: 5px;
   height: 5px;
   background-color: var(--brass-bright);
-  box-shadow: 0 0 6px rgba(207, 175, 112, 0.78);
+  outline: 1px solid rgba(244, 246, 250, 0.28);
   flex-shrink: 0;
 }
 
@@ -1129,14 +1130,15 @@ function handleSelectMonth(monthKey) {
   width: 6px;
   height: 6px;
   transform: rotate(45deg);
+  outline: 1px solid rgba(244, 246, 250, 0.28);
   flex-shrink: 0;
 }
 
 .cursor-title { min-width: 0; font-size: 11.5px; color: var(--stage-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cursor-val { font-size: 13px; font-weight: 700; white-space: nowrap; flex-shrink: 0; }
-.cursor-sub { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; font-size: 11px; color: #CBD5E1; }
+.cursor-sub { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; font-size: 11.5px; color: var(--stage-muted); }
 .cursor-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cursor-hint { font-size: 10.5px; color: #CBD5E1; opacity: 0.82; white-space: nowrap; flex-shrink: 0; }
+.cursor-hint { font-size: 11.5px; color: var(--stage-muted); opacity: 0.86; white-space: nowrap; flex-shrink: 0; }
 
 .skyline-viewport {
   width: 100%;
@@ -1189,18 +1191,18 @@ function handleSelectMonth(monthKey) {
 .tower-slot.is-receded { opacity: 0.78; }
 
 .tower-footprint {
-  transition: fill 170ms var(--ease-snap), stroke 170ms var(--ease-snap), stroke-width 170ms var(--ease-snap);
+  transition: fill 220ms var(--ease-out-expo), stroke 200ms var(--ease-out-expo), stroke-width 200ms var(--ease-out-expo);
 }
 
 .tower-riser {
   transform-box: view-box;
-  animation: skyline-tower-rise 500ms var(--ease-out-expo) var(--rise-delay, 0ms) both;
+  animation: skyline-tower-rise 540ms var(--ease-out-expo) var(--rise-delay, 0ms) both;
 }
 
 .iso-tower {
   cursor: pointer;
-  transform: translateY(0);
-  transition: transform 210ms var(--ease-out-expo);
+  transform: translate3d(0, 0, 0);
+  transition: transform 240ms var(--ease-out-expo), filter 200ms var(--ease-editorial);
 }
 
 .iso-tower:focus:not(:focus-visible) { outline: none; }
@@ -1209,48 +1211,49 @@ function handleSelectMonth(monthKey) {
 
 .iso-tower.is-month-spotlight,
 .iso-tower.is-month-active {
-  transform: translateY(-4px);
+  transform: translate3d(0, -4.5px, 0);
 }
 
 .iso-tower.is-zero.is-month-spotlight,
 .iso-tower.is-zero.is-month-active {
-  transform: translateY(-2px);
+  transform: translate3d(0, -2.5px, 0);
 }
 
 .iso-tower:hover,
 .iso-tower.is-hovered,
 .iso-tower:focus-visible {
-  transform: translateY(-6px);
+  transform: translate3d(0, -7px, 0);
+  filter: brightness(1.06);
 }
 
 .iso-tower.is-zero:hover,
 .iso-tower.is-zero.is-hovered,
 .iso-tower.is-zero:focus-visible {
-  transform: translateY(-3px);
+  transform: translate3d(0, -3.5px, 0);
 }
 
 .tower-top-face {
-  transition: fill 160ms var(--ease-snap), stroke 160ms var(--ease-snap), stroke-width 160ms var(--ease-snap);
+  transition: fill 180ms var(--ease-editorial), stroke 180ms var(--ease-editorial), stroke-width 180ms var(--ease-editorial);
 }
 
 .tower-top-sheen {
   opacity: 0;
   pointer-events: none;
-  transition: opacity 180ms var(--ease-editorial);
+  transition: opacity 220ms var(--ease-out-expo);
 }
 
 .tower-top-sheen.is-lit { opacity: 0.72; }
 .tower-top-sheen.is-peak { opacity: 0.96; }
 
-.svg-datum-text { font-family: var(--font-mono); font-size: 9px; fill: rgba(203, 213, 225, 0.54); }
-.svg-dim-text { font-family: var(--font-sans); font-size: 9.5px; fill: #CBD5E1; transition: fill 140ms var(--ease-snap); }
+.svg-datum-text { font-family: var(--font-mono); font-size: 11.5px; fill: rgba(203, 213, 225, 0.62); }
+.svg-dim-text { font-family: var(--font-sans); font-size: 11.5px; fill: var(--stage-muted); transition: fill 140ms var(--ease-snap); }
 .svg-dim-text.is-focused { fill: var(--stage-ink); font-weight: 600; }
-.svg-month-text { font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; fill: #CBD5E1; transition: fill 140ms var(--ease-snap); }
+.svg-month-text { font-family: var(--font-mono); font-size: 11.5px; font-weight: 500; fill: var(--stage-muted); transition: fill 140ms var(--ease-snap); }
 .svg-month-text.is-active { fill: #F6E3BC; font-weight: 700; }
 
 .svg-hover-val {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   fill: #FFF4D6;
   pointer-events: none;
@@ -1280,7 +1283,7 @@ function handleSelectMonth(monthKey) {
   border-right: 1px solid rgba(203, 213, 225, 0.12);
   border-bottom: 2px solid transparent;
   background-color: transparent;
-  color: #CBD5E1;
+  color: var(--stage-muted);
   font-size: 11.5px;
   cursor: pointer;
   white-space: nowrap;
@@ -1310,19 +1313,19 @@ function handleSelectMonth(monthKey) {
 }
 
 .ruler-mk { font-weight: 600; }
-.ruler-cnt { color: var(--brass-bright); font-size: 11px; }
+.ruler-cnt { color: var(--brass-bright); font-size: 11.5px; }
 
 @keyframes skyline-tower-rise {
   0% {
     opacity: 0;
-    transform: scaleY(0.08);
+    transform: translate3d(0, 6px, 0) scaleY(0.06);
   }
-  38% {
+  32% {
     opacity: 1;
   }
   100% {
     opacity: 1;
-    transform: scaleY(1);
+    transform: translate3d(0, 0, 0) scaleY(1);
   }
 }
 

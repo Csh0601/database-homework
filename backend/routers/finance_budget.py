@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import math
 import random
+import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
+import backend.auth as auth_mod
 from backend.auth import (
     get_current_user,
     require_committee,
@@ -34,6 +38,7 @@ from backend.utils import (
     ensure_same_class,
     first_non_empty,
     normalize_date_str,
+    parse_approval_decision,
     require_actor_id,
     resolve_user_class_id,
     to_float,
@@ -46,77 +51,208 @@ require_committee_or_teacher = require_roles("COMMITTEE", "TEACHER")
 
 _DEFAULT_TERM_NAME = "2026-2027学年第一学期"
 _DEFAULT_PAY_CHANNEL = "支付宝班级小荷包"
-_VALID_DECISIONS = {"APPROVED", "REJECTED"}
+_MONTH_KEY_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_FORBIDDEN_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
-class CreateFeeBatchRequest(BaseModel):
+def _reject_control_chars(value: Optional[str], field_label: str = "查询参数") -> Optional[str]:
+    """拦截查询参数中的空字节及非法控制字符，并安全去除首尾空白。"""
+    if value is None:
+        return None
+    if _FORBIDDEN_CONTROL_CHARS_RE.search(value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field_label}包含非法空字节或控制字符",
+        )
+    return value.strip()
+
+
+class _SanitizedBaseModel(BaseModel):
+    @field_validator("*", mode="before")
+    @classmethod
+    def _sanitize_input_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, str):
+            if _FORBIDDEN_CONTROL_CHARS_RE.search(value):
+                raise ValueError("输入内容包含非法空字节或控制字符")
+            return value.strip()
+        if isinstance(value, bool):
+            raise ValueError("数值或文本字段不允许传入布尔值")
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="数值参数必须为有限实数，禁止 NaN 或 Infinity",
+                )
+            return value
+        return value
+
+
+def _resolve_class_info(class_id: int, user: Dict[str, Any]) -> Dict[str, Any]:
+    """安全解析当前班级基础元信息（用于多年级总览与打印抬头，不含任何敏感财务字段）。"""
+    if (
+        to_int(user.get("class_id"), 0) == class_id
+        and user.get("class_code")
+        and user.get("class_name")
+        and user.get("grade_year") is not None
+    ):
+        return {
+            "class_id": class_id,
+            "class_code": str(user["class_code"]),
+            "class_name": str(user["class_name"]),
+            "grade_year": to_int(user["grade_year"]),
+        }
+
+    get_cached_classes = getattr(auth_mod, "get_cached_class_list", None)
+    if callable(get_cached_classes):
+        cached_classes = get_cached_classes()
+        matched = next(
+            (c for c in (cached_classes or []) if to_int(c.get("class_id"), 0) == class_id),
+            None,
+        )
+        if matched is not None:
+            return {
+                "class_id": to_int(matched.get("class_id"), class_id),
+                "class_code": str(matched.get("class_code") or ""),
+                "class_name": str(matched.get("class_name") or ""),
+                "grade_year": to_int(matched.get("grade_year"), 0),
+            }
+
+    row = query_one(
+        "SELECT class_id, class_code, class_name, grade_year FROM class_info WHERE class_id = %s LIMIT 1",
+        (class_id,),
+        tag="查询当前班级基础元信息（班费总览与打印抬头）",
+    )
+    if row:
+        return {
+            "class_id": to_int(row.get("class_id"), class_id),
+            "class_code": str(row.get("class_code") or ""),
+            "class_name": str(row.get("class_name") or ""),
+            "grade_year": to_int(row.get("grade_year"), 0),
+        }
+    return {
+        "class_id": class_id,
+        "class_code": str(user.get("class_code") or ""),
+        "class_name": str(user.get("class_name") or ""),
+        "grade_year": to_int(user.get("grade_year"), 0),
+    }
+
+
+def _compute_monthly_cashflow_from_transactions(
+    transactions: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """基于全量资金流水在内存中用 Decimal 精确聚合月度现金流，避免重复扫描 fund_transaction。"""
+    buckets: Dict[str, List[Decimal]] = {}
+    for tx in transactions:
+        raw_time = str(tx.get("trans_time") or "")
+        month = raw_time[:7]
+        if not month:
+            continue
+        inc_exp = buckets.setdefault(month, [Decimal("0.00"), Decimal("0.00")])
+        amt = Decimal(str(tx.get("amount") if tx.get("amount") is not None else "0.00"))
+        ttype = str(tx.get("trans_type") or "").upper()
+        if ttype == "INCOME":
+            inc_exp[0] += amt
+        elif ttype == "EXPENSE":
+            inc_exp[1] += amt
+
+    result: List[Dict[str, Any]] = []
+    running = Decimal("0.00")
+    for month in sorted(buckets.keys()):
+        inc, exp = buckets[month]
+        net = inc - exp
+        running += net
+        inc_f = round(float(inc), 2)
+        exp_f = round(float(exp), 2)
+        net_f = round(float(net), 2)
+        end_f = round(float(running), 2)
+        result.append(
+            {
+                "month": month,
+                "income": 0.0 if inc_f == 0 else inc_f,
+                "expense": 0.0 if exp_f == 0 else exp_f,
+                "net": 0.0 if net_f == 0 else net_f,
+                "ending_balance": 0.0 if end_f == 0 else end_f,
+            }
+        )
+    return result
+
+
+class CreateFeeBatchRequest(_SanitizedBaseModel):
     batch_title: str = Field(..., min_length=2, max_length=120, description="班费收缴批次标题")
     term_name: str = Field(default=_DEFAULT_TERM_NAME, max_length=40, description="所属学年学期")
-    amount_per_student: float = Field(..., gt=0, le=10000, description="人均应缴标准（元）")
-    due_date: str = Field(..., description="班费缴纳截止日期 (YYYY-MM-DD)")
+    amount_per_student: float = Field(
+        ...,
+        gt=0,
+        le=10000,
+        allow_inf_nan=False,
+        description="人均应缴标准（元）",
+    )
+    due_date: str = Field(..., max_length=32, description="班费缴纳截止日期 (YYYY-MM-DD)")
 
 
-class PayFeeBatchRequest(BaseModel):
+class PayFeeBatchRequest(_SanitizedBaseModel):
     student_id: Optional[int] = Field(default=None, ge=1, description="目标学生 ID（班委代核验时可指定）")
     pay_channel: Optional[str] = Field(default=_DEFAULT_PAY_CHANNEL, max_length=30, description="缴费渠道")
     channel: Optional[str] = Field(default=None, max_length=30, description="兼容字段：缴费渠道")
 
 
-class CreateBudgetRequest(BaseModel):
+class CreateBudgetRequest(_SanitizedBaseModel):
     term_name: str = Field(default=_DEFAULT_TERM_NAME, max_length=40, description="预算所属学年学期")
     budget_title: str = Field(..., min_length=2, max_length=120, description="专项预算项目标题")
     budget_category: str = Field(default="学术科创", max_length=50, description="预算科目类别")
-    planned_amount: float = Field(..., gt=0, le=100000, description="核定专项预算总额度（元）")
-    budget_desc: Optional[str] = Field(default=None, description="预算编制依据与测算明细说明")
-    description: Optional[str] = Field(default=None, description="兼容字段：预算编制说明")
+    planned_amount: float = Field(
+        ...,
+        gt=0,
+        le=100000,
+        allow_inf_nan=False,
+        description="核定专项预算总额度（元）",
+    )
+    budget_desc: Optional[str] = Field(default=None, max_length=5000, description="预算编制依据与测算明细说明")
+    description: Optional[str] = Field(default=None, max_length=5000, description="兼容字段：预算编制说明")
 
 
-class ReviewBudgetRequest(BaseModel):
-    decision: Optional[str] = Field(default=None, description="审批决定：APPROVED / REJECTED")
-    approval_status: Optional[str] = Field(default=None, description="兼容字段：APPROVED / REJECTED")
-    status: Optional[str] = Field(default=None, description="兼容字段：APPROVED / REJECTED")
+class ReviewBudgetRequest(_SanitizedBaseModel):
+    decision: Optional[str] = Field(default=None, max_length=20, description="审批决定：APPROVED / REJECTED")
+    approval_status: Optional[str] = Field(default=None, max_length=20, description="兼容字段：APPROVED / REJECTED")
+    status: Optional[str] = Field(default=None, max_length=20, description="兼容字段：APPROVED / REJECTED")
     comment: Optional[str] = Field(default="", max_length=255, description="指导教师审批意见")
     approval_comment: Optional[str] = Field(default=None, max_length=255, description="兼容字段：审批意见")
     opinion: Optional[str] = Field(default=None, max_length=255, description="兼容字段：审批意见")
 
 
-class CreateClaimRequest(BaseModel):
+class CreateClaimRequest(_SanitizedBaseModel):
     budget_id: int = Field(..., ge=1, description="所挂靠专项预算 ID")
     claim_title: Optional[str] = Field(default=None, max_length=120, description="报销事项标题")
     title: Optional[str] = Field(default=None, max_length=120, description="兼容字段：报销标题")
-    claim_amount: Optional[float] = Field(default=None, gt=0, le=100000, description="申请报销金额（元）")
-    amount: Optional[float] = Field(default=None, gt=0, le=100000, description="兼容字段：申请金额")
+    claim_amount: Optional[float] = Field(
+        default=None,
+        gt=0,
+        le=100000,
+        allow_inf_nan=False,
+        description="申请报销金额（元）",
+    )
+    amount: Optional[float] = Field(
+        default=None,
+        gt=0,
+        le=100000,
+        allow_inf_nan=False,
+        description="兼容字段：申请金额",
+    )
     invoice_no: Optional[str] = Field(default=None, max_length=60, description="电子发票号码或凭证号")
     receipt_no: Optional[str] = Field(default=None, max_length=60, description="兼容字段：票据或支付单号")
     vendor_name: Optional[str] = Field(default=None, max_length=120, description="开票商户/收款单位全称")
-    expense_date: Optional[str] = Field(default=None, description="实际消费发生日期 (YYYY-MM-DD)")
-    claim_reason: Optional[str] = Field(default=None, description="采购物资清单与用途说明")
-    reason: Optional[str] = Field(default=None, description="兼容字段：用途说明")
+    expense_date: Optional[str] = Field(default=None, max_length=32, description="实际消费发生日期 (YYYY-MM-DD)")
+    claim_reason: Optional[str] = Field(default=None, max_length=5000, description="采购物资清单与用途说明")
+    reason: Optional[str] = Field(default=None, max_length=5000, description="兼容字段：用途说明")
 
 
-class AuditClaimRequest(BaseModel):
-    decision: Optional[str] = Field(default=None, description="财务终审决定：APPROVED / REJECTED")
-    audit_status: Optional[str] = Field(default=None, description="兼容字段：APPROVED / REJECTED")
-    status: Optional[str] = Field(default=None, description="兼容字段：APPROVED / REJECTED")
+class AuditClaimRequest(_SanitizedBaseModel):
+    decision: Optional[str] = Field(default=None, max_length=20, description="财务终审决定：APPROVED / REJECTED")
+    audit_status: Optional[str] = Field(default=None, max_length=20, description="兼容字段：APPROVED / REJECTED")
+    status: Optional[str] = Field(default=None, max_length=20, description="兼容字段：APPROVED / REJECTED")
     opinion: Optional[str] = Field(default="", max_length=255, description="审批教师审核意见")
     audit_opinion: Optional[str] = Field(default=None, max_length=255, description="兼容字段：审核意见")
     comment: Optional[str] = Field(default=None, max_length=255, description="兼容字段：审核意见")
-
-
-def _parse_approval_decision(
-    decision_candidates: Tuple[Optional[str], ...],
-    comment_candidates: Tuple[Optional[str], ...],
-    *,
-    invalid_detail: str,
-    default_approved: str,
-    default_rejected: str,
-) -> Tuple[str, str]:
-    decision = first_non_empty(*decision_candidates).upper()
-    if decision not in _VALID_DECISIONS:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=invalid_detail)
-    fallback = default_approved if decision == "APPROVED" else default_rejected
-    comment = first_non_empty(*comment_candidates, default=fallback)
-    return decision, comment
 
 
 def _pop_my_payment(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -342,12 +478,14 @@ def get_finance_overview(
     trans_offset: int = Query(
         default=0,
         ge=0,
+        le=100000,
         description="可选：资金流水分页偏移量",
     ),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     role = str(user.get("role") or "").upper()
     class_id = resolve_user_class_id(user)
+    class_info = _resolve_class_info(class_id, user)
     my_sid = to_int(user.get("student_id"), 0)
 
     # RBAC 隔离：STUDENT 隐藏总账/恒等核验/全班流水/月度现金流与预算额度，仅返回可申报科目、本人缴费与本人报销
@@ -382,6 +520,7 @@ def get_finance_overview(
         return {
             "view_scope": "STUDENT_APPLY",
             "nav_label": "班费申请",
+            "class_info": class_info,
             "account": None,
             "identity_check": None,
             "budgets": student_budgets,
@@ -440,9 +579,16 @@ def get_finance_overview(
     if transactions_total == 0 and transactions:
         transactions_total = len(transactions)
 
+    monthly_cashflow = (
+        _compute_monthly_cashflow_from_transactions(transactions)
+        if (trans_limit is None and trans_offset == 0)
+        else fetch_monthly_cashflow(class_id)
+    )
+
     return {
         "view_scope": "MANAGEMENT",
         "nav_label": "班费管理",
+        "class_info": class_info,
         "account": account,
         "identity_check": fund_bundle["identity_check"],
         "budgets": fetch_management_budgets(class_id),
@@ -450,7 +596,7 @@ def get_finance_overview(
         "claims": fetch_claims_with_budget_risk(class_id),
         "transactions": transactions,
         "transactions_total": transactions_total,
-        "monthly_cashflow": fetch_monthly_cashflow(class_id),
+        "monthly_cashflow": monthly_cashflow,
     }
 
 
@@ -608,6 +754,8 @@ def create_fee_collection_batch(
 
     term_name = first_non_empty(body.term_name, default=_DEFAULT_TERM_NAME)
     amount = to_float(body.amount_per_student, 0.0, 2)
+    if not math.isfinite(amount) or amount <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="人均应缴标准必须为大于 0 的有效金额（精确到分）")
     due_date_str = normalize_date_str(body.due_date, "缴纳截止日期")
 
     with transaction(tag="TX_CREATE_FEE_BATCH") as tx:
@@ -756,6 +904,13 @@ def create_fund_budget(
             detail="请填写专项预算编制依据与测算明细说明",
         )
 
+    planned_amount = to_float(body.planned_amount, 0.0, 2)
+    if not math.isfinite(planned_amount) or planned_amount <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="专项预算核定金额必须为大于 0 的有效金额（精确到分）",
+        )
+
     account_id = get_class_fund_account_id(class_id)
     new_budget_id = execute_write(
         """
@@ -773,7 +928,7 @@ def create_fund_budget(
             first_non_empty(body.term_name, default=_DEFAULT_TERM_NAME),
             budget_title,
             first_non_empty(body.budget_category, default="学术科创"),
-            to_float(body.planned_amount, 0.0, 2),
+            planned_amount,
             desc,
         ),
         tag="INSERT_FUND_BUDGET",
@@ -793,12 +948,19 @@ def review_fund_budget(
     user: Dict[str, Any] = Depends(require_teacher),
 ) -> Dict[str, Any]:
     teacher_id = require_actor_id(user, "teacher_id")
-    raw_decision, comment = _parse_approval_decision(
-        (body.decision, body.approval_status, body.status),
-        (body.comment, body.approval_comment, body.opinion),
+    raw_decision = parse_approval_decision(
+        first_non_empty(body.decision, body.approval_status, body.status),
         invalid_detail="审批决定必须为 APPROVED（批准）或 REJECTED（驳回）",
-        default_approved="预算测算合理，契合班级建设规划，批准立项执行。",
-        default_rejected="预算测算依据不足，请重新调整明细后申报。",
+    )
+    comment = first_non_empty(
+        body.comment,
+        body.approval_comment,
+        body.opinion,
+        default=(
+            "预算测算合理，契合班级建设规划，批准立项执行。"
+            if raw_decision == "APPROVED"
+            else "预算测算依据不足，请重新调整明细后申报。"
+        ),
     )
 
     with transaction(tag="TX_REVIEW_FUND_BUDGET") as tx:
@@ -882,9 +1044,11 @@ def create_expense_claim(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="报销事项标题不能为空")
 
     raw_amt = body.claim_amount if body.claim_amount is not None else body.amount
-    if raw_amt is None or to_float(raw_amt) <= 0:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="申请报销金额必须大于 0 元")
+    if raw_amt is None or not math.isfinite(float(raw_amt)):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="申请报销金额必须为大于 0 元的有效数字")
     claim_amount = to_float(raw_amt, 0.0, 2)
+    if not math.isfinite(claim_amount) or claim_amount <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="申请报销金额必须大于 0 元（精确到分）")
 
     claim_reason = first_non_empty(body.claim_reason, body.reason)
     if len(claim_reason) < 2:
@@ -954,6 +1118,70 @@ def create_expense_claim(
     }
 
 
+@router.delete("/claims/{claim_id}")
+def withdraw_pending_expense_claim(
+    claim_id: int,
+    user: Dict[str, Any] = Depends(require_student_or_committee),
+) -> Dict[str, Any]:
+    my_sid = require_actor_id(user, "student_id")
+
+    with transaction(tag="TX_WITHDRAW_EXPENSE_CLAIM") as tx:
+        claim_row = tx.query_one(
+            """
+            SELECT
+                claim_id,
+                budget_id,
+                applicant_id,
+                claim_no,
+                claim_title,
+                audit_status
+            FROM expense_claim
+            WHERE claim_id = %s
+            FOR UPDATE
+            """,
+            (claim_id,),
+            tag="LOCK_EXPENSE_CLAIM_FOR_WITHDRAW",
+        )
+        if not claim_row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"未找到报销申请单 (claim_id={claim_id})",
+            )
+        if to_int(claim_row.get("applicant_id")) != my_sid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="RBAC 权限拦截：仅报销申请提交人本人可撤回待审申请",
+            )
+        if claim_row.get("audit_status") != "PENDING":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该报销申请已完成审定，不可撤回",
+            )
+
+        affected = tx.execute_write(
+            """
+            DELETE FROM expense_claim
+            WHERE claim_id = %s
+              AND applicant_id = %s
+              AND audit_status = 'PENDING'
+            """,
+            (claim_id, my_sid),
+            tag="DELETE_PENDING_EXPENSE_CLAIM",
+        )
+        if affected == 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该报销申请已完成审定，不可撤回",
+            )
+
+    return {
+        "ok": True,
+        "claim_id": claim_id,
+        "claim_no": claim_row.get("claim_no"),
+        "message": "已撤回待审班费报销申请",
+    }
+
+
 @router.post("/claims/{claim_id}/audit")
 def audit_expense_claim(
     claim_id: int,
@@ -961,12 +1189,19 @@ def audit_expense_claim(
     user: Dict[str, Any] = Depends(require_teacher),
 ) -> Dict[str, Any]:
     teacher_id = require_actor_id(user, "teacher_id")
-    raw_decision, opinion = _parse_approval_decision(
-        (body.decision, body.audit_status, body.status),
-        (body.opinion, body.audit_opinion, body.comment),
+    raw_decision = parse_approval_decision(
+        first_non_empty(body.decision, body.audit_status, body.status),
         invalid_detail="财务终审决定必须为 APPROVED（批准核销）或 REJECTED（驳回）",
-        default_approved="电子发票与物资清单核对无误，符合阳光班费规定，准予核销入账。",
-        default_rejected="不符合专项预算额度或阳光班费票据管理规定，予以驳回。",
+    )
+    opinion = first_non_empty(
+        body.opinion,
+        body.audit_opinion,
+        body.comment,
+        default=(
+            "电子发票与物资清单核对无误，符合阳光班费规定，准予核销入账。"
+            if raw_decision == "APPROVED"
+            else "不符合专项预算额度或阳光班费票据管理规定，予以驳回。"
+        ),
     )
 
     with transaction(tag="TX_AUDIT_EXPENSE_CLAIM") as tx:
@@ -1082,33 +1317,75 @@ def test_tamper_immutable_transaction(
 
 @router.get("/olap-rollup", summary="MySQL 8.0 WITH ROLLUP 多维财务决算与月度现金流汇总")
 def get_finance_olap_rollup(
+    month: Optional[str] = Query(
+        default=None,
+        max_length=16,
+        description="可选：按年月筛选明细与月度决算 (格式 YYYY-MM，如 2026-03)",
+    ),
     user: Dict[str, Any] = Depends(require_committee_or_teacher),
 ) -> Dict[str, Any]:
     class_id = resolve_user_class_id(user)
+    class_info = _resolve_class_info(class_id, user)
     account_id = get_class_fund_account_id(
         class_id,
         not_found_detail="未找到本班阳光班费专户，无法生成多维决算报表",
         tag="获取本班阳光班费专户 ID (OLAP WITH ROLLUP)",
     )
 
-    raw_category_rollup = query_all(
-        """
-        SELECT
-            CASE WHEN GROUPING(b.budget_category) = 1 THEN '全班总计' ELSE b.budget_category END AS budget_category,
-            CASE WHEN GROUPING(c.audit_status) = 1 THEN '分类小计' ELSE c.audit_status END AS audit_status,
-            GROUPING(b.budget_category) AS is_grand_total,
-            GROUPING(c.audit_status) AS is_subtotal,
-            COUNT(c.claim_id) AS claim_count,
-            ROUND(COALESCE(SUM(c.claim_amount), 0), 2) AS total_claim_amount,
-            ROUND(COALESCE(AVG(c.claim_amount), 0), 2) AS avg_claim_amount
-        FROM expense_claim c
-        JOIN fund_budget b ON b.budget_id = c.budget_id
-        WHERE b.account_id = %s
-        GROUP BY b.budget_category, c.audit_status WITH ROLLUP
-        """,
-        (account_id,),
-        tag="OLAP_ROLLUP_CATEGORY_AUDIT_STATUS",
-    )
+    selected_month: Optional[str] = None
+    if month is not None:
+        cleaned_month = _reject_control_chars(month, "月份参数") or ""
+        if cleaned_month and cleaned_month.upper() != "ALL":
+            if not _MONTH_KEY_RE.fullmatch(cleaned_month):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="月份参数格式不正确，请使用 YYYY-MM 格式（如 2026-03）",
+                )
+            selected_month = cleaned_month
+
+    if selected_month:
+        month_start = f"{selected_month}-01"
+        raw_category_rollup = query_all(
+            """
+            SELECT
+                CASE WHEN GROUPING(b.budget_category) = 1 THEN '全班总计' ELSE b.budget_category END AS budget_category,
+                CASE WHEN GROUPING(c.audit_status) = 1 THEN '分类小计' ELSE c.audit_status END AS audit_status,
+                GROUPING(b.budget_category) AS is_grand_total,
+                GROUPING(c.audit_status) AS is_subtotal,
+                COUNT(c.claim_id) AS claim_count,
+                ROUND(COALESCE(SUM(c.claim_amount), 0), 2) AS total_claim_amount,
+                ROUND(COALESCE(AVG(c.claim_amount), 0), 2) AS avg_claim_amount,
+                ROUND(COALESCE(SUM(CASE WHEN c.audit_status = 'APPROVED' THEN c.claim_amount ELSE 0 END), 0), 2) AS approved_amount
+            FROM expense_claim c
+            JOIN fund_budget b ON b.budget_id = c.budget_id
+            WHERE b.account_id = %s
+              AND c.expense_date >= %s
+              AND c.expense_date < DATE_ADD(%s, INTERVAL 1 MONTH)
+            GROUP BY b.budget_category, c.audit_status WITH ROLLUP
+            """,
+            (account_id, month_start, month_start),
+            tag="OLAP_ROLLUP_CATEGORY_AUDIT_STATUS_BY_MONTH",
+        )
+    else:
+        raw_category_rollup = query_all(
+            """
+            SELECT
+                CASE WHEN GROUPING(b.budget_category) = 1 THEN '全班总计' ELSE b.budget_category END AS budget_category,
+                CASE WHEN GROUPING(c.audit_status) = 1 THEN '分类小计' ELSE c.audit_status END AS audit_status,
+                GROUPING(b.budget_category) AS is_grand_total,
+                GROUPING(c.audit_status) AS is_subtotal,
+                COUNT(c.claim_id) AS claim_count,
+                ROUND(COALESCE(SUM(c.claim_amount), 0), 2) AS total_claim_amount,
+                ROUND(COALESCE(AVG(c.claim_amount), 0), 2) AS avg_claim_amount,
+                ROUND(COALESCE(SUM(CASE WHEN c.audit_status = 'APPROVED' THEN c.claim_amount ELSE 0 END), 0), 2) AS approved_amount
+            FROM expense_claim c
+            JOIN fund_budget b ON b.budget_id = c.budget_id
+            WHERE b.account_id = %s
+            GROUP BY b.budget_category, c.audit_status WITH ROLLUP
+            """,
+            (account_id,),
+            tag="OLAP_ROLLUP_CATEGORY_AUDIT_STATUS",
+        )
 
     category_rollup = [
         {
@@ -1119,48 +1396,174 @@ def get_finance_olap_rollup(
             "claim_count": to_int(r.get("claim_count")),
             "total_claim_amount": to_float(r.get("total_claim_amount"), 0.0, 2),
             "avg_claim_amount": to_float(r.get("avg_claim_amount"), 0.0, 2),
+            "approved_amount": to_float(r.get("approved_amount"), 0.0, 2),
         }
         for r in raw_category_rollup
     ]
+    category_subtotals = [
+        row
+        for row in category_rollup
+        if row["is_subtotal"] == 1 and row["is_grand_total"] == 0
+    ]
 
-    raw_monthly_rollup = query_all(
+    # 覆盖索引 idx_fund_trans_acc_ym_type_amt(account_id, trans_ym, trans_type, amount) 消除全表扫描与临时表
+    raw_all_monthly = query_all(
         """
         SELECT
-            CASE WHEN GROUPING(ym) = 1 THEN '累计总计' ELSE ym END AS month_key,
-            GROUPING(ym) AS is_grand_total,
+            CASE WHEN GROUPING(ft.trans_ym) = 1 THEN '累计总计' ELSE ft.trans_ym END AS month_key,
+            GROUPING(ft.trans_ym) AS is_grand_total,
             COUNT(*) AS trans_count,
-            ROUND(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE 0 END), 2) AS income_total,
-            ROUND(SUM(CASE WHEN trans_type = 'EXPENSE' THEN amount ELSE 0 END), 2) AS expense_total,
-            ROUND(SUM(CASE WHEN trans_type = 'INCOME' THEN amount ELSE -amount END), 2) AS net_cashflow
-        FROM (
-            SELECT DATE_FORMAT(trans_time, '%%Y-%%m') AS ym, trans_type, amount
-            FROM fund_transaction
-            WHERE account_id = %s
-        ) t
-        GROUP BY ym WITH ROLLUP
+            ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE 0 END), 0), 2) AS income_total,
+            ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'EXPENSE' THEN ft.amount ELSE 0 END), 0), 2) AS expense_total,
+            ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE -ft.amount END), 0), 2) AS net_cashflow
+        FROM fund_transaction ft
+        WHERE ft.account_id = %s
+        GROUP BY ft.trans_ym WITH ROLLUP
         """,
         (account_id,),
-        tag="OLAP_ROLLUP_MONTHLY_CASHFLOW",
+        tag="OLAP_ROLLUP_MONTHLY_CASHFLOW_STORED_YM",
     )
 
-    monthly_rollup = [
-        {
-            "month_key": str(r.get("month_key") or ""),
-            "is_grand_total": to_int(r.get("is_grand_total")),
-            "trans_count": to_int(r.get("trans_count")),
-            "income_total": to_float(r.get("income_total"), 0.0, 2),
-            "expense_total": to_float(r.get("expense_total"), 0.0, 2),
-            "net_cashflow": to_float(r.get("net_cashflow"), 0.0, 2),
-        }
-        for r in raw_monthly_rollup
-    ]
+    available_months: List[str] = []
+    full_monthly_enriched: List[Dict[str, Any]] = []
+    grand_total_row: Optional[Dict[str, Any]] = None
+    running_balance = 0.0
+
+    for r in raw_all_monthly:
+        is_grand = to_int(r.get("is_grand_total"))
+        mkey = str(r.get("month_key") or "")
+        inc = to_float(r.get("income_total"), 0.0, 2)
+        exp = to_float(r.get("expense_total"), 0.0, 2)
+        net = to_float(r.get("net_cashflow"), 0.0, 2)
+        cnt = to_int(r.get("trans_count"))
+        if is_grand == 1:
+            grand_total_row = {
+                "month_key": mkey or "累计总计",
+                "is_grand_total": 1,
+                "trans_count": cnt,
+                "income_total": inc,
+                "expense_total": exp,
+                "net_cashflow": net,
+                "opening_balance": 0.0,
+                "closing_balance": round(running_balance, 2),
+            }
+        else:
+            available_months.append(mkey)
+            opening_bal = round(running_balance, 2)
+            closing_bal = round(opening_bal + net, 2)
+            running_balance = closing_bal
+            full_monthly_enriched.append(
+                {
+                    "month_key": mkey,
+                    "is_grand_total": 0,
+                    "trans_count": cnt,
+                    "income_total": inc,
+                    "expense_total": exp,
+                    "net_cashflow": net,
+                    "opening_balance": opening_bal,
+                    "closing_balance": closing_bal,
+                }
+            )
+
+    opening_carryover_row = query_one(
+        """
+        SELECT COALESCE(SUM(amount), 0.00) AS opening_carryover
+        FROM fund_transaction
+        WHERE account_id = %s AND ref_type = 'OPENING'
+        """,
+        (account_id,),
+        tag="查询班费专户期初结转基准金额",
+    )
+    account_opening_carryover = to_float(
+        (opening_carryover_row or {}).get("opening_carryover"), 0.0, 2
+    )
+    account_closing_balance = round(running_balance, 2)
+
+    if selected_month:
+        # 复用全期月度 ROLLUP 汇总结果，在内存中用 Decimal 精确累加该月期初结转与当月收支，省去 2 次 SQL 往返
+        prior_sum = sum(
+            (Decimal(str(m["net_cashflow"])) for m in full_monthly_enriched if m["month_key"] < selected_month),
+            Decimal("0.00"),
+        )
+        period_opening = round(float(prior_sum), 2)
+        if period_opening == 0:
+            period_opening = 0.0
+
+        matched_month = next(
+            (m for m in full_monthly_enriched if m["month_key"] == selected_month),
+            None,
+        )
+        if matched_month is not None:
+            period_income = matched_month["income_total"]
+            period_expense = matched_month["expense_total"]
+            period_net = matched_month["net_cashflow"]
+            period_trans_count = matched_month["trans_count"]
+            closing_bal = round(float(prior_sum + Decimal(str(period_net))), 2)
+            if closing_bal == 0:
+                closing_bal = 0.0
+            monthly_rollup: List[Dict[str, Any]] = [
+                {
+                    "month_key": selected_month,
+                    "is_grand_total": 0,
+                    "trans_count": period_trans_count,
+                    "income_total": period_income,
+                    "expense_total": period_expense,
+                    "net_cashflow": period_net,
+                    "opening_balance": period_opening,
+                    "closing_balance": closing_bal,
+                },
+                {
+                    "month_key": "累计总计",
+                    "is_grand_total": 1,
+                    "trans_count": period_trans_count,
+                    "income_total": period_income,
+                    "expense_total": period_expense,
+                    "net_cashflow": period_net,
+                    "opening_balance": period_opening,
+                    "closing_balance": closing_bal,
+                },
+            ]
+            period_closing = closing_bal
+        else:
+            monthly_rollup = []
+            period_income = 0.0
+            period_expense = 0.0
+            period_net = 0.0
+            period_trans_count = 0
+            period_closing = period_opening
+    else:
+        monthly_rollup = list(full_monthly_enriched)
+        if grand_total_row is not None:
+            monthly_rollup.append(grand_total_row)
+        period_opening = 0.0
+        period_income = grand_total_row["income_total"] if grand_total_row else 0.0
+        period_expense = grand_total_row["expense_total"] if grand_total_row else 0.0
+        period_net = grand_total_row["net_cashflow"] if grand_total_row else 0.0
+        period_trans_count = grand_total_row["trans_count"] if grand_total_row else 0
+        period_closing = account_closing_balance
 
     return {
         "class_id": class_id,
+        "class_info": class_info,
+        "selected_month": selected_month,
+        "available_months": available_months,
+        "period_summary": {
+            "month": selected_month,
+            "opening_balance": period_opening,
+            "opening_carryover": account_opening_carryover,
+            "income_total": period_income,
+            "expense_total": period_expense,
+            "net_cashflow": period_net,
+            "closing_balance": period_closing,
+            "current_balance": account_closing_balance,
+            "trans_count": period_trans_count,
+        },
         "category_rollup": category_rollup,
+        "category_subtotals": category_subtotals,
         "monthly_rollup": monthly_rollup,
         "sql_highlights": [
             "GROUP BY ... WITH ROLLUP",
             "GROUPING() 超聚合标识",
+            "STORED 生成列 trans_ym + 覆盖索引 idx_fund_trans_acc_ym_type_amt",
         ],
     }

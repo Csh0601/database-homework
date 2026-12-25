@@ -2,7 +2,15 @@
 import { computed } from 'vue'
 import { ArrowUpRight, Clock, MapPin, Timer, Users } from 'lucide-vue-next'
 import StatusBadge from '../ui/StatusBadge.vue'
-import { clampNumber, formatCountdown } from '../../utils/format'
+import { formatCountdown } from '../../utils/format'
+import {
+  getActivityStatusInfo,
+  getFillPercent,
+  getLiveRemainingSeconds as calcLiveRemainingSeconds,
+  isActivityCheckedIn,
+  isActivityClosed,
+  isActivityRegistered,
+} from '../../utils/activityHelpers'
 
 const props = defineProps({
   activities: { type: Array, default: () => [] },
@@ -47,26 +55,7 @@ function parseLocalTime(raw) {
   }
 }
 
-function getLiveRemainingSeconds(act) {
-  const base = Number(act?.active_session_remaining_seconds ?? act?.active_session?.remaining_seconds)
-  if (!Number.isFinite(base) || base <= 0) return 0
-  const elapsed = Math.max(0, Math.floor(Number(props.nowTick) || 0))
-  return Math.max(0, Math.floor(base) - elapsed)
-}
-
-function getStatusInfo(act) {
-  if (act?.active_session) return { label: '签到中', tone: 'jade', dot: true }
-  const st = String(act?.activity_status || '').toUpperCase()
-  if (st === 'OPEN') return { label: '可报名', tone: 'jade', dot: true }
-  if (st === 'FULL') return { label: '已满员', tone: 'accent', dot: false }
-  if (st === 'CANCELLED') return { label: '已取消', tone: 'muted', dot: false }
-  return { label: '已结束', tone: 'muted', dot: false }
-}
-
-function isClosed(act) {
-  const st = String(act?.activity_status || '').toUpperCase()
-  return st === 'ENDED' || st === 'CANCELLED'
-}
+const getLiveRemainingSeconds = (act) => calcLiveRemainingSeconds(act, props.nowTick)
 
 function getToneClass(act) {
   if (act?.active_session) return 'is-live'
@@ -74,16 +63,6 @@ function getToneClass(act) {
   if (st === 'FULL' || Number(act?.is_mandatory) === 1) return 'is-accent'
   if (st === 'OPEN') return 'is-tech'
   return 'is-muted'
-}
-
-function getFillPercent(act) {
-  const raw =
-    act?.fill_rate_pct != null
-      ? Number(act.fill_rate_pct)
-      : Number(act?.max_participants) > 0
-        ? (Number(act?.current_participants || 0) * 100) / Number(act.max_participants)
-        : 0
-  return clampNumber(raw, 0, 100, 0)
 }
 
 function getShortCategory(act) {
@@ -98,24 +77,6 @@ function formatTimeSpan(start, end) {
     return `${start.hhmm}–${end.hhmm}`
   }
   return `${start.mm}/${start.dd} ${start.hhmm} 至 ${end.mm}/${end.dd} ${end.hhmm}`
-}
-
-function isCheckedIn(act) {
-  if (act?.my_checked_in) return true
-  const reg = String(act?.my_reg_status || '').toUpperCase()
-  const activeAtt = String(act?.active_session?.my_attendance_status || '').toUpperCase()
-  const latestAtt = String(act?.latest_session?.my_attendance_status || '').toUpperCase()
-  return (
-    reg === 'CHECKED_IN' ||
-    activeAtt === 'PRESENT' ||
-    activeAtt === 'LATE' ||
-    latestAtt === 'PRESENT' ||
-    latestAtt === 'LATE'
-  )
-}
-
-function isRegistered(act) {
-  return String(act?.my_reg_status || '').toUpperCase() === 'REGISTERED'
 }
 
 const monthGroups = computed(() => {
@@ -174,7 +135,7 @@ const monthGroups = computed(() => {
             getToneClass(entry.act),
             {
               'is-highlighted': Number(entry.act.activity_id) === Number(highlightedId),
-              'is-closed': isClosed(entry.act),
+              'is-closed': isActivityClosed(entry.act),
             },
           ]"
         >
@@ -197,9 +158,9 @@ const monthGroups = computed(() => {
               <div class="agenda-row-top">
                 <StatusBadge
                   class="agenda-status-badge"
-                  :tone="getStatusInfo(entry.act).tone"
-                  :label="getStatusInfo(entry.act).label"
-                  :dot="getStatusInfo(entry.act).dot"
+                  :tone="getActivityStatusInfo(entry.act).tone"
+                  :label="getActivityStatusInfo(entry.act).label"
+                  :dot="getActivityStatusInfo(entry.act).dot"
                   size="sm"
                 />
                 <span
@@ -220,11 +181,11 @@ const monthGroups = computed(() => {
                   <Timer :size="11" aria-hidden="true" />
                   <span>{{ formatCountdown(getLiveRemainingSeconds(entry.act)) }}</span>
                 </span>
-                <span v-if="canParticipate && isCheckedIn(entry.act)" class="agenda-tag is-jade">
+                <span v-if="canParticipate && isActivityCheckedIn(entry.act)" class="agenda-tag is-jade">
                   已核验入场
                 </span>
                 <span
-                  v-else-if="canParticipate && isRegistered(entry.act)"
+                  v-else-if="canParticipate && isActivityRegistered(entry.act)"
                   class="agenda-tag is-jade"
                 >
                   已报名
@@ -328,7 +289,7 @@ const monthGroups = computed(() => {
   gap: 14px;
   padding: 10px 18px;
   background-color: var(--bg-subtle);
-  border-left: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
   border-bottom: 1px solid var(--hairline-strong);
 }
 
@@ -379,8 +340,7 @@ const monthGroups = computed(() => {
   display: grid;
   grid-template-columns: 74px 18px minmax(0, 1fr);
   align-items: stretch;
-  padding: 0 18px 0 15px;
-  border-left: 3px solid transparent;
+  padding: 0 18px;
   border-bottom: 1px solid var(--hairline);
   background-color: var(--bg-elevated);
   transition: background-color 140ms var(--ease-snap);
@@ -395,20 +355,19 @@ const monthGroups = computed(() => {
 }
 
 .agenda-rail-item.is-live {
-  border-left-color: var(--jade);
+  border-top: 2px solid var(--jade);
   background-color: var(--jade-soft);
 }
 
 .agenda-rail-item.is-tech {
-  border-left-color: var(--tech-blue);
+  background-color: var(--tech-blue-soft);
 }
 
 .agenda-rail-item.is-accent {
-  border-left-color: var(--accent);
+  background-color: var(--accent-soft);
 }
 
 .agenda-rail-item.is-closed {
-  border-left-color: var(--border-strong);
   background-color: var(--bg-canvas);
 }
 
@@ -725,7 +684,7 @@ const monthGroups = computed(() => {
 
   .agenda-rail-item {
     grid-template-columns: 58px 16px minmax(0, 1fr);
-    padding: 0 14px 0 11px;
+    padding: 0 14px;
   }
 
   .agenda-date-stamp {

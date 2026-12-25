@@ -47,7 +47,7 @@ const safeCount = computed(() => {
         :style="{ '--sk-delay': `${Math.min((i - 1) * 70, 420)}ms` }"
       >
         <div class="sk-card-meta">
-          <div class="sk-block sk-h-sm sk-w-25" />
+          <div class="sk-block sk-h-md sk-w-25" />
           <div class="sk-block sk-h-xs sk-w-30" />
         </div>
         <div class="sk-block sk-h-lg sk-w-80" />
@@ -57,7 +57,7 @@ const safeCount = computed(() => {
         </div>
         <div class="sk-card-foot">
           <div class="sk-block sk-h-xs sk-w-35" />
-          <div class="sk-block sk-h-xs sk-w-20" />
+          <div class="sk-block sk-btn-sm" />
         </div>
       </div>
     </div>
@@ -129,6 +129,7 @@ const safeCount = computed(() => {
           <div class="sk-block sk-h-sm sk-w-100" />
           <div class="sk-block sk-h-sm sk-w-90" />
           <div class="sk-block sk-h-sm sk-w-75" />
+          <div class="sk-block sk-h-sm sk-w-60" />
         </div>
       </div>
     </div>
@@ -162,7 +163,6 @@ const safeCount = computed(() => {
     rgba(255, 255, 255, 0) 82%
   );
   transform: translate3d(-100%, 0, 0);
-  will-change: transform;
   animation: mineralSweep 1.85s linear infinite;
   animation-delay: var(--sk-delay, 0ms);
 }
@@ -183,12 +183,13 @@ const safeCount = computed(() => {
   }
 }
 
-.sk-h-xs { height: 10px; }
-.sk-h-sm { height: 13px; }
-.sk-h-md { height: 15px; }
-.sk-h-lg { height: 20px; }
-.sk-h-xl { height: 28px; }
-.sk-avatar { width: 32px; height: 32px; flex-shrink: 0; }
+.sk-h-xs { height: 12px; }
+.sk-h-sm { height: 14px; }
+.sk-h-md { height: 16px; }
+.sk-h-lg { height: 22px; }
+.sk-h-xl { height: 30px; }
+.sk-btn-sm { width: 78px; height: 30px; flex-shrink: 0; }
+.sk-avatar { width: 34px; height: 34px; flex-shrink: 0; }
 
 .sk-w-15 { width: 15%; }
 .sk-w-20 { width: 20%; }
@@ -226,19 +227,22 @@ const safeCount = computed(() => {
 
 .sk-kpi-cell {
   padding: 18px 20px;
+  min-height: 114px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  justify-content: center;
+  gap: 10px;
 }
 
 .sk-card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(272px, 1fr));
   gap: 16px;
 }
 
 .sk-card {
-  padding: 18px 20px;
+  padding: 20px 22px;
+  min-height: 218px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -255,11 +259,12 @@ const safeCount = computed(() => {
 .sk-card-lines {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
 }
 
 .sk-card-foot {
-  padding-top: 12px;
+  margin-top: auto;
+  padding-top: 14px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -268,8 +273,10 @@ const safeCount = computed(() => {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 12px 16px;
+  min-height: 44px;
+  padding: 13px 16px;
   background-color: var(--bg-subtle);
+  border-top: 2px solid var(--border-strong);
   border-bottom: 1px solid var(--border-default);
 }
 
@@ -288,6 +295,7 @@ const safeCount = computed(() => {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  min-height: 51px;
   padding: 14px 16px;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -302,7 +310,8 @@ const safeCount = computed(() => {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 14px 18px;
+  min-height: 70px;
+  padding: 15px 18px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -321,15 +330,18 @@ const safeCount = computed(() => {
 }
 
 .sk-split-nav-item {
+  min-height: 72px;
   padding: 14px 16px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 8px;
 }
 
 .sk-split-main {
-  padding: 20px 24px;
+  padding: 22px 24px;
+  min-height: 360px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -350,11 +362,13 @@ const safeCount = computed(() => {
 }
 
 .sk-split-metric-box {
+  min-height: 76px;
   padding: 14px 16px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-none);
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 10px;
 }
 

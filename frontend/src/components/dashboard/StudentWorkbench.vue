@@ -6,6 +6,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   Calendar,
+  CalendarClock,
   Bell,
   FileText,
   Wallet,
@@ -17,10 +18,13 @@ import {
   ShieldCheck,
   Mail,
   Phone,
+  AlertTriangle,
 } from 'lucide-vue-next'
 import SkeletonLoader from '../ui/SkeletonLoader.vue'
+import MentorGuidanceDrawer from '../mentoring/MentorGuidanceDrawer.vue'
+import { getMentorConsultations } from '../../api/client'
 import { useCurrentUser } from '../../composables/useCurrentUser'
-import { useCountUp, useStaggerReveal, prefersReducedMotion } from '../../composables/useMotion'
+import { useCountUp, getCappedStaggerMs, prefersReducedMotion } from '../../composables/useMotion'
 import { useDraftingSpotlight } from '../../composables/useDraftingSpotlight'
 import {
   clampNumber,
@@ -43,7 +47,7 @@ const props = defineProps({
 const emit = defineEmits(['navigate', 'open-search', 'open-my-dossier', 'refresh'])
 
 const heroCardRef = ref(null)
-useDraftingSpotlight(heroCardRef, { damping: 0.16, activeOpacity: 1 })
+useDraftingSpotlight(heroCardRef, { damping: 0.16, activeOpacity: 0.65 })
 
 const isContentReady = computed(() => !(props.loading && !props.overview?.class_info))
 const ringGradId = useId()
@@ -200,6 +204,82 @@ const unpaidFeeTotal = computed(() => {
 })
 
 const unreportedLeaveCount = computed(() => Number(pendingBreakdown.value.my_unreported_leaves ?? 0) || 0)
+
+const overdueUnreportedLeaves = computed(() => {
+  const candidates = [
+    ws.value.overdue_unreported_leaves,
+    pendingBreakdown.value.overdue_unreported_leaves,
+    ov.value.overdue_unreported_leaves,
+    ov.value.pending_breakdown?.overdue_unreported_leaves,
+    resolvedUser.value?.overdue_unreported_leaves,
+  ]
+  for (const val of candidates) {
+    if (val !== undefined && val !== null && val !== '') {
+      const n = Number(val)
+      if (Number.isFinite(n)) return Math.max(0, Math.trunc(n))
+    }
+  }
+  return 0
+})
+
+const mentorDrawerOpen = ref(false)
+const mentorDrawerInitialTab = ref('book')
+const mentorConsultSummary = ref({
+  total: 0,
+  requested: 0,
+  confirmed: 0,
+  completed: 0,
+})
+let mentorLoadSeq = 0
+
+const activeMentorConsultCount = computed(
+  () => mentorConsultSummary.value.requested + mentorConsultSummary.value.confirmed,
+)
+
+const mentorConsultBadgeText = computed(() => {
+  const req = mentorConsultSummary.value.requested
+  const conf = mentorConsultSummary.value.confirmed
+  if (req > 0 && conf > 0) return `待办 ${req + conf}`
+  if (conf > 0) return `已确认 ${conf}`
+  if (req > 0) return `待确认 ${req}`
+  return ''
+})
+
+const mentorConsultTitle = computed(() => {
+  const req = mentorConsultSummary.value.requested
+  const conf = mentorConsultSummary.value.confirmed
+  const base = '预约学业导师一对一约谈或查看历史指导纪要'
+  if (req > 0 && conf > 0) return `${base}（待确认 ${req} · 已确认 ${conf}）`
+  if (conf > 0) return `${base}（已确认 ${conf}）`
+  if (req > 0) return `${base}（待确认 ${req}）`
+  return base
+})
+
+async function loadMentorConsultSummary() {
+  const seq = ++mentorLoadSeq
+  try {
+    const res = await getMentorConsultations({ limit: 20 })
+    if (seq !== mentorLoadSeq) return
+    mentorConsultSummary.value = {
+      total: Number(res?.summary?.total ?? 0),
+      requested: Number(res?.summary?.requested ?? 0),
+      confirmed: Number(res?.summary?.confirmed ?? 0),
+      completed: Number(res?.summary?.completed ?? 0),
+    }
+  } catch {
+    if (seq !== mentorLoadSeq) return
+    mentorConsultSummary.value = { total: 0, requested: 0, confirmed: 0, completed: 0 }
+  }
+}
+
+function openMentorDrawer(tab = '') {
+  mentorDrawerInitialTab.value = tab || (activeMentorConsultCount.value > 0 ? 'records' : 'book')
+  mentorDrawerOpen.value = true
+}
+
+function handleMentorUpdated() {
+  loadMentorConsultSummary()
+}
 
 const pendingLeaveCount = computed(() => {
   const pending = Number(pendingBreakdown.value.my_pending_leaves ?? myRecord.value?.pending_leave_count ?? 0) || 0
@@ -522,6 +602,15 @@ const animatedAttendanceRate = useCountUp(
 
 const personalAttendanceLabel = computed(() => formatPercent(personalAttendanceRate.value, 1, '100.0%'))
 const animatedAttendanceLabel = computed(() => formatPercent(animatedAttendanceRate.value, 1, '100.0%'))
+const classAvgAttendanceRate = computed(() => {
+  const raw = activityStats.value?.avg_attendance_rate
+  if (raw === undefined || raw === null || raw === '') return null
+  const num = Number(raw)
+  return Number.isFinite(num) ? clampNumber(num, 0, 100, 0) : null
+})
+const classAvgAttendanceLabel = computed(() =>
+  classAvgAttendanceRate.value !== null ? formatPercent(classAvgAttendanceRate.value, 1) : '',
+)
 const ringDashArray = RING_CIRCUMFERENCE.toFixed(2)
 
 const ringDrawn = ref(prefersReducedMotion())
@@ -574,7 +663,17 @@ onMounted(() => {
   if (isContentReady.value) {
     scheduleRingDraw()
   }
+  loadMentorConsultSummary()
 })
+
+watch(
+  () => [resolvedUser.value?.student_id, myAccountNo.value],
+  ([nextSid, nextAcc], [prevSid, prevAcc]) => {
+    if (nextSid !== prevSid || nextAcc !== prevAcc) {
+      loadMentorConsultSummary()
+    }
+  },
+)
 
 onBeforeUnmount(cancelRingDraw)
 
@@ -583,28 +682,22 @@ const ringDashOffset = computed(() => {
   return (RING_CIRCUMFERENCE * (1 - effectiveRate / 100)).toFixed(2)
 })
 
-const kpiStagger = useStaggerReveal(4, { initialDelay: 40, baseDelay: 45, maxDelay: 220 })
-const mentorStagger = useStaggerReveal(3, { initialDelay: 80, baseDelay: 60, maxDelay: 240 })
-const todoStagger = useStaggerReveal(() => actionableTodoRows.value.length, {
-  initialDelay: 110,
-  baseDelay: 45,
-  maxDelay: 320,
-})
-const activityStagger = useStaggerReveal(() => upcomingActivities.value.length, {
-  initialDelay: 130,
-  baseDelay: 50,
-  maxDelay: 340,
-})
-
-function getStaggerAnimStyle(stagger, index) {
+function getStaggerStyle(index, offsetMs = 0) {
+  const delayMs = getCappedStaggerMs(index, 32, 280)
+  const totalMs = prefersReducedMotion() ? 0 : offsetMs + delayMs
   return {
     '--stagger-i': index,
-    animationDelay: `${stagger.getDelay(index)}ms`,
+    animationDelay: `${totalMs}ms`,
   }
 }
 
-function handleNavigate(target) {
-  if (target) emit('navigate', target)
+function handleNavigate(target, context) {
+  if (!target) return
+  if (context !== undefined) {
+    emit('navigate', target, context)
+    return
+  }
+  emit('navigate', target)
 }
 
 function handleSummaryAction() {
@@ -628,10 +721,32 @@ function handleSummaryAction() {
     </div>
 
     <template v-else>
+      <div
+        v-if="overdueUnreportedLeaves > 0"
+        class="sw-overdue-banner"
+        role="alert"
+      >
+        <div class="sw-overdue-copy">
+          <AlertTriangle :size="17" class="sw-overdue-icon" aria-hidden="true" />
+          <div class="sw-overdue-text">
+            <strong>您有逾期未销假离校记录，请尽快确认返校销假</strong>
+            <span class="wb-badge is-wine tabular-nums">逾期 {{ overdueUnreportedLeaves }} 单</span>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="sw-overdue-btn"
+          @click="handleNavigate('leaves', { overdueOnly: true })"
+        >
+          <span>前往返校销假</span>
+          <ArrowRight :size="14" aria-hidden="true" />
+        </button>
+      </div>
+
       <section class="wb-hero-grid" aria-label="学生个人工作台与核心状态">
         <article
           ref="heroCardRef"
-          class="wb-hero-card is-wine ed-spotlight-card sw-hero-spotlight"
+          class="wb-hero-card is-wine sw-hero-spotlight"
         >
           <div class="wb-card-top">
             <div class="wb-chip-group">
@@ -703,9 +818,9 @@ function handleSummaryAction() {
             v-for="(tile, idx) in kpiTiles"
             :key="tile.id"
             type="button"
-            class="wb-kpi-tile ed-stagger-in"
+            class="wb-kpi-tile sw-kpi-tile sw-stagger-item"
             :class="`is-${tile.tone}`"
-            :style="getStaggerAnimStyle(kpiStagger, idx)"
+            :style="getStaggerStyle(idx, 24)"
             :aria-label="`${tile.label} ${tile.rawValue}，进入${tile.targetLabel}`"
             @click="handleNavigate(tile.target)"
           >
@@ -724,7 +839,7 @@ function handleSummaryAction() {
       </section>
 
       <section class="sw-mentor-bento" aria-label="学业导师联络与个人出勤概况">
-        <article class="wb-panel is-navy">
+        <article class="wb-panel is-navy sw-panel">
           <header class="wb-panel-head">
             <h2 class="wb-panel-title">学业导师与班务联络</h2>
             <span class="wb-panel-sub">导师指导与专职辅导员</span>
@@ -732,11 +847,11 @@ function handleSummaryAction() {
 
           <div class="sw-contact-grid">
             <div
-              class="sw-contact-block ed-stagger-in"
-              :style="getStaggerAnimStyle(mentorStagger, 0)"
+              class="sw-contact-block sw-stagger-item"
+              :style="getStaggerStyle(0, 64)"
             >
               <div class="sw-contact-role-row">
-                <span class="sw-role-kicker is-navy">
+                <span class="sw-role-label is-navy">
                   <UserCheck :size="13" aria-hidden="true" />
                   <span>学业导师</span>
                 </span>
@@ -768,14 +883,32 @@ function handleSummaryAction() {
                   <span>{{ mentorInfo.mentorPhone }}</span>
                 </span>
               </div>
+
+              <div class="sw-mentor-action-row">
+                <button
+                  type="button"
+                  class="sw-mentor-cta-btn"
+                  :title="mentorConsultTitle"
+                  @click="openMentorDrawer()"
+                >
+                  <CalendarClock :size="14" aria-hidden="true" />
+                  <span>导师约谈 / 纪要</span>
+                  <span
+                    v-if="activeMentorConsultCount > 0"
+                    class="sw-mentor-cta-badge tabular-nums"
+                  >
+                    {{ mentorConsultBadgeText }}
+                  </span>
+                </button>
+              </div>
             </div>
 
             <div
-              class="sw-contact-block ed-stagger-in"
-              :style="getStaggerAnimStyle(mentorStagger, 1)"
+              class="sw-contact-block sw-stagger-item"
+              :style="getStaggerStyle(1, 64)"
             >
               <div class="sw-contact-role-row">
-                <span class="sw-role-kicker is-wine">
+                <span class="sw-role-label is-wine">
                   <ShieldCheck :size="13" aria-hidden="true" />
                   <span>专职辅导员</span>
                 </span>
@@ -806,8 +939,8 @@ function handleSummaryAction() {
         </article>
 
         <article
-          class="wb-panel is-jade ed-stagger-in"
-          :style="getStaggerAnimStyle(mentorStagger, 2)"
+          class="wb-panel is-jade sw-panel sw-stagger-item"
+          :style="getStaggerStyle(2, 64)"
         >
           <header class="wb-panel-head">
             <h2 class="wb-panel-title">个人第二课堂出勤与积分</h2>
@@ -815,74 +948,74 @@ function handleSummaryAction() {
           </header>
 
           <div class="sw-attendance-body">
-            <div
-              class="sw-ring-wrap"
-              role="img"
-              :aria-label="`个人第二课堂出勤率 ${personalAttendanceLabel}`"
-            >
-              <svg class="sw-ring-svg" width="88" height="88" viewBox="0 0 88 88" aria-hidden="true">
-                <defs>
-                  <linearGradient :id="ringGradId" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stop-color="#1F6A58" />
-                    <stop offset="56%" stop-color="#2E8671" />
-                    <stop offset="100%" stop-color="#6BB3A0" />
-                  </linearGradient>
-                </defs>
-                <circle
-                  class="sw-ring-halo"
-                  cx="44"
-                  cy="44"
-                  r="41"
-                  fill="none"
-                  stroke-width="1"
-                />
-                <circle
-                  class="sw-ring-track"
-                  cx="44"
-                  cy="44"
-                  r="36"
-                  fill="none"
-                  stroke-width="6"
-                />
-                <circle
-                  class="sw-ring-ticks"
-                  cx="44"
-                  cy="44"
-                  r="36"
-                  fill="none"
-                  stroke-width="6"
-                  stroke-dasharray="1.5 7.925"
-                  transform="rotate(-90 44 44)"
-                />
-                <circle
-                  class="sw-ring-inner-guide"
-                  cx="44"
-                  cy="44"
-                  r="30.5"
-                  fill="none"
-                  stroke-width="1"
-                />
-                <circle
-                  class="sw-ring-progress"
-                  cx="44"
-                  cy="44"
-                  r="36"
-                  fill="none"
-                  stroke-width="6"
-                  stroke-linecap="butt"
-                  transform="rotate(-90 44 44)"
-                  :stroke="`url(#${ringGradId})`"
-                  :stroke-dasharray="ringDashArray"
-                  :stroke-dashoffset="ringDashOffset"
-                />
-              </svg>
-              <div class="sw-ring-center">
-                <strong class="sw-ring-value tabular-nums">{{ animatedAttendanceLabel }}</strong>
-                <span class="sw-ring-caption">出勤率</span>
+            <div class="sw-attendance-top">
+              <div
+                class="sw-ring-wrap"
+                role="img"
+                :aria-label="`个人第二课堂出勤率 ${personalAttendanceLabel}`"
+              >
+                <svg class="sw-ring-svg" width="88" height="88" viewBox="0 0 88 88" aria-hidden="true">
+                  <defs>
+                    <linearGradient :id="ringGradId" x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" stop-color="var(--jade)" />
+                      <stop offset="56%" stop-color="var(--jade)" stop-opacity="0.88" />
+                      <stop offset="100%" stop-color="var(--jade-bright)" />
+                    </linearGradient>
+                  </defs>
+                  <circle
+                    class="sw-ring-halo"
+                    cx="44"
+                    cy="44"
+                    r="41"
+                    fill="none"
+                    stroke-width="1"
+                  />
+                  <circle
+                    class="sw-ring-track"
+                    cx="44"
+                    cy="44"
+                    r="36"
+                    fill="none"
+                    stroke-width="6"
+                  />
+                  <circle
+                    class="sw-ring-ticks"
+                    cx="44"
+                    cy="44"
+                    r="36"
+                    fill="none"
+                    stroke-width="6"
+                    stroke-dasharray="1.5 7.925"
+                    transform="rotate(-90 44 44)"
+                  />
+                  <circle
+                    class="sw-ring-inner-guide"
+                    cx="44"
+                    cy="44"
+                    r="30.5"
+                    fill="none"
+                    stroke-width="1"
+                  />
+                  <circle
+                    class="sw-ring-progress"
+                    cx="44"
+                    cy="44"
+                    r="36"
+                    fill="none"
+                    stroke-width="6"
+                    stroke-linecap="butt"
+                    transform="rotate(-90 44 44)"
+                    :stroke="`url(#${ringGradId})`"
+                    :stroke-dasharray="ringDashArray"
+                    :stroke-dashoffset="ringDashOffset"
+                  />
+                </svg>
+                <div class="sw-ring-center">
+                  <strong class="sw-ring-value tabular-nums">{{ animatedAttendanceLabel }}</strong>
+                  <span class="sw-ring-caption">出勤率</span>
+                </div>
               </div>
-            </div>
 
-            <div class="sw-attendance-summary">
               <div class="sw-attendance-metrics">
                 <div class="sw-attendance-stat">
                   <span class="kpi-label">累计素拓积分</span>
@@ -893,7 +1026,32 @@ function handleSummaryAction() {
                   <strong class="sw-attendance-num tabular-nums">{{ archiveStats.attendedCount }} 场</strong>
                 </div>
               </div>
+            </div>
 
+            <div class="sw-attendance-progress-box">
+              <div class="wb-row-top">
+                <span class="sw-progress-label">第二课堂出勤达成</span>
+                <span class="sw-progress-meta mono-meta tabular-nums">
+                  {{ personalAttendanceLabel }}
+                  <template v-if="classAvgAttendanceLabel"> · 班级均值 {{ classAvgAttendanceLabel }}</template>
+                </span>
+              </div>
+              <div class="wb-progress-track" aria-hidden="true">
+                <div
+                  class="wb-progress-fill is-jade"
+                  :style="{ width: `${personalAttendanceRate}%` }"
+                />
+              </div>
+              <div class="sw-attendance-footnotes tabular-nums">
+                <span>{{ unreadNoticeCount > 0 ? `待确认通知 ${unreadNoticeCount} 条` : '必读回执已齐' }}</span>
+                <span class="wb-sep" aria-hidden="true">·</span>
+                <span>开放活动 {{ openActivityCount }} 场</span>
+                <span class="wb-sep" aria-hidden="true">·</span>
+                <span>{{ unpaidFeeCount > 0 ? `待缴班费 ${unpaidFeeCount} 笔` : '班费已缴清' }}</span>
+              </div>
+            </div>
+
+            <div class="sw-attendance-foot">
               <button
                 type="button"
                 class="sw-dossier-btn"
@@ -903,13 +1061,21 @@ function handleSummaryAction() {
                 <span>查看个人档案与证明</span>
                 <ArrowRight :size="14" aria-hidden="true" />
               </button>
+
+              <button
+                type="button"
+                class="sw-inline-link"
+                @click="handleNavigate('activities')"
+              >
+                <span>活动广场 →</span>
+              </button>
             </div>
           </div>
         </article>
       </section>
 
       <section class="wb-split-grid" aria-label="我的待办提醒与近期班级活动">
-        <article class="wb-panel">
+        <article class="wb-panel sw-panel">
           <header class="wb-panel-head">
             <div class="wb-panel-title-wrap">
               <h2 class="wb-panel-title">待我处理的班务</h2>
@@ -927,8 +1093,8 @@ function handleSummaryAction() {
             <li
               v-for="(item, idx) in actionableTodoRows"
               :key="item.id"
-              class="wb-list-row sw-todo-row ed-stagger-in"
-              :style="getStaggerAnimStyle(todoStagger, idx)"
+              class="wb-list-row sw-todo-row sw-stagger-item"
+              :style="getStaggerStyle(idx, 88)"
             >
               <div class="wb-row-main sw-row-main">
                 <span class="wb-badge" :class="`is-${item.tone}`">{{ item.kind }}</span>
@@ -977,7 +1143,7 @@ function handleSummaryAction() {
           </div>
         </article>
 
-        <article class="wb-panel">
+        <article class="wb-panel sw-panel">
           <header class="wb-panel-head">
             <div class="wb-panel-title-wrap">
               <h2 class="wb-panel-title">近期开放与进行中活动</h2>
@@ -1000,13 +1166,18 @@ function handleSummaryAction() {
             <li
               v-for="(act, idx) in upcomingActivities"
               :key="act.id"
-              class="wb-list-row is-clickable sw-activity-row ed-stagger-in"
+              class="wb-list-row is-clickable sw-activity-row sw-stagger-item"
               :class="{ 'is-checkin-live': act.isOngoingCheckin }"
-              :style="getStaggerAnimStyle(activityStagger, idx)"
+              :style="getStaggerStyle(idx, 108)"
+              role="button"
+              tabindex="0"
+              :aria-label="`查看活动：${act.title}`"
               @click="handleNavigate('activities')"
+              @keydown.enter.self.prevent="handleNavigate('activities')"
+              @keydown.space.self.prevent="handleNavigate('activities')"
             >
               <div class="wb-row-main sw-row-main">
-                <div class="sw-kicker-line">
+                <div class="sw-meta-row">
                   <span class="sw-category-label" :title="act.category">{{ act.category }}</span>
                   <span
                     class="wb-badge sw-activity-badge"
@@ -1070,11 +1241,11 @@ function handleSummaryAction() {
 
       <section class="sw-archive-strip" aria-label="个人第二课堂与班务参与档案">
         <div class="sw-archive-info">
-          <div class="sw-archive-kicker">
-            <Award :size="14" aria-hidden="true" />
-            <span>第二课堂个人档案</span>
+          <div class="sw-archive-title-row">
+            <Award :size="16" class="sw-archive-icon" aria-hidden="true" />
+            <h2 class="sw-archive-title">个人积分与班务记录</h2>
           </div>
-          <h2 class="sw-archive-title">个人积分与班务记录</h2>
+          <p class="sw-archive-sub">第二课堂个人档案 · 累计积分与活动参与明细</p>
         </div>
 
         <div class="sw-archive-metrics">
@@ -1100,28 +1271,203 @@ function handleSummaryAction() {
         </button>
       </section>
     </template>
+
+    <MentorGuidanceDrawer
+      v-model="mentorDrawerOpen"
+      mode="student"
+      :initial-tab="mentorDrawerInitialTab"
+      :mentor-fallback="mentorInfo"
+      @updated="handleMentorUpdated"
+    />
   </div>
 </template>
 
 <style scoped>
-.sw-hero-spotlight {
-  overflow: hidden;
-  --spot-size: 380px;
-  --spot-opacity: 0;
+.sw-stagger-item {
+  animation: edFadeRise 340ms var(--ease-out-expo) backwards;
 }
 
-.sw-hero-spotlight::before {
-  background: radial-gradient(
-    var(--spot-size) circle at var(--spot-x) var(--spot-y),
-    var(--spotlight-warm) 0%,
-    var(--spotlight-wine) 40%,
-    transparent 72%
+.sw-kpi-tile {
+  position: relative;
+}
+
+.sw-kpi-tile::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--tech-blue) 0%,
+    var(--tech-blue-bright) 58%,
+    var(--brass-bright) 100%
   );
+  transition:
+    transform 300ms var(--ease-out-expo),
+    opacity 200ms var(--ease-out-expo);
+}
+
+.sw-kpi-tile.is-wine::before {
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent-bright) 58%,
+    var(--brass-bright) 100%
+  );
+}
+
+.sw-kpi-tile.is-brass::before {
+  background: linear-gradient(
+    90deg,
+    var(--brass) 0%,
+    var(--brass-bright) 68%,
+    var(--accent-bright) 100%
+  );
+}
+
+.sw-kpi-tile.is-jade::before {
+  background: linear-gradient(
+    90deg,
+    var(--jade) 0%,
+    var(--jade-bright) 62%,
+    var(--brass-bright) 100%
+  );
+}
+
+.sw-kpi-tile:hover::before,
+.sw-kpi-tile:focus-visible::before {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+.sw-kpi-tile:active {
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press), var(--shadow-xs);
+}
+
+.sw-panel {
+  position: relative;
+  transition:
+    transform 220ms var(--ease-out-expo),
+    border-color 200ms var(--ease-editorial),
+    box-shadow 240ms var(--ease-editorial);
+}
+
+.sw-panel::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--tech-blue) 0%,
+    var(--tech-blue-bright) 55%,
+    var(--brass-bright) 100%
+  );
+  transition:
+    transform 340ms var(--ease-out-expo),
+    opacity 220ms var(--ease-out-expo);
+}
+
+.sw-panel.is-jade::before {
+  background: linear-gradient(
+    90deg,
+    var(--jade) 0%,
+    var(--jade-bright) 62%,
+    var(--brass-bright) 100%
+  );
+}
+
+.sw-panel:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
+}
+
+.sw-panel:hover::before {
+  opacity: 0.92;
+  transform: scaleX(1);
+}
+
+.sw-overdue-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  background-color: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  border-top: 2px solid var(--danger);
+  color: var(--danger);
+  box-shadow: var(--shadow-xs);
+}
+
+.sw-overdue-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.sw-overdue-icon {
+  flex-shrink: 0;
+  color: var(--danger);
+}
+
+.sw-overdue-text {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--danger);
+}
+
+.sw-overdue-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  background-color: var(--danger);
+  border: 1px solid var(--danger);
+  color: var(--ink-on-brand);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 150ms var(--ease-out-quart),
+    transform 150ms var(--ease-out-quart);
+}
+
+.sw-overdue-btn:hover {
+  background-color: var(--accent-hover);
+  transform: translateY(-1px);
+}
+
+.sw-hero-spotlight {
+  overflow: hidden;
+  --spot-size: 340px;
 }
 
 .sw-hero-spotlight:hover {
   border-color: var(--border-brand-wine);
-  border-top-color: var(--accent);
 }
 
 .sw-hero-spotlight > * {
@@ -1175,6 +1521,7 @@ function handleSummaryAction() {
 }
 
 .sw-summary-cta {
+  position: relative;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
@@ -1189,16 +1536,42 @@ function handleSummaryAction() {
   white-space: nowrap;
   transition:
     background-color 150ms var(--ease-out-quart),
-    transform 150ms var(--ease-out-quart);
+    box-shadow 180ms var(--ease-out-expo),
+    transform 180ms var(--ease-out-expo);
+}
+
+.sw-summary-cta::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background-color: currentColor;
+  transition:
+    transform 260ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
 }
 
 .sw-summary-cta:hover {
-  transform: translateX(1px);
+  transform: translateY(-1px);
   background-color: var(--bg-canvas);
+  box-shadow: var(--shadow-xs);
+}
+
+.sw-summary-cta:hover::before,
+.sw-summary-cta:focus-visible::before {
+  opacity: 0.85;
+  transform: scaleX(1);
 }
 
 .sw-summary-cta:active {
-  transform: translateX(0);
+  transform: translateY(0) scale(0.98);
+  box-shadow: var(--shadow-inset-press);
 }
 
 .sw-summary-cta:focus-visible,
@@ -1259,7 +1632,7 @@ function handleSummaryAction() {
   gap: 6px;
 }
 
-.sw-role-kicker {
+.sw-role-label {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1269,12 +1642,12 @@ function handleSummaryAction() {
   font-weight: 600;
 }
 
-.sw-role-kicker > svg {
+.sw-role-label > svg {
   flex-shrink: 0;
 }
 
-.sw-role-kicker.is-navy { color: var(--tech-blue); }
-.sw-role-kicker.is-wine { color: var(--accent); }
+.sw-role-label.is-navy { color: var(--tech-blue); }
+.sw-role-label.is-wine { color: var(--accent); }
 
 .sw-contact-name {
   font-family: var(--font-display);
@@ -1307,12 +1680,110 @@ function handleSummaryAction() {
   margin-top: 3px;
 }
 
+.sw-mentor-action-row {
+  margin-top: auto;
+  padding-top: 10px;
+}
+
+.sw-mentor-cta-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  height: 32px;
+  max-width: 100%;
+  padding: 0 10px;
+  background-color: var(--tech-blue);
+  border: 1px solid var(--tech-blue);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-xs);
+  color: var(--ink-on-brand);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease-out-quart),
+    border-color 160ms var(--ease-out-quart),
+    transform 180ms var(--ease-out-expo),
+    box-shadow 200ms var(--ease-out-expo);
+}
+
+.sw-mentor-cta-btn::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--brass-bright) 0%,
+    var(--ink-on-brand) 60%,
+    var(--brass-bright) 100%
+  );
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
+}
+
+.sw-mentor-cta-btn > svg {
+  flex-shrink: 0;
+}
+
+.sw-mentor-cta-btn:hover {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  transform: translateY(-1.5px);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-brand-glow);
+}
+
+.sw-mentor-cta-btn:hover::before,
+.sw-mentor-cta-btn:focus-visible::before {
+  opacity: 0.9;
+  transform: scaleX(1);
+}
+
+.sw-mentor-cta-btn:active {
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press);
+}
+
+.sw-mentor-cta-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.sw-mentor-cta-badge {
+  padding: 1px 6px;
+  background-color: color-mix(in srgb, var(--ink-on-brand) 16%, transparent);
+  border: 1px solid var(--border-luminous-dark);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-on-brand);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .sw-attendance-body {
   flex: 1;
   display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 14px;
+  padding: 16px 22px 18px;
+  min-width: 0;
+}
+
+.sw-attendance-top {
+  display: flex;
   align-items: center;
-  gap: 22px;
-  padding: 18px 22px;
+  gap: 18px;
   min-width: 0;
 }
 
@@ -1324,19 +1795,13 @@ function handleSummaryAction() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(
-    circle,
-    rgba(107, 179, 160, 0.14) 0%,
-    rgba(31, 106, 88, 0.04) 56%,
-    transparent 74%
-  );
 }
 
 .sw-ring-svg { display: block; }
-.sw-ring-halo { stroke: rgba(31, 106, 88, 0.14); }
-.sw-ring-track { stroke: rgba(230, 233, 238, 0.82); }
-.sw-ring-ticks { stroke: rgba(31, 106, 88, 0.22); }
-.sw-ring-inner-guide { stroke: rgba(107, 179, 160, 0.28); }
+.sw-ring-halo { stroke: var(--jade-border); opacity: 0.55; }
+.sw-ring-track { stroke: var(--bg-muted); }
+.sw-ring-ticks { stroke: var(--jade-border); opacity: 0.72; }
+.sw-ring-inner-guide { stroke: var(--jade-border); opacity: 0.45; }
 
 .sw-ring-progress {
   transition: stroke-dashoffset 720ms var(--ease-out-expo);
@@ -1364,32 +1829,28 @@ function handleSummaryAction() {
 
 .sw-ring-caption {
   margin-top: 2px;
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-muted);
   white-space: nowrap;
 }
 
-.sw-attendance-summary {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
-  min-width: 0;
-}
-
 .sw-attendance-metrics {
+  flex: 1;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
 }
 
 .sw-attendance-stat {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
+  padding: 10px 12px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
 }
 
 .sw-attendance-stat .kpi-label {
@@ -1398,14 +1859,75 @@ function handleSummaryAction() {
 
 .sw-attendance-num {
   font-family: var(--font-display);
-  font-size: 22px;
+  font-size: 21px;
   font-weight: 700;
   line-height: 1.15;
   color: var(--ink-primary);
   white-space: nowrap;
 }
 
+.sw-attendance-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.sw-progress-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.sw-progress-meta {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--jade);
+  white-space: nowrap;
+}
+
+.sw-attendance-footnotes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+.sw-attendance-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.sw-inline-link {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--tech-blue);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 160ms var(--ease-out-quart);
+}
+
+.sw-inline-link:hover {
+  color: var(--accent);
+}
+
+.sw-inline-link:focus-visible {
+  outline: 2px solid var(--tech-blue);
+  outline-offset: 2px;
+}
+
 .sw-dossier-btn {
+  position: relative;
   align-self: flex-start;
   flex-shrink: 0;
   max-width: 100%;
@@ -1425,7 +1947,24 @@ function handleSummaryAction() {
     background-color 160ms var(--ease-out-quart),
     border-color 160ms var(--ease-out-quart),
     transform 180ms var(--ease-out-expo),
-    box-shadow 180ms var(--ease-out-quart);
+    box-shadow 200ms var(--ease-out-expo);
+}
+
+.sw-dossier-btn::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--jade) 0%, var(--jade-bright) 100%);
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
 }
 
 .sw-dossier-btn > svg {
@@ -1436,8 +1975,14 @@ function handleSummaryAction() {
 .sw-dossier-btn:hover {
   background-color: var(--jade-soft);
   border-color: var(--jade);
-  transform: translateY(-1px);
-  box-shadow: var(--shadow-xs);
+  transform: translateY(-1.5px);
+  box-shadow: var(--shadow-sm);
+}
+
+.sw-dossier-btn:hover::before,
+.sw-dossier-btn:focus-visible::before {
+  opacity: 1;
+  transform: scaleX(1);
 }
 
 .sw-dossier-btn:hover > svg {
@@ -1445,7 +1990,8 @@ function handleSummaryAction() {
 }
 
 .sw-dossier-btn:active {
-  transform: translateY(0);
+  transform: translateY(0) scale(0.985);
+  box-shadow: var(--shadow-inset-press);
 }
 
 .sw-dossier-btn:focus-visible {
@@ -1466,19 +2012,26 @@ function handleSummaryAction() {
 }
 
 .sw-activity-row.is-checkin-live {
-  background-color: rgba(122, 12, 53, 0.028);
+  background-color: color-mix(in srgb, var(--accent-soft) 65%, var(--surface-card));
 }
 
 .sw-activity-row.is-checkin-live:hover {
-  background-color: rgba(122, 12, 53, 0.055);
+  background-color: var(--accent-soft);
 }
 
 .sw-activity-row:focus-within {
   background-color: var(--surface-hover);
 }
 
-.sw-activity-row.is-checkin-live:focus-within {
-  background-color: rgba(122, 12, 53, 0.055);
+.sw-activity-row:focus-visible {
+  outline: 2px solid var(--tech-blue);
+  outline-offset: -2px;
+  background-color: var(--surface-hover);
+}
+
+.sw-activity-row.is-checkin-live:focus-within,
+.sw-activity-row.is-checkin-live:focus-visible {
+  background-color: var(--accent-soft);
 }
 
 .sw-activity-badge.is-live {
@@ -1487,37 +2040,11 @@ function handleSummaryAction() {
 }
 
 .sw-live-dot {
-  position: relative;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
   background-color: var(--accent);
-}
-
-.sw-live-dot::after {
-  content: '';
-  position: absolute;
-  inset: -3px;
-  border-radius: 50%;
-  border: 1px solid var(--accent);
-  opacity: 0;
-  animation: swLiveBeacon 2.2s var(--ease-out-expo) infinite;
-}
-
-@keyframes swLiveBeacon {
-  0% {
-    transform: scale(0.65);
-    opacity: 0.65;
-  }
-  70% {
-    transform: scale(1.65);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(1.65);
-    opacity: 0;
-  }
 }
 
 .sw-todo-row .wb-row-action,
@@ -1566,7 +2093,7 @@ function handleSummaryAction() {
   color: var(--accent);
 }
 
-.sw-kicker-line {
+.sw-meta-row {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
@@ -1649,6 +2176,7 @@ function handleSummaryAction() {
 }
 
 .sw-archive-strip {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1657,8 +2185,43 @@ function handleSummaryAction() {
   padding: 20px 26px;
   background-color: var(--stage-dark);
   color: var(--stage-ink);
-  border: 1px solid rgba(207, 175, 112, 0.36);
-  box-shadow: var(--shadow-sm);
+  border: 1px solid color-mix(in srgb, var(--brass-bright) 36%, transparent);
+  box-shadow: var(--shadow-inset-dark), var(--shadow-sm);
+  transition:
+    border-color 220ms var(--ease-editorial),
+    box-shadow 240ms var(--ease-editorial);
+}
+
+.sw-archive-strip::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0.45;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--brass-bright) 0%,
+    var(--accent-bright) 58%,
+    var(--brass-bright) 100%
+  );
+  transition:
+    transform 360ms var(--ease-out-expo),
+    opacity 220ms var(--ease-out-expo);
+}
+
+.sw-archive-strip:hover {
+  border-color: color-mix(in srgb, var(--brass-bright) 56%, transparent);
+  box-shadow: var(--shadow-inset-dark), var(--shadow-md);
+}
+
+.sw-archive-strip:hover::before {
+  opacity: 1;
+  transform: scaleX(1);
 }
 
 .sw-archive-info {
@@ -1668,14 +2231,15 @@ function handleSummaryAction() {
   min-width: 0;
 }
 
-.sw-archive-kicker {
+.sw-archive-title-row {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sw-archive-icon {
+  flex-shrink: 0;
   color: var(--brass-bright);
 }
 
@@ -1686,6 +2250,13 @@ function handleSummaryAction() {
   font-weight: 700;
   line-height: 1.3;
   color: var(--stage-ink);
+}
+
+.sw-archive-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--stage-muted);
+  line-height: 1.4;
 }
 
 .sw-archive-metrics {
@@ -1723,14 +2294,15 @@ function handleSummaryAction() {
 }
 
 .sw-archive-btn {
+  position: relative;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   height: 38px;
   padding: 0 18px;
-  background-color: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(207, 175, 112, 0.55);
+  background-color: color-mix(in srgb, var(--stage-ink) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--brass-bright) 52%, transparent);
   color: var(--stage-ink);
   font-size: 13.5px;
   font-weight: 600;
@@ -1739,23 +2311,48 @@ function handleSummaryAction() {
   transition:
     background-color 160ms var(--ease-out-quart),
     border-color 160ms var(--ease-out-quart),
-    transform 160ms var(--ease-out-quart);
+    box-shadow 180ms var(--ease-out-expo),
+    transform 180ms var(--ease-out-expo);
+}
+
+.sw-archive-btn::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--brass-bright) 0%, var(--stage-ink) 100%);
+  transition:
+    transform 280ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
 }
 
 .sw-archive-btn:hover {
-  background-color: rgba(207, 175, 112, 0.18);
+  background-color: color-mix(in srgb, var(--brass-bright) 18%, transparent);
   border-color: var(--brass-bright);
-  transform: translateY(-1px);
+  transform: translateY(-1.5px);
+  box-shadow: var(--shadow-sm);
+}
+
+.sw-archive-btn:hover::before,
+.sw-archive-btn:focus-visible::before {
+  opacity: 1;
+  transform: scaleX(1);
 }
 
 .sw-archive-btn:active {
-  transform: translateY(0);
+  transform: translateY(0) scale(0.985);
 }
 
 .sw-archive-btn:focus-visible {
   outline: 2px solid var(--brass-bright);
   outline-offset: 2px;
-  background-color: rgba(207, 175, 112, 0.18);
+  background-color: color-mix(in srgb, var(--brass-bright) 18%, transparent);
   border-color: var(--brass-bright);
 }
 
@@ -1765,12 +2362,12 @@ function handleSummaryAction() {
   }
 
   .sw-attendance-body {
-    gap: 16px;
-    padding: 16px 18px;
+    gap: 12px;
+    padding: 14px 18px 16px;
   }
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1100px) {
   .sw-mentor-bento {
     grid-template-columns: 1fr;
   }
@@ -1793,9 +2390,13 @@ function handleSummaryAction() {
     border-top: 1px solid var(--border-subtle);
   }
 
-  .sw-attendance-body {
+  .sw-attendance-top {
     flex-direction: column;
     align-items: flex-start;
+  }
+
+  .sw-attendance-metrics {
+    width: 100%;
   }
 
   .sw-activity-meta {
@@ -1808,20 +2409,27 @@ function handleSummaryAction() {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sw-hero-spotlight::before {
-    display: none;
-  }
-
-  .sw-live-dot::after {
+  .sw-stagger-item {
     animation: none;
-    opacity: 0;
   }
 
+  .sw-kpi-tile::before,
+  .sw-panel,
+  .sw-panel::before,
+  .sw-overdue-btn,
+  .sw-mentor-cta-btn,
+  .sw-mentor-cta-btn::before,
   .sw-summary-cta,
+  .sw-summary-cta::before,
+  .sw-archive-strip,
+  .sw-archive-strip::before,
   .sw-archive-btn,
+  .sw-archive-btn::before,
   .sw-ring-progress,
   .sw-dossier-btn,
+  .sw-dossier-btn::before,
   .sw-dossier-btn > svg,
+  .sw-inline-link,
   .sw-contact-block,
   .sw-todo-row .wb-row-action,
   .sw-activity-row .wb-row-action,
@@ -1830,9 +2438,16 @@ function handleSummaryAction() {
     transition: none;
   }
 
+  .sw-kpi-tile:active,
+  .sw-panel:hover,
+  .sw-mentor-cta-btn:hover,
+  .sw-mentor-cta-btn:active,
   .sw-summary-cta:hover,
+  .sw-summary-cta:active,
   .sw-archive-btn:hover,
+  .sw-archive-btn:active,
   .sw-dossier-btn:hover,
+  .sw-dossier-btn:active,
   .sw-dossier-btn:hover > svg,
   .wb-kpi-tile:focus-visible .wb-kpi-arrow,
   .sw-todo-row:hover .wb-row-action,

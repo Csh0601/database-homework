@@ -8,7 +8,7 @@ const toastTimers = new Map()
 
 export function pushToast({ type = 'info', title = '', message = '', duration = 3600 } = {}) {
   const id = `toast_${Date.now()}_${toastSeq++}`
-  toastQueue.push({ id, type, title, message })
+  toastQueue.push({ id, type, title, message, duration })
   if (duration > 0 && typeof window !== 'undefined') {
     const timerId = window.setTimeout(() => {
       toastTimers.delete(id)

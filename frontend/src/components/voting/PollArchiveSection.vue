@@ -128,10 +128,10 @@ const archivedWinners = computed(() => {
 
 <style scoped>
 .archive-card {
-  background-color: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  border-left: 4px solid var(--brass);
-  box-shadow: var(--shadow-xs);
+  background-color: var(--surface-card);
+  border: 1px solid var(--brass-border);
+  border-top: 2px solid var(--brass);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -167,15 +167,18 @@ const archivedWinners = computed(() => {
   align-items: center;
   gap: 14px;
   padding: 16px 22px;
-  background-color: var(--bg-elevated);
+  background-color: var(--surface-card);
   text-align: left;
   cursor: pointer;
   min-width: 0;
-  transition: background-color 140ms var(--ease-snap);
+  transition: background-color 180ms var(--ease-editorial), color 180ms var(--ease-editorial);
 }
 
 .archive-winner-cell:hover,
-.archive-winner-cell:focus-visible { background-color: var(--bg-subtle); }
+.archive-winner-cell:focus-visible { background-color: var(--surface-hover); }
+.archive-winner-cell:active { background-color: var(--bg-subtle); }
+.archive-winner-cell:hover .archive-name,
+.archive-winner-cell:focus-visible .archive-name { color: var(--accent); }
 
 .archive-rank { font-size: 28px; line-height: 1; color: var(--brass); flex-shrink: 0; white-space: nowrap; }
 .archive-rank.is-first { color: var(--accent); }
@@ -183,8 +186,8 @@ const archivedWinners = computed(() => {
 
 .archive-person { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .archive-name-line { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; min-width: 0; }
-.archive-name { font-family: var(--font-display); font-size: 16px; font-weight: 700; color: var(--ink-primary); white-space: nowrap; flex-shrink: 0; }
-.archive-role { font-size: 11.5px; color: var(--ink-secondary); padding: 0 5px; background-color: var(--bg-subtle); border: 1px solid var(--border-subtle); max-width: 100%; min-width: 0; }
+.archive-name { font-family: var(--font-display); font-size: 16px; font-weight: 700; color: var(--ink-primary); white-space: nowrap; flex-shrink: 0; transition: color 160ms var(--ease-editorial); }
+.archive-role { font-size: 11.5px; color: var(--ink-secondary); padding: 0 6px; background-color: var(--bg-subtle); border: 1px solid var(--border-subtle); max-width: 100%; min-width: 0; }
 .archive-meta { font-size: 12px; color: var(--ink-secondary); max-width: 100%; min-width: 0; }
 
 .archive-votes-box {
@@ -198,10 +201,10 @@ const archivedWinners = computed(() => {
   border: 1px solid var(--border-default);
 }
 .archive-votes-num { font-size: 15px; font-weight: 700; color: var(--ink-primary); white-space: nowrap; }
-.archive-votes-unit { font-size: 11px; color: var(--ink-muted); white-space: nowrap; }
+.archive-votes-unit { font-size: 11.5px; color: var(--ink-muted); white-space: nowrap; }
 
 @media (prefers-reduced-motion: reduce) {
-  .archive-winner-cell { transition: none; }
+  .archive-winner-cell, .archive-name { transition: none; }
 }
 @media (max-width: 768px) {
   .archive-head, .archive-winner-cell { padding-left: 18px; padding-right: 18px; }

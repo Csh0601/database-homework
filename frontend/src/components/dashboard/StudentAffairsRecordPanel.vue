@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed } from 'vue'
 import { Search, X, ChevronDown, ChevronUp, ArrowRight, ShieldCheck } from 'lucide-vue-next'
 import { clampNumber, formatMentorLabel } from '../../utils/format'
+import { usePageSearchShortcut } from '../../composables/usePageSearchShortcut'
 import './workbench-shared.css'
 
 const props = defineProps({
@@ -200,35 +201,18 @@ function resetFilters() {
   filterMode.value = 'all'
 }
 
+function clearSearch() {
+  searchQuery.value = ''
+  searchInputRef.value?.focus({ preventScroll: true })
+}
+
 function focusMenteesFilter() {
   if (isTeacherView.value) filterMode.value = 'my_mentees'
 }
 
-function handleGlobalKeydown(e) {
-  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return
-  const target = e.target
-  if (
-    target instanceof HTMLElement &&
-    (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
-  ) {
-    return
-  }
-  if (typeof document !== 'undefined' && document.querySelector('[role="dialog"]')) return
-  if (searchInputRef.value) {
-    e.preventDefault()
-    searchInputRef.value.focus()
-  }
-}
+usePageSearchShortcut(searchInputRef)
 
 defineExpose({ focusMenteesFilter })
-
-onMounted(() => {
-  if (typeof window !== 'undefined') window.addEventListener('keydown', handleGlobalKeydown)
-})
-
-onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') window.removeEventListener('keydown', handleGlobalKeydown)
-})
 </script>
 
 <template>
@@ -264,9 +248,10 @@ onBeforeUnmount(() => {
           <button
             v-if="searchQuery"
             type="button"
-            class="rp-clear-btn"
+            class="ed-search-clear rp-clear-btn"
             aria-label="清空搜索词"
-            @click="searchQuery = ''"
+            title="清空搜索"
+            @click="clearSearch"
           >
             <X :size="14" aria-hidden="true" />
           </button>
@@ -608,7 +593,7 @@ onBeforeUnmount(() => {
 .rp-search-input {
   width: 100%;
   height: 36px;
-  padding-right: 30px;
+  padding-right: 36px;
   background-color: var(--bg-canvas);
   transition:
     background-color 160ms var(--ease-editorial),
@@ -636,7 +621,7 @@ onBeforeUnmount(() => {
   height: 17px;
   padding: 0 5px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1;
@@ -682,7 +667,7 @@ onBeforeUnmount(() => {
   height: 20px;
   padding: 0 5px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-muted);
   background-color: var(--surface-card);
@@ -690,20 +675,10 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
-.rp-clear-btn {
-  position: absolute;
-  right: 6px;
-  width: 22px;
-  height: 22px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink-muted);
-  cursor: pointer;
-  transition: color 140ms var(--ease-editorial);
+.rp-clear-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
-
-.rp-clear-btn:hover { color: var(--accent); }
 
 .rp-table-wrap {
   max-height: min(72vh, 720px);
@@ -804,7 +779,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   height: 18px;
   padding: 0 5px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   line-height: 1;
   background-color: var(--accent);
@@ -828,7 +803,7 @@ onBeforeUnmount(() => {
 }
 
 .stu-sub-sep {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   opacity: 0.6;
   flex-shrink: 0;
@@ -871,7 +846,7 @@ onBeforeUnmount(() => {
 .rp-badge {
   height: 20px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   white-space: nowrap;
 }
 
@@ -1205,7 +1180,7 @@ onBeforeUnmount(() => {
   }
 
   .affairs-k {
-    font-size: 11px;
+    font-size: 11.5px;
   }
 
   .notice-count,

@@ -1,19 +1,49 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, defineAsyncComponent, h } from 'vue'
+import { RefreshCw } from 'lucide-vue-next'
 import api, { authState, isAuthenticated, setActiveClassContext } from '../api/client'
 import { useRoleRefresh, prefersReducedMotion } from '../composables/useMotion'
 import { useCurrentUser } from '../composables/useCurrentUser'
 import { extractErrorMessage } from '../utils/format'
-import StudentWorkbench from '../components/dashboard/StudentWorkbench.vue'
-import CommitteeWorkbench from '../components/dashboard/CommitteeWorkbench.vue'
-import TeacherWorkbench from '../components/dashboard/TeacherWorkbench.vue'
 import ClassScheduleCalendarPanel from '../components/dashboard/ClassScheduleCalendarPanel.vue'
 import StudentAffairsRecordPanel from '../components/dashboard/StudentAffairsRecordPanel.vue'
-import StudentDossierDrawer from '../components/chronicle/StudentDossierDrawer.vue'
+import EmptyState from '../components/ui/EmptyState.vue'
+import SkeletonLoader from '../components/ui/SkeletonLoader.vue'
+
+const AsyncWorkbenchSkeleton = {
+  render() {
+    return h('div', { class: 'dash-async-skeleton' }, [
+      h(SkeletonLoader, { variant: 'kpi-row', count: 4, label: '正在加载工作台指标' }),
+      h(SkeletonLoader, { variant: 'card-grid', count: 3, label: '正在加载工作台模块' }),
+    ])
+  },
+}
+
+const makeAsyncWorkbench = (loader) =>
+  defineAsyncComponent({
+    loader,
+    loadingComponent: AsyncWorkbenchSkeleton,
+    delay: 80,
+  })
+
+const StudentWorkbench = makeAsyncWorkbench(
+  () => import('../components/dashboard/StudentWorkbench.vue'),
+)
+const CommitteeWorkbench = makeAsyncWorkbench(
+  () => import('../components/dashboard/CommitteeWorkbench.vue'),
+)
+const TeacherWorkbench = makeAsyncWorkbench(
+  () => import('../components/dashboard/TeacherWorkbench.vue'),
+)
+const StudentDossierDrawer = defineAsyncComponent({
+  loader: () => import('../components/chronicle/StudentDossierDrawer.vue'),
+  delay: 120,
+})
 
 const props = defineProps({
   currentUser: { type: Object, default: null },
   workspace: { type: Object, default: null },
+  initialContext: { type: Object, default: null },
 })
 
 const emit = defineEmits(['navigate', 'refresh-user'])
@@ -34,11 +64,13 @@ const errorMsg = ref('')
 const overview = ref(null)
 const localMe = ref(null)
 const dossierOpen = ref(false)
+const dossierMounted = ref(false)
 const activeDossierStudentId = ref(null)
 const activeDossierSeed = ref(null)
 const rosterPanelRef = ref(null)
 
-let requestSeq = 0
+let fetchSeq = 0
+let isUnmounted = false
 let cmdPrefillTimer = null
 let switchingGradeTimer = null
 
@@ -85,9 +117,17 @@ const myResolvedStudentId = computed(
   () => Number(myStudentId.value || myOwnCohortRecord.value?.student_id || 0) || null,
 )
 
-function navigateTo(targetKey) {
+function navigateTo(targetKey, ctx = null) {
   if (!targetKey) return
-  emit('navigate', targetKey === 'leave' ? 'leaves' : targetKey)
+  if (typeof targetKey === 'object') {
+    const rawKey = targetKey.module || targetKey.targetModule || targetKey.targetView || targetKey.key
+    if (!rawKey) return
+    const normalizedKey = rawKey === 'leave' ? 'leaves' : rawKey
+    const mergedCtx = targetKey.context || targetKey.query || targetKey.targetQuery || ctx
+    emit('navigate', normalizedKey, mergedCtx ?? null)
+    return
+  }
+  emit('navigate', targetKey === 'leave' ? 'leaves' : targetKey, ctx ?? null)
 }
 
 function openSearchPalette(prefillText = '') {
@@ -170,7 +210,10 @@ function applyDossierTarget(target, open) {
 
   activeDossierStudentId.value = numId
   activeDossierSeed.value = seed
-  if (open) dossierOpen.value = true
+  if (open) {
+    dossierMounted.value = true
+    dossierOpen.value = true
+  }
 }
 
 function openStudentDossier(student) {
@@ -209,10 +252,14 @@ function handleSwitchDossierStudent(target) {
   applyDossierTarget(target, false)
 }
 
-function handleDossierNavigate(target) {
+function handleDossierNavigate(target, ctx = null) {
   dossierOpen.value = false
-  if (target) navigateTo(target)
+  if (target) navigateTo(target, ctx)
 }
+
+watch(dossierOpen, (open) => {
+  if (open) dossierMounted.value = true
+})
 
 async function fetchOverview() {
   if (!isAuthenticated()) {
@@ -220,7 +267,7 @@ async function fetchOverview() {
     switchingGrade.value = false
     return
   }
-  const seq = ++requestSeq
+  const seq = ++fetchSeq
   loading.value = true
   errorMsg.value = ''
   try {
@@ -228,18 +275,23 @@ async function fetchOverview() {
     const tasks = [api.get('/dashboard/overview', params)]
     if (!props.workspace) tasks.push(api.get('/auth/me').catch(() => null))
     const [ovData, meData] = await Promise.all(tasks)
-    if (seq !== requestSeq) return
+    if (isUnmounted || seq !== fetchSeq) return
     overview.value = ovData
     if (meData) localMe.value = meData
   } catch (err) {
-    if (seq !== requestSeq) return
-    errorMsg.value = extractErrorMessage(err, '加载总览数据失败，请稍后重试') || ''
+    if (isUnmounted || seq !== fetchSeq) return
+    errorMsg.value = extractErrorMessage(err, '加载总览数据失败，请稍后重试') || '加载总览数据失败，请稍后重试'
   } finally {
-    if (seq === requestSeq) {
+    if (!isUnmounted && seq === fetchSeq) {
       loading.value = false
       switchingGrade.value = false
     }
   }
+}
+
+function handleRetryOverview() {
+  if (loading.value) return
+  fetchOverview()
 }
 
 watch(
@@ -260,6 +312,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  fetchSeq += 1
   if (cmdPrefillTimer) clearTimeout(cmdPrefillTimer)
   if (switchingGradeTimer) clearTimeout(switchingGradeTimer)
 })
@@ -268,23 +322,51 @@ onBeforeUnmount(() => {
 <template>
   <div class="dashboard-page">
     <Transition name="dash-alert">
-      <div v-if="errorMsg" class="dash-error" role="alert">
+      <div v-if="errorMsg && overview" class="dash-error" role="alert">
         <span class="dash-error-text">{{ errorMsg }}</span>
-        <button type="button" class="ed-btn ed-btn--outline ed-btn--sm" @click="fetchOverview">
-          重新加载
+        <button
+          type="button"
+          class="ed-btn ed-btn--outline ed-btn--sm"
+          :disabled="loading"
+          @click="handleRetryOverview"
+        >
+          <RefreshCw :size="13" :class="{ 'is-spinning': loading }" aria-hidden="true" />
+          <span>{{ loading ? '重新加载中…' : '重新加载' }}</span>
         </button>
       </div>
     </Transition>
 
     <Transition name="dash-stage" mode="out-in">
+      <div v-if="errorMsg && !overview && !loading" key="dashboard-error">
+        <EmptyState
+          variant="grid"
+          bordered
+          code="LOAD FAILED"
+          title="工作台总览数据加载失败"
+          :description="errorMsg"
+        >
+          <template #action>
+            <button
+              type="button"
+              class="ed-btn ed-btn--ink ed-btn--sm"
+              :disabled="loading"
+              @click="handleRetryOverview"
+            >
+              <RefreshCw :size="14" :class="{ 'is-spinning': loading }" aria-hidden="true" />
+              <span>{{ loading ? '重新加载中…' : '重新加载' }}</span>
+            </button>
+          </template>
+        </EmptyState>
+      </div>
+
       <StudentWorkbench
-        v-if="isStudent"
+        v-else-if="isStudent"
         key="student-workbench"
         :overview="ov"
         :workspace="meContext"
         :current-user="resolvedUser"
         :loading="loading"
-        @navigate="navigateTo"
+        @navigate="(key, ctx) => navigateTo(key, ctx)"
         @open-search="openSearchPalette"
         @open-my-dossier="openMyPersonalDossier"
         @refresh="fetchOverview"
@@ -294,7 +376,7 @@ onBeforeUnmount(() => {
             <ClassScheduleCalendarPanel
               :overview="ov"
               :user-role="userRole"
-              @navigate="navigateTo"
+              @navigate="(key, ctx) => navigateTo(key, ctx)"
             />
           </div>
         </template>
@@ -308,7 +390,7 @@ onBeforeUnmount(() => {
         :me-context="meContext"
         :current-user="resolvedUser"
         :loading="loading"
-        @navigate="navigateTo"
+        @navigate="(key, ctx) => navigateTo(key, ctx)"
         @open-search="openSearchPalette"
         @refresh="fetchOverview"
       >
@@ -317,7 +399,7 @@ onBeforeUnmount(() => {
             <ClassScheduleCalendarPanel
               :overview="ov"
               :user-role="userRole"
-              @navigate="navigateTo"
+              @navigate="(key, ctx) => navigateTo(key, ctx)"
             />
           </div>
         </template>
@@ -348,7 +430,7 @@ onBeforeUnmount(() => {
         :loading="loading"
         :switching-grade="switchingGrade"
         :active-class-id="activeClassId"
-        @navigate="navigateTo"
+        @navigate="(key, ctx) => navigateTo(key, ctx)"
         @open-search="openSearchPalette"
         @switch-grade="handleSwitchGrade"
         @open-mentee-dossier="handleOpenMenteeDossier"
@@ -360,7 +442,7 @@ onBeforeUnmount(() => {
             <ClassScheduleCalendarPanel
               :overview="ov"
               :user-role="userRole"
-              @navigate="navigateTo"
+              @navigate="(key, ctx) => navigateTo(key, ctx)"
             />
           </div>
         </template>
@@ -383,12 +465,13 @@ onBeforeUnmount(() => {
     </Transition>
 
     <StudentDossierDrawer
+      v-if="dossierMounted || dossierOpen"
       v-model="dossierOpen"
       :student-id="activeDossierStudentId"
       :seed="activeDossierSeed"
       :allow-switch-student="canViewClassAffairsTable"
       @select-student="handleSwitchDossierStudent"
-      @navigate="handleDossierNavigate"
+      @navigate="(key, ctx) => handleDossierNavigate(key, ctx)"
     />
   </div>
 </template>
@@ -432,6 +515,13 @@ onBeforeUnmount(() => {
 
 .dash-slot-stage--second {
   --stagger-i: 4;
+}
+
+:deep(.dash-async-skeleton) {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
 }
 
 .dash-stage-enter-active {

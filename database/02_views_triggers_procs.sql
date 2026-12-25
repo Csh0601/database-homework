@@ -24,6 +24,7 @@ CREATE OR REPLACE VIEW v_activity_overview (
     publisher_position,
     budget_id,
     budget_title,
+    budget_planned_amount,
     location,
     start_time,
     end_time,
@@ -31,6 +32,7 @@ CREATE OR REPLACE VIEW v_activity_overview (
     max_participants,
     current_participants,
     remaining_slots,
+    waitlist_count,
     fill_rate_pct,
     reward_points,
     is_mandatory,
@@ -58,13 +60,15 @@ SELECT
     cm.position_name,
     a.budget_id,
     fb.budget_title,
+    fb.planned_amount AS budget_planned_amount,
     a.location,
     a.start_time,
     a.end_time,
     a.reg_deadline,
     a.max_participants,
     a.current_participants,
-    GREATEST(a.max_participants - a.current_participants, 0) AS remaining_slots,
+    GREATEST(a.remaining_slots, 0) AS remaining_slots,
+    COALESCE(wl_stat.waitlist_count, 0) AS waitlist_count,
     ROUND(a.current_participants * 100.0 / a.max_participants, 2) AS fill_rate_pct,
     a.reward_points,
     a.is_mandatory,
@@ -78,7 +82,15 @@ JOIN activity_category ac ON ac.category_id = a.category_id
 JOIN committee_member cm ON cm.committee_id = a.publisher_id
 JOIN student stu ON stu.student_id = cm.student_id
 LEFT JOIN fund_budget fb ON fb.budget_id = a.budget_id
-LEFT JOIN activity_summary asum ON asum.activity_id = a.activity_id;
+LEFT JOIN activity_summary asum ON asum.activity_id = a.activity_id
+LEFT JOIN (
+    SELECT
+        aw.activity_id,
+        COUNT(*) AS waitlist_count
+    FROM activity_waitlist aw
+    WHERE aw.waitlist_status = 'WAITING'
+    GROUP BY aw.activity_id
+) wl_stat ON wl_stat.activity_id = a.activity_id;
 
 CREATE OR REPLACE VIEW v_class_fund_transparency (
     budget_id,
@@ -144,14 +156,14 @@ JOIN class_fund_account cfa ON cfa.account_id = fb.account_id
 JOIN committee_member cm ON cm.committee_id = fb.applicant_id
 JOIN student stu ON stu.student_id = cm.student_id
 LEFT JOIN teacher t ON t.teacher_id = fb.approver_id
-LEFT JOIN LATERAL (
+LEFT JOIN (
     SELECT
+        ec.budget_id,
         COUNT(CASE WHEN ec.audit_status = 'APPROVED' THEN 1 END) AS approved_claim_count,
         COUNT(CASE WHEN ec.audit_status = 'PENDING'  THEN 1 END) AS pending_claim_count
     FROM expense_claim ec
-    WHERE ec.budget_id = fb.budget_id
-      AND ec.audit_status IN ('APPROVED', 'PENDING')
-) ec_stat ON TRUE;
+    GROUP BY ec.budget_id
+) ec_stat ON ec_stat.budget_id = fb.budget_id;
 
 CREATE OR REPLACE VIEW v_notice_unread_tracker (
     notice_id,
@@ -346,15 +358,22 @@ LEFT JOIN LATERAL (
       AND fp.pay_status = 'UNPAID'
 ) fee_agg ON TRUE;
 
--- 触发器定义（15 个）
+-- 触发器定义（23 个）
 
 DROP TRIGGER IF EXISTS trg_before_activity_reg_insert;
 DROP TRIGGER IF EXISTS trg_after_activity_reg_insert;
 DROP TRIGGER IF EXISTS trg_before_activity_reg_update;
 DROP TRIGGER IF EXISTS trg_after_activity_reg_update;
+DROP TRIGGER IF EXISTS trg_after_activity_reg_delete;
+DROP TRIGGER IF EXISTS trg_before_activity_waitlist_insert;
+DROP TRIGGER IF EXISTS trg_before_activity_waitlist_update;
 DROP TRIGGER IF EXISTS trg_before_activity_delete;
+DROP TRIGGER IF EXISTS trg_before_fund_budget_update;
 DROP TRIGGER IF EXISTS trg_before_expense_claim_approve;
 DROP TRIGGER IF EXISTS trg_after_expense_claim_approve;
+DROP TRIGGER IF EXISTS trg_before_leave_request_update;
+DROP TRIGGER IF EXISTS trg_before_mentor_consult_insert;
+DROP TRIGGER IF EXISTS trg_before_mentor_consult_update;
 DROP TRIGGER IF EXISTS trg_before_award_vote_insert;
 DROP TRIGGER IF EXISTS trg_after_award_vote_insert;
 DROP TRIGGER IF EXISTS trg_before_fund_trans_update;
@@ -363,6 +382,7 @@ DROP TRIGGER IF EXISTS trg_cdc_after_budget_update;
 DROP TRIGGER IF EXISTS trg_cdc_after_claim_update;
 DROP TRIGGER IF EXISTS trg_cdc_after_leave_update;
 DROP TRIGGER IF EXISTS trg_cdc_after_candidate_update;
+DROP TRIGGER IF EXISTS trg_cdc_after_consult_update;
 
 DELIMITER $$
 
@@ -372,11 +392,13 @@ CREATE TRIGGER trg_before_activity_reg_insert
 BEFORE INSERT ON activity_registration
 FOR EACH ROW
 BEGIN
+    DECLARE v_act_class_id INT;
     DECLARE v_title VARCHAR(120);
     DECLARE v_status VARCHAR(20);
     DECLARE v_deadline DATETIME;
     DECLARE v_max_part INT;
     DECLARE v_curr_part INT;
+    DECLARE v_stu_class_id INT;
     DECLARE v_stu_status VARCHAR(20);
     DECLARE v_not_found INT DEFAULT 0;
     DECLARE v_err_msg VARCHAR(255);
@@ -387,8 +409,8 @@ BEGIN
 
     IF NEW.reg_status = 'REGISTERED' THEN
         -- 行级排他锁锁定活动，防止绕过存储过程并发直插引发超卖 TOCTOU
-        SELECT title, activity_status, reg_deadline, max_participants, current_participants
-          INTO v_title, v_status, v_deadline, v_max_part, v_curr_part
+        SELECT class_id, title, activity_status, reg_deadline, max_participants, current_participants
+          INTO v_act_class_id, v_title, v_status, v_deadline, v_max_part, v_curr_part
           FROM activity
          WHERE activity_id = NEW.activity_id
            FOR UPDATE;
@@ -398,8 +420,8 @@ BEGIN
         END IF;
 
         SET v_not_found = 0;
-        SELECT account_status
-          INTO v_stu_status
+        SELECT class_id, account_status
+          INTO v_stu_class_id, v_stu_status
           FROM student
          WHERE student_id = NEW.student_id
            FOR SHARE;
@@ -410,6 +432,11 @@ BEGIN
 
         IF v_stu_status <> 'ACTIVE' THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '当前学生账号已停用，无法报名班级活动';
+        END IF;
+
+        IF v_stu_class_id <> v_act_class_id THEN
+            SET v_err_msg = CONCAT('活动《', v_title, '》仅面向本班学生开放，禁止跨班报名');
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
         END IF;
 
         IF v_status IN ('ENDED', 'CANCELLED') THEN
@@ -445,11 +472,13 @@ CREATE TRIGGER trg_before_activity_reg_update
 BEFORE UPDATE ON activity_registration
 FOR EACH ROW
 BEGIN
+    DECLARE v_act_class_id INT;
     DECLARE v_title VARCHAR(120);
     DECLARE v_status VARCHAR(20);
     DECLARE v_deadline DATETIME;
     DECLARE v_max_part INT;
     DECLARE v_curr_part INT;
+    DECLARE v_stu_class_id INT;
     DECLARE v_stu_status VARCHAR(20);
     DECLARE v_now DATETIME;
     DECLARE v_not_found INT DEFAULT 0;
@@ -459,8 +488,8 @@ BEGIN
     SET v_now = COALESCE(@sim_biz_time, NOW());
 
     IF OLD.reg_status = 'CANCELLED' AND NEW.reg_status = 'REGISTERED' THEN
-        SELECT title, activity_status, reg_deadline, max_participants, current_participants
-          INTO v_title, v_status, v_deadline, v_max_part, v_curr_part
+        SELECT class_id, title, activity_status, reg_deadline, max_participants, current_participants
+          INTO v_act_class_id, v_title, v_status, v_deadline, v_max_part, v_curr_part
           FROM activity
          WHERE activity_id = NEW.activity_id
            FOR UPDATE;
@@ -470,8 +499,8 @@ BEGIN
         END IF;
 
         SET v_not_found = 0;
-        SELECT account_status
-          INTO v_stu_status
+        SELECT class_id, account_status
+          INTO v_stu_class_id, v_stu_status
           FROM student
          WHERE student_id = NEW.student_id
            FOR SHARE;
@@ -482,6 +511,11 @@ BEGIN
 
         IF v_stu_status <> 'ACTIVE' THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '当前学生账号已停用，无法重新报名班级活动';
+        END IF;
+
+        IF v_stu_class_id <> v_act_class_id THEN
+            SET v_err_msg = CONCAT('活动《', v_title, '》仅面向本班学生开放，禁止跨班重新报名');
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
         END IF;
 
         IF v_status IN ('ENDED', 'CANCELLED') THEN
@@ -538,6 +572,199 @@ BEGIN
     END IF;
 END$$
 
+CREATE TRIGGER trg_after_activity_reg_delete
+AFTER DELETE ON activity_registration
+FOR EACH ROW
+BEGIN
+    IF OLD.reg_status = 'REGISTERED' THEN
+        UPDATE activity
+           SET activity_status = IF(GREATEST(current_participants - 1, 0) < max_participants AND activity_status = 'FULL', 'OPEN', activity_status),
+               current_participants = GREATEST(current_participants - 1, 0)
+         WHERE activity_id = OLD.activity_id;
+    END IF;
+END$$
+
+-- 活动满员候补队列准入与状态机保护
+
+CREATE TRIGGER trg_before_activity_waitlist_insert
+BEFORE INSERT ON activity_waitlist
+FOR EACH ROW
+BEGIN
+    DECLARE v_act_class_id INT;
+    DECLARE v_title VARCHAR(120);
+    DECLARE v_status VARCHAR(20);
+    DECLARE v_deadline DATETIME;
+    DECLARE v_max_part INT;
+    DECLARE v_curr_part INT;
+    DECLARE v_stu_class_id INT;
+    DECLARE v_stu_status VARCHAR(20);
+    DECLARE v_already_reg INT DEFAULT 0;
+    DECLARE v_not_found INT DEFAULT 0;
+    DECLARE v_err_msg VARCHAR(255);
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
+
+    SET NEW.waitlist_status = COALESCE(NEW.waitlist_status, 'WAITING');
+    SET NEW.joined_at = COALESCE(NEW.joined_at, @sim_biz_time, NOW());
+
+    -- 严格锁序：activity FOR UPDATE -> student FOR SHARE
+    SELECT class_id, title, activity_status, reg_deadline, max_participants, current_participants
+      INTO v_act_class_id, v_title, v_status, v_deadline, v_max_part, v_curr_part
+      FROM activity
+     WHERE activity_id = NEW.activity_id
+       FOR UPDATE;
+
+    IF v_not_found = 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '所候补的班级活动不存在';
+    END IF;
+
+    SET v_not_found = 0;
+    SELECT class_id, account_status
+      INTO v_stu_class_id, v_stu_status
+      FROM student
+     WHERE student_id = NEW.student_id
+       FOR SHARE;
+
+    IF v_not_found = 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '候补学生档案不存在';
+    END IF;
+
+    IF v_stu_class_id <> v_act_class_id THEN
+        SET v_err_msg = CONCAT('活动《', v_title, '》仅面向本班学生开放，禁止跨班加入候补');
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
+    END IF;
+
+    -- 生产运行严格执行全部候补准入拦截；仅在种子导入历史归档时允许 @seed_bypass_waitlist_guard = 1 放行实时状态拦截
+    IF COALESCE(@seed_bypass_waitlist_guard, 0) <> 1 THEN
+        IF v_stu_status <> 'ACTIVE' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '当前学生账号已停用，无法加入活动候补队列';
+        END IF;
+
+        IF NEW.waitlist_status = 'PROMOTED' AND COALESCE(@allow_waitlist_promote, 0) <> 1 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '禁止直接插入 PROMOTED 状态的候补记录，须通过 sp_promote_waitlist_safe 原子递补';
+        END IF;
+
+        IF NEW.waitlist_status = 'WAITING' THEN
+            IF v_status <> 'FULL' OR v_curr_part < v_max_part THEN
+                SET v_err_msg = CONCAT('活动《', v_title, '》当前非满员开放状态（状态：', v_status, '，名额：', v_curr_part, '/', v_max_part, '），不可加入候补队列');
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
+            END IF;
+
+            IF NEW.joined_at > v_deadline THEN
+                SET v_err_msg = CONCAT('活动《', v_title, '》已于 ', DATE_FORMAT(v_deadline, '%Y-%m-%d %H:%i'), ' 截止报名，不可再加入候补');
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
+            END IF;
+
+            SELECT COUNT(*)
+              INTO v_already_reg
+              FROM activity_registration
+             WHERE activity_id = NEW.activity_id
+               AND student_id = NEW.student_id
+               AND reg_status = 'REGISTERED';
+
+            IF v_already_reg > 0 THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '您已成功报名该活动，无需重复加入候补队列';
+            END IF;
+        END IF;
+    END IF;
+END$$
+
+CREATE TRIGGER trg_before_activity_waitlist_update
+BEFORE UPDATE ON activity_waitlist
+FOR EACH ROW
+BEGIN
+    DECLARE v_act_class_id INT;
+    DECLARE v_title VARCHAR(120);
+    DECLARE v_status VARCHAR(20);
+    DECLARE v_deadline DATETIME;
+    DECLARE v_max_part INT;
+    DECLARE v_curr_part INT;
+    DECLARE v_stu_class_id INT;
+    DECLARE v_stu_status VARCHAR(20);
+    DECLARE v_already_reg INT DEFAULT 0;
+    DECLARE v_now DATETIME;
+    DECLARE v_not_found INT DEFAULT 0;
+    DECLARE v_err_msg VARCHAR(255);
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
+
+    SET v_now = COALESCE(@sim_biz_time, NOW());
+
+    IF OLD.activity_id <> NEW.activity_id OR OLD.student_id <> NEW.student_id THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '候补记录不可篡改关联活动或候补学生归属';
+    END IF;
+
+    IF OLD.waitlist_status IN ('PROMOTED', 'EXPIRED') AND NEW.waitlist_status <> OLD.waitlist_status THEN
+        SET v_err_msg = CONCAT('该候补记录已处于终态（', OLD.waitlist_status, '），禁止状态回退或篡改');
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
+    END IF;
+
+    IF NEW.waitlist_status = 'PROMOTED' AND OLD.waitlist_status <> 'PROMOTED' THEN
+        IF COALESCE(@allow_waitlist_promote, 0) <> 1 THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '候补转正必须通过 sp_promote_waitlist_safe 原子执行，禁止直接手工置为 PROMOTED';
+        END IF;
+        IF OLD.waitlist_status <> 'WAITING' THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '仅处于 WAITING 状态的候补记录允许执行递补转正';
+        END IF;
+        SET NEW.promoted_at = COALESCE(NEW.promoted_at, v_now);
+    ELSEIF NEW.waitlist_status = 'CANCELLED' AND OLD.waitlist_status <> 'CANCELLED' THEN
+        IF OLD.waitlist_status <> 'WAITING' THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '仅处于 WAITING 状态的候补记录允许主动取消';
+        END IF;
+        SET NEW.cancelled_at = COALESCE(NEW.cancelled_at, v_now);
+    ELSEIF OLD.waitlist_status = 'CANCELLED' AND NEW.waitlist_status = 'WAITING' THEN
+        -- 允许主动取消后的学生重新排队，须重新执行全套满员候补校验
+        SELECT class_id, title, activity_status, reg_deadline, max_participants, current_participants
+          INTO v_act_class_id, v_title, v_status, v_deadline, v_max_part, v_curr_part
+          FROM activity
+         WHERE activity_id = NEW.activity_id
+           FOR UPDATE;
+
+        IF v_not_found = 1 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '所候补的班级活动不存在';
+        END IF;
+
+        SET v_not_found = 0;
+        SELECT class_id, account_status
+          INTO v_stu_class_id, v_stu_status
+          FROM student
+         WHERE student_id = NEW.student_id
+           FOR SHARE;
+
+        IF v_not_found = 1 OR v_stu_status <> 'ACTIVE' THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '当前学生档案异常或已停用，无法重新加入候补队列';
+        END IF;
+
+        IF v_stu_class_id <> v_act_class_id THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '该活动仅面向本班学生开放，禁止跨班加入候补';
+        END IF;
+
+        IF v_status <> 'FULL' OR v_curr_part < v_max_part THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '活动当前非满员状态，不可重新加入候补队列';
+        END IF;
+
+        IF v_now > v_deadline THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '活动已过报名截止时间，不可重新加入候补队列';
+        END IF;
+
+        SELECT COUNT(*)
+          INTO v_already_reg
+          FROM activity_registration
+         WHERE activity_id = NEW.activity_id
+           AND student_id = NEW.student_id
+           AND reg_status = 'REGISTERED';
+
+        IF v_already_reg > 0 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '您已成功报名该活动，无需重新加入候补队列';
+        END IF;
+
+        SET NEW.joined_at = v_now;
+        SET NEW.cancelled_at = NULL;
+        SET NEW.promoted_at = NULL;
+    END IF;
+END$$
+
 -- 已结算活动归档防误删保护
 
 CREATE TRIGGER trg_before_activity_delete
@@ -555,12 +782,30 @@ BEGIN
     END IF;
 END$$
 
+-- 专项预算终审状态不可逆保护（允许已批准预算累加核销 used_amount）
+
+CREATE TRIGGER trg_before_fund_budget_update
+BEFORE UPDATE ON fund_budget
+FOR EACH ROW
+BEGIN
+    IF OLD.approval_status IN ('APPROVED', 'REJECTED')
+       AND NOT (OLD.approval_status <=> NEW.approval_status) THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = '该专项预算已完成终审，禁止回退或覆盖预算审批状态';
+    END IF;
+
+    IF OLD.approval_status = 'PENDING' AND NEW.approval_status IN ('APPROVED', 'REJECTED') THEN
+        SET NEW.approved_at = COALESCE(NEW.approved_at, @sim_biz_time, NOW());
+    END IF;
+END$$
+
 -- 报销审批三级财务风控与自动核销生流水
 
 CREATE TRIGGER trg_before_expense_claim_approve
 BEFORE UPDATE ON expense_claim
 FOR EACH ROW
 BEGIN
+    DECLARE v_account_id INT DEFAULT NULL;
     DECLARE v_budget_title VARCHAR(120);
     DECLARE v_planned DECIMAL(10,2);
     DECLARE v_used DECIMAL(10,2);
@@ -580,19 +825,40 @@ BEGIN
     END IF;
 
     IF OLD.audit_status = 'PENDING' AND NEW.audit_status = 'APPROVED' THEN
-        -- 排他锁锁定专项预算与班费专户，防止并发双批导致超额核销
-        SELECT fb.budget_title, fb.planned_amount, fb.used_amount,
-               fb.approval_status, cfa.current_balance
-          INTO v_budget_title, v_planned, v_used,
-               v_bgt_status, v_curr_balance
-          FROM fund_budget fb
-          JOIN class_fund_account cfa ON cfa.account_id = fb.account_id
-         WHERE fb.budget_id = NEW.budget_id
+        -- 严格锁序：先只读定位 account_id，随后先锁 class_fund_account FOR UPDATE，再锁 fund_budget FOR UPDATE
+        SELECT account_id
+          INTO v_account_id
+          FROM fund_budget
+         WHERE budget_id = NEW.budget_id;
+
+        IF v_not_found = 1 OR v_account_id IS NULL THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '关联专项预算不存在，无法核销报销';
+        END IF;
+
+        SET v_not_found = 0;
+        SELECT current_balance
+          INTO v_curr_balance
+          FROM class_fund_account
+         WHERE account_id = v_account_id
            FOR UPDATE;
 
         IF v_not_found = 1 THEN
             SIGNAL SQLSTATE '45000'
-                SET MESSAGE_TEXT = '关联专项预算或班费专户不存在，无法核销报销';
+                SET MESSAGE_TEXT = '关联班费专户不存在，无法核销报销';
+        END IF;
+
+        SET v_not_found = 0;
+        SELECT budget_title, planned_amount, used_amount, approval_status
+          INTO v_budget_title, v_planned, v_used, v_bgt_status
+          FROM fund_budget
+         WHERE budget_id = NEW.budget_id
+           AND account_id = v_account_id
+           FOR UPDATE;
+
+        IF v_not_found = 1 THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '关联专项预算与班费专户归属不一致，无法核销报销';
         END IF;
 
         IF v_bgt_status <> 'APPROVED' THEN
@@ -674,6 +940,193 @@ BEGIN
     END IF;
 END$$
 
+-- 请假审批与返校销假强状态机保护
+
+CREATE TRIGGER trg_before_leave_request_update
+BEFORE UPDATE ON leave_request
+FOR EACH ROW
+BEGIN
+    DECLARE v_now DATETIME;
+    DECLARE v_err_msg VARCHAR(255);
+    SET v_now = COALESCE(@sim_biz_time, NOW());
+
+    IF OLD.student_id <> NEW.student_id THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '请假申请单禁止篡改申请人归属';
+    END IF;
+
+    IF OLD.approval_status <> NEW.approval_status THEN
+        IF OLD.approval_status = 'PENDING' AND NEW.approval_status IN ('APPROVED', 'REJECTED') THEN
+            SET NEW.reviewed_at = COALESCE(NEW.reviewed_at, v_now);
+        ELSEIF OLD.approval_status = 'APPROVED' AND NEW.approval_status = 'REPORTED_BACK' THEN
+            SET NEW.report_back_time = COALESCE(NEW.report_back_time, v_now);
+            IF NEW.return_channel IS NULL THEN
+                SET NEW.return_channel = IF(NEW.return_confirm_by IS NOT NULL, 'TEACHER_CONFIRM', 'STUDENT_SELF');
+            END IF;
+        ELSE
+            SET v_err_msg = CONCAT('请假状态流转非法：不允许从 ', OLD.approval_status, ' 直接变更为 ', NEW.approval_status);
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
+        END IF;
+    ELSEIF OLD.approval_status IN ('REJECTED', 'REPORTED_BACK') THEN
+        IF NOT (OLD.reviewer_teacher_id <=> NEW.reviewer_teacher_id)
+           OR NOT (OLD.review_comment <=> NEW.review_comment)
+           OR NOT (OLD.reviewed_at <=> NEW.reviewed_at)
+           OR NOT (OLD.report_back_time <=> NEW.report_back_time)
+           OR NOT (OLD.return_confirm_by <=> NEW.return_confirm_by)
+           OR NOT (OLD.return_channel <=> NEW.return_channel) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '已驳回或已销假归档的请假单禁止篡改核心审批与销假字段';
+        END IF;
+    END IF;
+END$$
+
+-- 本科生导师约谈预约校验、时段冲突拦截与强状态机保护
+
+CREATE TRIGGER trg_before_mentor_consult_insert
+BEFORE INSERT ON mentor_consultation
+FOR EACH ROW
+BEGIN
+    DECLARE v_teacher_class_id INT;
+    DECLARE v_teacher_role VARCHAR(30);
+    DECLARE v_stu_class_id INT;
+    DECLARE v_stu_status VARCHAR(20);
+    DECLARE v_stu_mentor_id INT;
+    DECLARE v_conflict_cnt INT DEFAULT 0;
+    DECLARE v_not_found INT DEFAULT 0;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
+
+    SET NEW.consultation_status = COALESCE(NEW.consultation_status, 'REQUESTED');
+    SET NEW.created_at = COALESCE(NEW.created_at, @sim_biz_time, NOW());
+
+    -- 排他锁锁定目标导师记录，串行化同一导师的并发预约插入以防时段冲突 TOCTOU
+    SELECT class_id, role_type
+      INTO v_teacher_class_id, v_teacher_role
+      FROM teacher
+     WHERE teacher_id = NEW.mentor_teacher_id
+       FOR UPDATE;
+
+    IF v_not_found = 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '所预约的导师或指导教师档案不存在';
+    END IF;
+
+    SET v_not_found = 0;
+    SELECT class_id, account_status, mentor_teacher_id
+      INTO v_stu_class_id, v_stu_status, v_stu_mentor_id
+      FROM student
+     WHERE student_id = NEW.student_id
+       FOR SHARE;
+
+    IF v_not_found = 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '预约学生档案不存在';
+    END IF;
+
+    IF v_stu_status <> 'ACTIVE' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '当前学生账号已停用，无法发起导师约谈预约';
+    END IF;
+
+    -- 跨三届严格校验：须为本人绑定学业导师，或本班班主任/辅导员
+    IF NOT (
+        (v_stu_mentor_id IS NOT NULL AND NEW.mentor_teacher_id = v_stu_mentor_id)
+        OR (v_teacher_class_id = v_stu_class_id AND v_teacher_role IN ('HEAD_TEACHER', 'COUNSELOR'))
+    ) THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = '仅允许预约本人绑定的学业导师，或本班班主任/辅导员进行一对一约谈';
+    END IF;
+
+    IF NEW.consultation_status IN ('REQUESTED', 'CONFIRMED') THEN
+        SELECT COUNT(*)
+          INTO v_conflict_cnt
+          FROM mentor_consultation
+         WHERE mentor_teacher_id = NEW.mentor_teacher_id
+           AND consultation_status IN ('REQUESTED', 'CONFIRMED')
+           AND scheduled_start < NEW.scheduled_end
+           AND scheduled_end > NEW.scheduled_start;
+
+        IF v_conflict_cnt > 0 THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '该导师在所选时段已有待确认或已确认的约谈安排，请改选其他空闲时段';
+        END IF;
+    END IF;
+
+    IF NEW.consultation_status = 'CONFIRMED' AND NEW.confirmed_at IS NULL THEN
+        SET NEW.confirmed_at = COALESCE(@sim_biz_time, NOW());
+    END IF;
+END$$
+
+CREATE TRIGGER trg_before_mentor_consult_update
+BEFORE UPDATE ON mentor_consultation
+FOR EACH ROW
+BEGIN
+    DECLARE v_lock_tid INT DEFAULT NULL;
+    DECLARE v_conflict_cnt INT DEFAULT 0;
+    DECLARE v_now DATETIME;
+    DECLARE v_err_msg VARCHAR(255);
+
+    SET v_now = COALESCE(@sim_biz_time, NOW());
+
+    IF OLD.student_id <> NEW.student_id OR OLD.mentor_teacher_id <> NEW.mentor_teacher_id THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '导师约谈记录禁止篡改预约学生或对应导师归属';
+    END IF;
+
+    IF OLD.consultation_status <> NEW.consultation_status THEN
+        IF OLD.consultation_status = 'REQUESTED' AND NEW.consultation_status IN ('CONFIRMED', 'CANCELLED') THEN
+            IF NEW.consultation_status = 'CONFIRMED' THEN
+                SET NEW.confirmed_at = COALESCE(NEW.confirmed_at, v_now);
+            END IF;
+        ELSEIF OLD.consultation_status = 'CONFIRMED' AND NEW.consultation_status IN ('COMPLETED', 'CANCELLED', 'NO_SHOW') THEN
+            IF NEW.consultation_status = 'COMPLETED' THEN
+                IF NEW.mentor_minutes IS NULL OR TRIM(NEW.mentor_minutes) = '' THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '完成导师约谈归档前必须填写导师指导纪要（mentor_minutes）';
+                END IF;
+                SET NEW.completed_at = COALESCE(NEW.completed_at, v_now);
+            END IF;
+        ELSE
+            SET v_err_msg = CONCAT('导师约谈状态流转非法：不允许从 ', OLD.consultation_status, ' 变更为 ', NEW.consultation_status);
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_err_msg;
+        END IF;
+    ELSEIF OLD.consultation_status = 'COMPLETED' THEN
+        -- 已完成归档的约谈仅允许学生补填评分与复盘反馈，禁止篡改其他归档核心字段
+        IF NOT (OLD.consultation_no <=> NEW.consultation_no)
+           OR NOT (OLD.topic_category <=> NEW.topic_category)
+           OR NOT (OLD.topic_title <=> NEW.topic_title)
+           OR NOT (OLD.student_agenda <=> NEW.student_agenda)
+           OR NOT (OLD.scheduled_start <=> NEW.scheduled_start)
+           OR NOT (OLD.scheduled_end <=> NEW.scheduled_end)
+           OR NOT (OLD.meeting_location <=> NEW.meeting_location)
+           OR NOT (OLD.mentor_minutes <=> NEW.mentor_minutes)
+           OR NOT (OLD.follow_up_action <=> NEW.follow_up_action)
+           OR NOT (OLD.confirmed_at <=> NEW.confirmed_at)
+           OR NOT (OLD.completed_at <=> NEW.completed_at) THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '已完成归档的导师约谈仅允许补填学生评分与反馈，禁止篡改历史纪要与排期';
+        END IF;
+    ELSEIF OLD.consultation_status IN ('CANCELLED', 'NO_SHOW') THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = '已取消或已标记爽约的导师约谈记录不可再修改';
+    END IF;
+
+    -- 若在有效预约状态下调整了时间段，须重新校验导师排期冲突
+    IF NEW.consultation_status IN ('REQUESTED', 'CONFIRMED')
+       AND (OLD.scheduled_start <> NEW.scheduled_start OR OLD.scheduled_end <> NEW.scheduled_end) THEN
+        SELECT teacher_id INTO v_lock_tid
+          FROM teacher
+         WHERE teacher_id = NEW.mentor_teacher_id
+           FOR UPDATE;
+
+        SELECT COUNT(*)
+          INTO v_conflict_cnt
+          FROM mentor_consultation
+         WHERE mentor_teacher_id = NEW.mentor_teacher_id
+           AND consultation_id <> OLD.consultation_id
+           AND consultation_status IN ('REQUESTED', 'CONFIRMED')
+           AND scheduled_start < NEW.scheduled_end
+           AND scheduled_end > NEW.scheduled_start;
+
+        IF v_conflict_cnt > 0 THEN
+            SIGNAL SQLSTATE '45000'
+                SET MESSAGE_TEXT = '调整后的约谈时段与该导师其他预约冲突，请重新选择时间';
+        END IF;
+    END IF;
+END$$
+
 -- 评优投票资格、禁自投与单人票数上限并发控制
 
 CREATE TRIGGER trg_before_award_vote_insert
@@ -681,6 +1134,7 @@ BEFORE INSERT ON award_vote
 FOR EACH ROW
 BEGIN
     DECLARE v_poll_id INT;
+    DECLARE v_poll_class_id INT;
     DECLARE v_cand_student_id INT;
     DECLARE v_qualify_status VARCHAR(20);
     DECLARE v_poll_title VARCHAR(120);
@@ -690,13 +1144,15 @@ BEGIN
     DECLARE v_poll_status VARCHAR(20);
     DECLARE v_voted_cnt INT DEFAULT 0;
     DECLARE v_lock_student_id INT DEFAULT NULL;
+    DECLARE v_voter_class_id INT DEFAULT NULL;
+    DECLARE v_voter_status VARCHAR(20) DEFAULT NULL;
     DECLARE v_not_found INT DEFAULT 0;
     DECLARE v_err_msg VARCHAR(255);
     DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
 
     -- 排他锁锁定投票人记录，串行化同生并发投票以防幻读超投
-    SELECT student_id
-      INTO v_lock_student_id
+    SELECT student_id, class_id, account_status
+      INTO v_lock_student_id, v_voter_class_id, v_voter_status
       FROM student
      WHERE student_id = NEW.voter_student_id
        FOR UPDATE;
@@ -705,12 +1161,16 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '投票学生档案不存在';
     END IF;
 
+    IF v_voter_status <> 'ACTIVE' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '当前学生账号已停用，无法参与民主评优投票';
+    END IF;
+
     SET v_not_found = 0;
     SET NEW.voted_at = COALESCE(NEW.voted_at, @sim_biz_time, NOW());
 
-    SELECT ac.poll_id, ac.student_id, ac.qualify_status,
+    SELECT ac.poll_id, ap.class_id, ac.student_id, ac.qualify_status,
            ap.poll_title, ap.max_votes_per_student, ap.start_time, ap.end_time, ap.poll_status
-      INTO v_poll_id, v_cand_student_id, v_qualify_status,
+      INTO v_poll_id, v_poll_class_id, v_cand_student_id, v_qualify_status,
            v_poll_title, v_max_votes, v_start_time, v_end_time, v_poll_status
       FROM award_candidate ac
       JOIN award_poll ap ON ap.poll_id = ac.poll_id
@@ -718,6 +1178,11 @@ BEGIN
 
     IF v_not_found = 1 THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '目标评优候选人不存在';
+    END IF;
+
+    IF v_voter_class_id <> v_poll_class_id THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = '民主评优仅限本班在籍学生参与，禁止跨班投票';
     END IF;
 
     IF v_cand_student_id = NEW.voter_student_id THEN
@@ -975,12 +1440,22 @@ BEGIN
         END IF;
 
         IF NEW.approval_status = 'REPORTED_BACK' THEN
-            SET v_not_found = 0;
-            SELECT CONCAT(real_name, '（学生返校销假）') INTO v_actor
-              FROM student
-             WHERE student_id = NEW.student_id;
-            IF v_not_found = 1 THEN
-                SET v_actor = CONCAT('学生#', NEW.student_id);
+            IF NEW.return_channel = 'TEACHER_CONFIRM' AND NEW.return_confirm_by IS NOT NULL THEN
+                SET v_not_found = 0;
+                SELECT CONCAT(real_name, '（教师核验销假）') INTO v_actor
+                  FROM teacher
+                 WHERE teacher_id = NEW.return_confirm_by;
+                IF v_not_found = 1 THEN
+                    SET v_actor = CONCAT('教师#', NEW.return_confirm_by);
+                END IF;
+            ELSE
+                SET v_not_found = 0;
+                SELECT CONCAT(real_name, '（学生返校销假）') INTO v_actor
+                  FROM student
+                 WHERE student_id = NEW.student_id;
+                IF v_not_found = 1 THEN
+                    SET v_actor = CONCAT('学生#', NEW.student_id);
+                END IF;
             END IF;
         ELSEIF NEW.reviewer_teacher_id IS NOT NULL THEN
             SET v_not_found = 0;
@@ -1005,6 +1480,15 @@ BEGIN
         IF NOT (OLD.report_back_time <=> NEW.report_back_time) THEN
             SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'report_back_time');
         END IF;
+        IF NOT (OLD.return_confirm_by <=> NEW.return_confirm_by) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'return_confirm_by');
+        END IF;
+        IF NOT (OLD.return_channel <=> NEW.return_channel) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'return_channel');
+        END IF;
+        IF NOT (OLD.return_note <=> NEW.return_note) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'return_note');
+        END IF;
 
         SET v_old_json = JSON_OBJECT(
             'leave_id', OLD.leave_id,
@@ -1013,7 +1497,10 @@ BEGIN
             'leave_type', OLD.leave_type,
             'approval_status', OLD.approval_status,
             'reviewer_teacher_id', OLD.reviewer_teacher_id,
-            'review_comment', OLD.review_comment
+            'review_comment', OLD.review_comment,
+            'return_confirm_by', OLD.return_confirm_by,
+            'return_channel', OLD.return_channel,
+            'return_note', OLD.return_note
         );
         SET v_new_json = JSON_OBJECT(
             'leave_id', NEW.leave_id,
@@ -1022,7 +1509,10 @@ BEGIN
             'leave_type', NEW.leave_type,
             'approval_status', NEW.approval_status,
             'reviewer_teacher_id', NEW.reviewer_teacher_id,
-            'review_comment', NEW.review_comment
+            'review_comment', NEW.review_comment,
+            'return_confirm_by', NEW.return_confirm_by,
+            'return_channel', NEW.return_channel,
+            'return_note', NEW.return_note
         );
 
         INSERT INTO sys_audit_change_log (
@@ -1122,6 +1612,110 @@ BEGIN
     END IF;
 END$$
 
+CREATE TRIGGER trg_cdc_after_consult_update
+AFTER UPDATE ON mentor_consultation
+FOR EACH ROW
+BEGIN
+    DECLARE v_prev_hash CHAR(64) DEFAULT REPEAT('0', 64);
+    DECLARE v_actor VARCHAR(100) DEFAULT 'SYSTEM';
+    DECLARE v_changed JSON;
+    DECLARE v_old_json JSON;
+    DECLARE v_new_json JSON;
+    DECLARE v_now DATETIME;
+    DECLARE v_not_found INT DEFAULT 0;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
+
+    IF NOT (OLD.consultation_status <=> NEW.consultation_status) THEN
+        SET v_now = COALESCE(@sim_biz_time, NEW.completed_at, NEW.confirmed_at, NOW());
+
+        SELECT entry_hash INTO v_prev_hash
+          FROM sys_audit_change_log
+         ORDER BY audit_id DESC
+         LIMIT 1
+           FOR UPDATE;
+        IF v_not_found = 1 THEN
+            SET v_prev_hash = REPEAT('0', 64);
+        END IF;
+
+        IF @cdc_actor_desc IS NOT NULL AND TRIM(@cdc_actor_desc) <> '' THEN
+            SET v_actor = @cdc_actor_desc;
+        ELSEIF NEW.consultation_status IN ('CONFIRMED', 'COMPLETED', 'NO_SHOW') THEN
+            SET v_not_found = 0;
+            SELECT CONCAT(real_name, '（学业导师）') INTO v_actor
+              FROM teacher
+             WHERE teacher_id = NEW.mentor_teacher_id;
+            IF v_not_found = 1 THEN
+                SET v_actor = CONCAT('教师#', NEW.mentor_teacher_id);
+            END IF;
+        ELSE
+            SET v_not_found = 0;
+            SELECT CONCAT(real_name, '（约谈状态变更）') INTO v_actor
+              FROM student
+             WHERE student_id = NEW.student_id;
+            IF v_not_found = 1 THEN
+                SET v_actor = CONCAT('学生#', NEW.student_id);
+            END IF;
+        END IF;
+
+        SET v_changed = JSON_ARRAY('consultation_status');
+        IF NOT (OLD.confirmed_at <=> NEW.confirmed_at) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'confirmed_at');
+        END IF;
+        IF NOT (OLD.completed_at <=> NEW.completed_at) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'completed_at');
+        END IF;
+        IF NOT (OLD.mentor_minutes <=> NEW.mentor_minutes) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'mentor_minutes');
+        END IF;
+        IF NOT (OLD.follow_up_action <=> NEW.follow_up_action) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'follow_up_action');
+        END IF;
+        IF NOT (OLD.student_rating <=> NEW.student_rating) THEN
+            SET v_changed = JSON_ARRAY_APPEND(v_changed, '$', 'student_rating');
+        END IF;
+
+        SET v_old_json = JSON_OBJECT(
+            'consultation_id', OLD.consultation_id,
+            'consultation_no', OLD.consultation_no,
+            'student_id', OLD.student_id,
+            'mentor_teacher_id', OLD.mentor_teacher_id,
+            'topic_category', OLD.topic_category,
+            'consultation_status', OLD.consultation_status,
+            'mentor_minutes', OLD.mentor_minutes,
+            'follow_up_action', OLD.follow_up_action,
+            'student_rating', OLD.student_rating
+        );
+        SET v_new_json = JSON_OBJECT(
+            'consultation_id', NEW.consultation_id,
+            'consultation_no', NEW.consultation_no,
+            'student_id', NEW.student_id,
+            'mentor_teacher_id', NEW.mentor_teacher_id,
+            'topic_category', NEW.topic_category,
+            'consultation_status', NEW.consultation_status,
+            'mentor_minutes', NEW.mentor_minutes,
+            'follow_up_action', NEW.follow_up_action,
+            'student_rating', NEW.student_rating
+        );
+
+        INSERT INTO sys_audit_change_log (
+            table_name, record_pk, operation_type, actor_desc,
+            changed_fields, old_row_json, new_row_json,
+            prev_hash, entry_hash, created_at
+        ) VALUES (
+            'mentor_consultation',
+            CAST(NEW.consultation_id AS CHAR),
+            'UPDATE',
+            v_actor,
+            v_changed,
+            v_old_json,
+            v_new_json,
+            v_prev_hash,
+            SHA2(CONCAT_WS('|', v_prev_hash, 'mentor_consultation', CAST(NEW.consultation_id AS CHAR), 'UPDATE', CAST(v_new_json AS CHAR)), 256),
+            v_now
+        );
+    END IF;
+END$$
+
 DELIMITER ;
 
 -- 存储函数（3 个）
@@ -1216,13 +1810,16 @@ END$$
 
 DELIMITER ;
 
--- 存储过程（5 个）与定时调度事件（1 个）
+-- 存储过程（8 个）与定时调度事件（1 个）
 
 DROP PROCEDURE IF EXISTS sp_register_activity_safe;
 DROP PROCEDURE IF EXISTS sp_settle_activity_attendance;
 DROP PROCEDURE IF EXISTS sp_confirm_fee_payment;
 DROP PROCEDURE IF EXISTS sp_student_engagement_ranking;
 DROP PROCEDURE IF EXISTS sp_auto_close_expired_activities;
+DROP PROCEDURE IF EXISTS sp_promote_waitlist_safe;
+DROP PROCEDURE IF EXISTS sp_report_back_leave_safe;
+DROP PROCEDURE IF EXISTS sp_cancel_consultation_safe;
 
 DELIMITER $$
 
@@ -1442,6 +2039,10 @@ BEGIN
 
     UPDATE checkin_session SET session_status = 'SETTLED' WHERE session_id = p_session_id;
     UPDATE activity SET activity_status = 'ENDED' WHERE activity_id = v_activity_id;
+    UPDATE activity_waitlist
+       SET waitlist_status = 'EXPIRED'
+     WHERE activity_id = v_activity_id
+       AND waitlist_status = 'WAITING';
 
     SELECT
         COUNT(CASE WHEN attendance_status IN ('PRESENT', 'LATE') THEN 1 END),
@@ -1511,7 +2112,7 @@ BEGIN
      WHERE fp.batch_id = p_batch_id
        AND fp.student_id = p_student_id
      LIMIT 1
-       FOR UPDATE;
+       FOR UPDATE OF fp, fcb FOR SHARE OF s;
 
     IF v_pay_status IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '未找到该学生在本收缴批次下的应缴记录';
@@ -1577,17 +2178,17 @@ CREATE PROCEDURE sp_student_engagement_ranking(
 BEGIN
     WITH reg_stats AS (
         SELECT ar.student_id, COUNT(*) AS cnt
-        FROM activity_registration ar
-        JOIN activity a ON a.activity_id = ar.activity_id
+        FROM activity a
+        STRAIGHT_JOIN activity_registration ar ON ar.activity_id = a.activity_id
         WHERE a.class_id = p_class_id
           AND ar.reg_status = 'REGISTERED'
         GROUP BY ar.student_id
     ),
     attend_stats AS (
         SELECT cr.student_id, COUNT(*) AS cnt
-        FROM checkin_record cr
-        JOIN checkin_session cs ON cs.session_id = cr.session_id
-        JOIN activity a ON a.activity_id = cs.activity_id
+        FROM activity a
+        STRAIGHT_JOIN checkin_session cs ON cs.activity_id = a.activity_id
+        STRAIGHT_JOIN checkin_record cr ON cr.session_id = cs.session_id
         WHERE a.class_id = p_class_id
           AND cr.attendance_status IN ('PRESENT', 'LATE')
         GROUP BY cr.student_id
@@ -1689,11 +2290,326 @@ BEGIN
        AND end_time < v_now;
     SET p_closed_activities = ROW_COUNT();
 
+    UPDATE activity_waitlist aw
+      JOIN activity a ON a.activity_id = aw.activity_id
+       SET aw.waitlist_status = 'EXPIRED'
+     WHERE aw.waitlist_status = 'WAITING'
+       AND a.activity_status IN ('ENDED', 'CANCELLED');
+
     UPDATE award_poll
        SET poll_status = 'ENDED'
      WHERE poll_status = 'VOTING'
        AND end_time < v_now;
     SET p_closed_polls = ROW_COUNT();
+END$$
+
+CREATE PROCEDURE sp_promote_waitlist_safe(
+    IN  p_activity_id          INT,
+    OUT p_promoted_student_id  INT,
+    OUT p_promoted_waitlist_id INT
+)
+SQL SECURITY DEFINER
+BEGIN
+    DECLARE v_caller_autocommit INT DEFAULT 1;
+    DECLARE v_act_class_id INT DEFAULT NULL;
+    DECLARE v_act_status VARCHAR(20) DEFAULT NULL;
+    DECLARE v_max_part INT DEFAULT 0;
+    DECLARE v_curr_part INT DEFAULT 0;
+    DECLARE v_deadline DATETIME DEFAULT NULL;
+    DECLARE v_wl_id INT DEFAULT NULL;
+    DECLARE v_wl_stu_id INT DEFAULT NULL;
+    DECLARE v_wl_note VARCHAR(200) DEFAULT NULL;
+    DECLARE v_reg_id INT DEFAULT NULL;
+    DECLARE v_reg_status VARCHAR(20) DEFAULT NULL;
+    DECLARE v_biz_time DATETIME;
+    DECLARE v_not_found INT DEFAULT 0;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        SET @allow_waitlist_promote = NULL;
+        IF v_caller_autocommit = 1 THEN
+            ROLLBACK;
+        ELSE
+            ROLLBACK TO SAVEPOINT sp_promote_wl_guard;
+        END IF;
+        RESIGNAL;
+    END;
+
+    SET p_promoted_student_id = NULL;
+    SET p_promoted_waitlist_id = NULL;
+
+    SET v_caller_autocommit = @@autocommit;
+    IF v_caller_autocommit = 1 THEN
+        START TRANSACTION;
+    ELSE
+        SAVEPOINT sp_promote_wl_guard;
+    END IF;
+
+    SET v_biz_time = COALESCE(@sim_biz_time, NOW());
+
+    -- 严格锁序：activity FOR UPDATE
+    SELECT class_id, activity_status, max_participants, current_participants, reg_deadline
+      INTO v_act_class_id, v_act_status, v_max_part, v_curr_part, v_deadline
+      FROM activity
+     WHERE activity_id = p_activity_id
+       FOR UPDATE;
+
+    IF v_not_found = 1 OR v_act_class_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '目标班级活动不存在，无法执行候补递补';
+    END IF;
+
+    -- 仅在活动处于 OPEN 且确实存在余位、且未过报名截止时间时执行首位候补递补
+    IF v_act_status = 'OPEN' AND v_curr_part < v_max_part AND v_biz_time <= v_deadline THEN
+        SET v_not_found = 0;
+        SELECT aw.waitlist_id, aw.student_id, aw.queue_note
+          INTO v_wl_id, v_wl_stu_id, v_wl_note
+          FROM activity_waitlist aw
+          JOIN student s ON s.student_id = aw.student_id
+         WHERE aw.activity_id = p_activity_id
+           AND aw.waitlist_status = 'WAITING'
+           AND s.class_id = v_act_class_id
+           AND s.account_status = 'ACTIVE'
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM activity_registration ar
+                WHERE ar.activity_id = p_activity_id
+                  AND ar.student_id = aw.student_id
+                  AND ar.reg_status = 'REGISTERED'
+           )
+         ORDER BY aw.joined_at ASC, aw.waitlist_id ASC
+         LIMIT 1
+           FOR UPDATE OF aw FOR SHARE OF s;
+
+        IF v_not_found = 0 AND v_wl_id IS NOT NULL THEN
+            SET @allow_waitlist_promote = 1;
+            UPDATE activity_waitlist
+               SET waitlist_status = 'PROMOTED',
+                   promoted_at = v_biz_time
+             WHERE waitlist_id = v_wl_id;
+            SET @allow_waitlist_promote = NULL;
+
+            SET v_not_found = 0;
+            SELECT reg_id, reg_status
+              INTO v_reg_id, v_reg_status
+              FROM activity_registration
+             WHERE activity_id = p_activity_id
+               AND student_id = v_wl_stu_id
+             LIMIT 1
+               FOR UPDATE;
+
+            IF v_not_found = 1 OR v_reg_id IS NULL THEN
+                INSERT INTO activity_registration (
+                    activity_id, student_id, reg_status, apply_remark, registered_at
+                ) VALUES (
+                    p_activity_id,
+                    v_wl_stu_id,
+                    'REGISTERED',
+                    CONCAT('【候补自动递补】', COALESCE(NULLIF(TRIM(v_wl_note), ''), '按候补队列顺位递补转正')),
+                    v_biz_time
+                );
+            ELSEIF v_reg_status = 'CANCELLED' THEN
+                UPDATE activity_registration
+                   SET reg_status = 'REGISTERED',
+                       apply_remark = CONCAT('【候补自动递补】', COALESCE(NULLIF(TRIM(v_wl_note), ''), apply_remark, '按候补队列顺位递补转正')),
+                       registered_at = v_biz_time,
+                       cancelled_at = NULL
+                 WHERE reg_id = v_reg_id;
+            END IF;
+
+            SET p_promoted_student_id = v_wl_stu_id;
+            SET p_promoted_waitlist_id = v_wl_id;
+        END IF;
+    END IF;
+
+    IF v_caller_autocommit = 1 THEN
+        COMMIT;
+    ELSE
+        RELEASE SAVEPOINT sp_promote_wl_guard;
+    END IF;
+END$$
+
+CREATE PROCEDURE sp_report_back_leave_safe(
+    IN p_leave_id    INT,
+    IN p_actor_role  VARCHAR(20),
+    IN p_actor_id    INT,
+    IN p_return_note VARCHAR(200)
+)
+SQL SECURITY DEFINER
+BEGIN
+    DECLARE v_caller_autocommit INT DEFAULT 1;
+    DECLARE v_role VARCHAR(20);
+    DECLARE v_stu_id INT DEFAULT NULL;
+    DECLARE v_approval_status VARCHAR(20) DEFAULT NULL;
+    DECLARE v_stu_class_id INT DEFAULT NULL;
+    DECLARE v_stu_mentor_id INT DEFAULT NULL;
+    DECLARE v_teacher_class_id INT DEFAULT NULL;
+    DECLARE v_teacher_role VARCHAR(30) DEFAULT NULL;
+    DECLARE v_return_channel VARCHAR(20) DEFAULT NULL;
+    DECLARE v_return_confirm_by INT DEFAULT NULL;
+    DECLARE v_final_note VARCHAR(200) DEFAULT NULL;
+    DECLARE v_biz_time DATETIME;
+    DECLARE v_not_found INT DEFAULT 0;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        IF v_caller_autocommit = 1 THEN
+            ROLLBACK;
+        ELSE
+            ROLLBACK TO SAVEPOINT sp_leave_rb_guard;
+        END IF;
+        RESIGNAL;
+    END;
+
+    SET v_caller_autocommit = @@autocommit;
+    IF v_caller_autocommit = 1 THEN
+        START TRANSACTION;
+    ELSE
+        SAVEPOINT sp_leave_rb_guard;
+    END IF;
+
+    SET v_biz_time = COALESCE(@sim_biz_time, NOW());
+    SET v_role = UPPER(TRIM(COALESCE(p_actor_role, '')));
+
+    SELECT lr.student_id, lr.approval_status, s.class_id, s.mentor_teacher_id
+      INTO v_stu_id, v_approval_status, v_stu_class_id, v_stu_mentor_id
+      FROM leave_request lr
+      JOIN student s ON s.student_id = lr.student_id
+     WHERE lr.leave_id = p_leave_id
+     LIMIT 1
+       FOR UPDATE OF lr FOR SHARE OF s;
+
+    IF v_not_found = 1 OR v_stu_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '指定的请假申请单不存在';
+    END IF;
+
+    IF v_approval_status <> 'APPROVED' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '仅处于已批准（APPROVED）状态的请假单允许办理返校销假';
+    END IF;
+
+    IF v_role = 'STUDENT' THEN
+        IF p_actor_id IS NULL OR p_actor_id <> v_stu_id THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '无权代办销假：学生仅可为本人已获批的请假单办理返校销假';
+        END IF;
+        SET v_return_channel = 'STUDENT_SELF';
+        SET v_return_confirm_by = NULL;
+        SET v_final_note = COALESCE(NULLIF(TRIM(p_return_note), ''), '学生已按时返校并完成自助销假登记');
+    ELSEIF v_role = 'TEACHER' THEN
+        SET v_not_found = 0;
+        SELECT class_id, role_type
+          INTO v_teacher_class_id, v_teacher_role
+          FROM teacher
+         WHERE teacher_id = p_actor_id
+           FOR SHARE;
+
+        IF v_not_found = 1 OR v_teacher_class_id IS NULL THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '核验教师档案不存在，无法办理教师确认销假';
+        END IF;
+
+        IF NOT (
+            v_teacher_class_id = v_stu_class_id
+            OR (v_stu_mentor_id IS NOT NULL AND p_actor_id = v_stu_mentor_id)
+            OR v_teacher_role = 'COUNSELOR'
+        ) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '无权核验销假：仅本班教师、该生学业导师或辅导员可确认返校销假';
+        END IF;
+
+        SET v_return_channel = 'TEACHER_CONFIRM';
+        SET v_return_confirm_by = p_actor_id;
+        SET v_final_note = COALESCE(NULLIF(TRIM(p_return_note), ''), '教师已核验返校情况并确认销假');
+    ELSE
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '非法操作角色：仅请假学生本人（STUDENT）或指导教师（TEACHER）可办理销假';
+    END IF;
+
+    UPDATE leave_request
+       SET approval_status   = 'REPORTED_BACK',
+           report_back_time  = v_biz_time,
+           return_confirm_by = v_return_confirm_by,
+           return_channel    = v_return_channel,
+           return_note       = v_final_note
+     WHERE leave_id = p_leave_id;
+
+    IF v_caller_autocommit = 1 THEN
+        COMMIT;
+    ELSE
+        RELEASE SAVEPOINT sp_leave_rb_guard;
+    END IF;
+END$$
+
+CREATE PROCEDURE sp_cancel_consultation_safe(
+    IN p_consultation_id INT,
+    IN p_actor_role      VARCHAR(20),
+    IN p_actor_id        INT
+)
+SQL SECURITY DEFINER
+BEGIN
+    DECLARE v_caller_autocommit INT DEFAULT 1;
+    DECLARE v_role VARCHAR(20);
+    DECLARE v_stu_id INT DEFAULT NULL;
+    DECLARE v_mentor_id INT DEFAULT NULL;
+    DECLARE v_status VARCHAR(20) DEFAULT NULL;
+    DECLARE v_actor_name VARCHAR(50) DEFAULT NULL;
+    DECLARE v_not_found INT DEFAULT 0;
+
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_not_found = 1;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        SET @cdc_actor_desc = NULL;
+        IF v_caller_autocommit = 1 THEN
+            ROLLBACK;
+        ELSE
+            ROLLBACK TO SAVEPOINT sp_cancel_consult_guard;
+        END IF;
+        RESIGNAL;
+    END;
+
+    SET v_caller_autocommit = @@autocommit;
+    IF v_caller_autocommit = 1 THEN
+        START TRANSACTION;
+    ELSE
+        SAVEPOINT sp_cancel_consult_guard;
+    END IF;
+
+    SET v_role = UPPER(TRIM(COALESCE(p_actor_role, '')));
+
+    SELECT student_id, mentor_teacher_id, consultation_status
+      INTO v_stu_id, v_mentor_id, v_status
+      FROM mentor_consultation
+     WHERE consultation_id = p_consultation_id
+       FOR UPDATE;
+
+    IF v_not_found = 1 OR v_stu_id IS NULL THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '指定的导师约谈记录不存在';
+    END IF;
+
+    IF v_status NOT IN ('REQUESTED', 'CONFIRMED') THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '仅待确认（REQUESTED）或已确认（CONFIRMED）的导师约谈允许取消';
+    END IF;
+
+    IF v_role = 'STUDENT' AND p_actor_id = v_stu_id THEN
+        SET v_not_found = 0;
+        SELECT real_name INTO v_actor_name FROM student WHERE student_id = v_stu_id;
+        SET @cdc_actor_desc = CONCAT(COALESCE(v_actor_name, CONCAT('学生#', v_stu_id)), '（学生取消约谈）');
+    ELSEIF v_role = 'TEACHER' AND p_actor_id = v_mentor_id THEN
+        SET v_not_found = 0;
+        SELECT real_name INTO v_actor_name FROM teacher WHERE teacher_id = v_mentor_id;
+        SET @cdc_actor_desc = CONCAT(COALESCE(v_actor_name, CONCAT('导师#', v_mentor_id)), '（导师取消约谈）');
+    ELSE
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '无权取消该导师约谈：仅预约学生本人或对应导师可操作';
+    END IF;
+
+    UPDATE mentor_consultation
+       SET consultation_status = 'CANCELLED'
+     WHERE consultation_id = p_consultation_id;
+
+    SET @cdc_actor_desc = NULL;
+
+    IF v_caller_autocommit = 1 THEN
+        COMMIT;
+    ELSE
+        RELEASE SAVEPOINT sp_cancel_consult_guard;
+    END IF;
 END$$
 
 DELIMITER ;
@@ -1730,6 +2646,8 @@ GRANT SELECT ON class_affairs_db.notice_read TO 'role_student';
 GRANT SELECT ON class_affairs_db.award_poll TO 'role_student';
 GRANT SELECT ON class_affairs_db.award_candidate TO 'role_student';
 GRANT SELECT ON class_affairs_db.class_announcement TO 'role_student';
+GRANT SELECT ON class_affairs_db.activity_waitlist TO 'role_student';
+GRANT SELECT ON class_affairs_db.mentor_consultation TO 'role_student';
 
 GRANT SELECT ON class_affairs_db.v_activity_overview TO 'role_student';
 GRANT SELECT ON class_affairs_db.v_class_fund_transparency TO 'role_student';
@@ -1752,7 +2670,7 @@ GRANT SELECT, INSERT (
     student_id, activity_id, leave_no, leave_type, start_time, end_time,
     destination, emergency_contact, reason, proof_file_name
 ), UPDATE (
-    report_back_time
+    report_back_time, return_note
 ) ON class_affairs_db.leave_request TO 'role_student';
 
 GRANT SELECT, INSERT (
@@ -1766,6 +2684,17 @@ GRANT INSERT (
 ) ON class_affairs_db.checkin_record TO 'role_student';
 GRANT UPDATE (reg_status, cancelled_at) ON class_affairs_db.activity_registration TO 'role_student';
 GRANT INSERT (
+    activity_id, student_id, queue_note
+), UPDATE (
+    waitlist_status, queue_note, cancelled_at
+) ON class_affairs_db.activity_waitlist TO 'role_student';
+GRANT INSERT (
+    consultation_no, student_id, mentor_teacher_id, topic_category,
+    topic_title, student_agenda, scheduled_start, scheduled_end, meeting_location
+), UPDATE (
+    student_rating, student_feedback
+) ON class_affairs_db.mentor_consultation TO 'role_student';
+GRANT INSERT (
     poll_id, student_id, milestone_count, honor_tags, achievement_statement
 ) ON class_affairs_db.award_candidate TO 'role_student';
 GRANT INSERT (
@@ -1776,6 +2705,9 @@ GRANT EXECUTE ON FUNCTION class_affairs_db.fn_budget_remaining_quota TO 'role_st
 GRANT EXECUTE ON FUNCTION class_affairs_db.fn_notice_confirm_rate TO 'role_student';
 GRANT EXECUTE ON FUNCTION class_affairs_db.fn_student_attendance_rate TO 'role_student';
 GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_register_activity_safe TO 'role_student';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_promote_waitlist_safe TO 'role_student';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_report_back_leave_safe TO 'role_student';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_cancel_consultation_safe TO 'role_student';
 
 -- role_committee：继承 role_student 并扩展班务管理权限（无预算审批列写权）
 GRANT 'role_student' TO 'role_committee';
@@ -1805,6 +2737,9 @@ GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_settle_activity_attendance TO 'ro
 GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_confirm_fee_payment TO 'role_committee';
 GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_student_engagement_ranking TO 'role_committee';
 GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_auto_close_expired_activities TO 'role_committee';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_promote_waitlist_safe TO 'role_committee';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_report_back_leave_safe TO 'role_committee';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_cancel_consultation_safe TO 'role_committee';
 
 -- role_teacher：全局审计透视与职责分离（SoD）审批列专属写权
 GRANT SELECT ON class_affairs_db.class_info TO 'role_teacher';
@@ -1821,6 +2756,7 @@ GRANT SELECT ON class_affairs_db.committee_member TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.activity_category TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.activity TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.activity_registration TO 'role_teacher';
+GRANT SELECT ON class_affairs_db.activity_waitlist TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.checkin_session TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.checkin_record TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.activity_summary TO 'role_teacher';
@@ -1836,6 +2772,7 @@ GRANT SELECT ON class_affairs_db.leave_request TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.award_poll TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.award_candidate TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.class_announcement TO 'role_teacher';
+GRANT SELECT ON class_affairs_db.mentor_consultation TO 'role_teacher';
 GRANT SELECT ON class_affairs_db.sys_audit_change_log TO 'role_teacher';
 
 GRANT SELECT ON class_affairs_db.v_activity_overview TO 'role_teacher';
@@ -1853,17 +2790,26 @@ GRANT UPDATE (
 ) ON class_affairs_db.expense_claim TO 'role_teacher';
 
 GRANT UPDATE (
-    reviewer_teacher_id, approval_status, review_comment, reviewed_at
+    reviewer_teacher_id, approval_status, review_comment, reviewed_at,
+    report_back_time, return_confirm_by, return_channel, return_note
 ) ON class_affairs_db.leave_request TO 'role_teacher';
 
 GRANT UPDATE (
     qualify_status, review_remark
 ) ON class_affairs_db.award_candidate TO 'role_teacher';
 
+GRANT UPDATE (
+    consultation_status, meeting_location, mentor_minutes,
+    follow_up_action, confirmed_at, completed_at
+) ON class_affairs_db.mentor_consultation TO 'role_teacher';
+
 GRANT EXECUTE ON FUNCTION class_affairs_db.fn_budget_remaining_quota TO 'role_teacher';
 GRANT EXECUTE ON FUNCTION class_affairs_db.fn_notice_confirm_rate TO 'role_teacher';
 GRANT EXECUTE ON FUNCTION class_affairs_db.fn_student_attendance_rate TO 'role_teacher';
 GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_student_engagement_ranking TO 'role_teacher';
 GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_auto_close_expired_activities TO 'role_teacher';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_promote_waitlist_safe TO 'role_teacher';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_report_back_leave_safe TO 'role_teacher';
+GRANT EXECUTE ON PROCEDURE class_affairs_db.sp_cancel_consultation_safe TO 'role_teacher';
 
 FLUSH PRIVILEGES;

@@ -14,11 +14,11 @@
   - 基线探针：MySQL 8.0 持久性参数（双 1）、Binlog、隔离级别与定时事件调度器核验
   - TEST 1：真实全库热备（mysqldump --single-transaction --routines --triggers --events）
             -> 临时沙盒库 class_affairs_restore_verify_tmp 完整还原
-            -> 24 表行数 + 三届财务余额 + 视图/触发器/存储过程/函数/事件 100% 逐项比对
+            -> v12.0 基准 26 表 / 23,689 行 + 三届财务余额 + 5 视图/23 触发器/8 存储过程/3 函数/1 事件/27 复合索引/5 全文索引/848 CDC 链 100% 逐项比对
             -> 彻底清理沙盒库与临时备份文件（零残留校验）
   - TEST 2：事务嵌套 SAVEPOINT 局部误操作灾难回滚 + 流水只追加触发器（1644）验真（零污染）
   - TEST 3：MySQL 原生三角色 SHOW GRANTS 最小权限 / 列级 password_hash 屏蔽 / SoD 职责分离审计
-            + 临时沙盒账号 DEFAULT ROLE 独立连库负向越权拦截实测（用完即删零残留）
+            + v12.0 role_student 安全例程放行（sp_report_back_leave_safe / sp_promote_waitlist_safe）与越权拦截实测（用完即删零残留）
 """
 
 from __future__ import annotations
@@ -54,20 +54,85 @@ if sys.platform == "win32":
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SANDBOX_DB_NAME = "class_affairs_restore_verify_tmp"
 
-EXPECTED_TABLE_COUNT = 24
+EXPECTED_TABLE_COUNT = 26
+EXPECTED_SEED_TOTAL_ROWS = 23689
 EXPECTED_VIEW_COUNT = 5
-EXPECTED_TRIGGER_COUNT = 15
-EXPECTED_PROC_COUNT = 5
+EXPECTED_TRIGGER_COUNT = 23
+EXPECTED_PROC_COUNT = 8
 EXPECTED_FUNC_COUNT = 3
 EXPECTED_EVENT_COUNT = 1
+EXPECTED_CDC_COUNT = 848
+EXPECTED_INDEX_COUNT = 27
+EXPECTED_FULLTEXT_INDEX_COUNT = 5
 
+EXPECTED_27_INDEXES: Tuple[str, ...] = (
+    "idx_act_reg_act_status_stu",
+    "idx_act_reg_stu_status_act",
+    "idx_activity_class_status_time",
+    "idx_activity_status_endtime",
+    "idx_announce_class_feat_pub",
+    "idx_award_poll_class_status",
+    "idx_award_poll_status_endtime",
+    "idx_award_vote_voter_cand",
+    "idx_cdc_table_time",
+    "idx_chkrec_sess_status_stu",
+    "idx_chkrec_stu_status_sess",
+    "idx_consult_mentor_status_time",
+    "idx_consult_stu_time",
+    "idx_expense_claim_bgt_status",
+    "idx_expense_claim_status_created",
+    "idx_fee_payment_batch_status",
+    "idx_feepay_stu_status_batch",
+    "idx_fund_trans_acc_time_type",
+    "idx_fund_trans_acc_ym_type_amt",
+    "idx_leave_status_created",
+    "idx_leave_stu_status_act",
+    "idx_notice_class_pin_level_pub",
+    "idx_session_act_status_until",
+    "idx_student_class_points_status",
+    "idx_student_mentor_status_class_pts",
+    "idx_waitlist_act_status_join",
+    "idx_waitlist_stu_status",
+)
+
+EXPECTED_5_FULLTEXT_INDEXES: Tuple[str, ...] = (
+    "ft_activity_search",
+    "ft_announce_search",
+    "ft_claim_search",
+    "ft_leave_search",
+    "ft_notice_search",
+)
+
+# 5 张审批/导师指导表中严禁 role_student / role_committee 直接 UPDATE 的审定/纪要列（职责分离 SoD）
 APPROVAL_TABLE_COLUMNS: Dict[str, Set[str]] = {
     "fund_budget": {"approver_id", "approval_status", "approval_comment", "approved_at"},
     "expense_claim": {"auditor_teacher_id", "audit_status", "audit_opinion", "audited_at"},
-    "leave_request": {"reviewer_teacher_id", "approval_status", "review_comment", "reviewed_at"},
+    "leave_request": {
+        "reviewer_teacher_id", "approval_status", "review_comment", "reviewed_at",
+        "return_confirm_by", "return_channel",
+    },
     "award_candidate": {"qualify_status", "review_remark"},
+    "mentor_consultation": {
+        "consultation_status", "meeting_location", "mentor_minutes",
+        "follow_up_action", "confirmed_at", "completed_at",
+    },
 }
 APPROVAL_TABLES: Tuple[str, ...] = tuple(APPROVAL_TABLE_COLUMNS.keys())
+
+# role_teacher 在 5 张核心审批/导师指导表上的精确列级 UPDATE 授权矩阵
+TEACHER_EXPECTED_UPDATE_COLUMNS: Dict[str, Set[str]] = {
+    "fund_budget": {"approver_id", "approval_status", "approval_comment", "approved_at"},
+    "expense_claim": {"auditor_teacher_id", "audit_status", "audit_opinion", "audited_at"},
+    "leave_request": {
+        "reviewer_teacher_id", "approval_status", "review_comment", "reviewed_at",
+        "report_back_time", "return_confirm_by", "return_channel", "return_note",
+    },
+    "award_candidate": {"qualify_status", "review_remark"},
+    "mentor_consultation": {
+        "consultation_status", "meeting_location", "mentor_minutes",
+        "follow_up_action", "confirmed_at", "completed_at",
+    },
+}
 
 TEACHER_ZERO_DELETE_TABLES: Tuple[str, ...] = (
     "fund_transaction",
@@ -81,6 +146,8 @@ TEACHER_ZERO_DELETE_TABLES: Tuple[str, ...] = (
     "award_candidate",
     "award_vote",
     "activity",
+    "activity_waitlist",
+    "mentor_consultation",
 )
 
 
@@ -221,7 +288,7 @@ def sha256_file(path: Path) -> str:
 
 
 def collect_schema_snapshot(conn: pymysql.connections.Connection, schema_name: str) -> Dict[str, Any]:
-    """采集指定数据库的 24 表行数、三届专户余额及全部内核对象清单。"""
+    """采集指定数据库的 26 表行数、三届专户余额、CDC 审计链条数及全部内核对象清单。"""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -299,6 +366,30 @@ def collect_schema_snapshot(conn: pymysql.connections.Connection, schema_name: s
         events = [row["EVENT_NAME"] for row in cur.fetchall()]
 
         cur.execute(
+            """
+            SELECT DISTINCT INDEX_NAME
+              FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = %s
+               AND INDEX_NAME LIKE 'idx_%%'
+             ORDER BY INDEX_NAME
+            """,
+            (schema_name,),
+        )
+        indexes = [row["INDEX_NAME"] for row in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT DISTINCT INDEX_NAME
+              FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = %s
+               AND INDEX_TYPE = 'FULLTEXT'
+             ORDER BY INDEX_NAME
+            """,
+            (schema_name,),
+        )
+        fulltext_indexes = [row["INDEX_NAME"] for row in cur.fetchall()]
+
+        cur.execute(
             f"""
             SELECT account_id, class_id, total_income, total_expense, current_balance
               FROM `{schema_name}`.`class_fund_account`
@@ -321,12 +412,15 @@ def collect_schema_snapshot(conn: pymysql.connections.Connection, schema_name: s
         "tables": tables,
         "table_rows": table_rows,
         "total_rows": sum(table_rows.values()),
+        "cdc_rows": table_rows.get("sys_audit_change_log", 0),
         "views": views,
         "view_rows": view_rows,
         "triggers": triggers,
         "procedures": procedures,
         "functions": functions,
         "events": events,
+        "indexes": indexes,
+        "fulltext_indexes": fulltext_indexes,
         "fund_accounts": accounts,
     }
 
@@ -602,7 +696,7 @@ def run_test_1_backup_restore_sandbox(
 ) -> Dict[str, Any]:
     """
     TEST 1：真实全库热备 -> 临时沙盒库 class_affairs_restore_verify_tmp 完整还原
-            -> 24 表行数 + 财务余额 + 全部内核对象 100% 核验 -> 零残留彻底清理
+            -> 26 表行数 + 财务余额 + 全部内核对象与 27 复合索引/5 全文索引 100% 核验 -> 零残留彻底清理
     """
     mysqldump_bin = discover_mysql_cli("mysqldump", "MYSQLDUMP_BIN", server_basedir)
     mysql_bin = discover_mysql_cli("mysql", "MYSQL_BIN", server_basedir)
@@ -656,14 +750,29 @@ def run_test_1_backup_restore_sandbox(
             ("存储过程", "procedures", EXPECTED_PROC_COUNT),
             ("存储函数", "functions", EXPECTED_FUNC_COUNT),
             ("定时事件", "events", EXPECTED_EVENT_COUNT),
+            ("复合索引", "indexes", EXPECTED_INDEX_COUNT),
+            ("全文索引", "fulltext_indexes", EXPECTED_FULLTEXT_INDEX_COUNT),
         ):
             if len(src_snap[key]) != expected_cnt:
                 mismatches.append(f"源库{label}数量={len(src_snap[key])}，预期={expected_cnt}")
             if src_snap[key] != dst_snap[key]:
                 mismatches.append(f"{label}对象集合不一致: src={src_snap[key]} vs dst={dst_snap[key]}")
 
+        if set(src_snap["indexes"]) != set(EXPECTED_27_INDEXES):
+            mismatches.append(
+                f"源库复合索引集合与预期 27 索引存在差异: {sorted(set(src_snap['indexes']) ^ set(EXPECTED_27_INDEXES))}"
+            )
+        if set(src_snap["fulltext_indexes"]) != set(EXPECTED_5_FULLTEXT_INDEXES):
+            mismatches.append(
+                f"源库全文索引集合与预期 5 索引存在差异: {sorted(set(src_snap['fulltext_indexes']) ^ set(EXPECTED_5_FULLTEXT_INDEXES))}"
+            )
+
         if src_snap["view_rows"] != dst_snap["view_rows"]:
             mismatches.append(f"视图查询行数不一致: src={src_snap['view_rows']} vs dst={dst_snap['view_rows']}")
+        if src_snap["cdc_rows"] < EXPECTED_CDC_COUNT:
+            mismatches.append(f"源库 CDC 审计链条数={src_snap['cdc_rows']}，预期>={EXPECTED_CDC_COUNT}")
+        if src_snap["cdc_rows"] != dst_snap["cdc_rows"]:
+            mismatches.append(f"CDC 审计链条数不一致: src={src_snap['cdc_rows']} vs dst={dst_snap['cdc_rows']}")
 
         result = {
             "passed": len(mismatches) == 0,
@@ -680,6 +789,9 @@ def run_test_1_backup_restore_sandbox(
                 "procedures": len(dst_snap["procedures"]),
                 "functions": len(dst_snap["functions"]),
                 "events": len(dst_snap["events"]),
+                "indexes": len(dst_snap["indexes"]),
+                "fulltext_indexes": len(dst_snap["fulltext_indexes"]),
+                "cdc_rows": dst_snap["cdc_rows"],
             },
         }
     finally:
@@ -963,8 +1075,8 @@ def run_test_3_rbac_verification(cfg: Dict[str, Any]) -> Dict[str, Any]:
             no_tbl_stu_sel and no_tbl_tea_sel and no_pwd_stu and no_pwd_tea
         )
 
-    # 2. role_student：0 DELETE、禁查 award_vote（匿名票箱保密）与 sys_audit_change_log、无 4 审批表审批列 UPDATE
-    #    （注：leave_request 仅授 report_back_time 单列用于学生本人返校销假，严禁触碰 approval_status 等审批列）
+    # 2. role_student：0 DELETE、禁查 award_vote（匿名票箱保密）与 sys_audit_change_log、无 5 张核心表审定/导师纪要列 UPDATE
+    #    （leave_request 仅授 report_back_time/return_note；mentor_consultation 仅授 student_rating/student_feedback）
     stu = parsed["role_student"]
     stu_delete_tables = [t for t, ps in stu["table_privs"].items() if "DELETE" in ps]
     stu_approval_col_leaks = [
@@ -979,11 +1091,19 @@ def run_test_3_rbac_verification(cfg: Dict[str, Any]) -> Dict[str, Any]:
     )
     static_checks["role_student_no_approval_col_update"] = len(stu_approval_col_leaks) == 0
     static_checks["role_student_leave_update_only_report_back"] = (
-        stu["col_privs"].get("leave_request", {}).get("UPDATE", set()) == {"report_back_time"}
+        stu["col_privs"].get("leave_request", {}).get("UPDATE", set()) == {"report_back_time", "return_note"}
     )
-    static_checks["role_student_has_register_proc"] = "sp_register_activity_safe" in stu["exec_procs"]
+    static_checks["role_student_consult_update_only_feedback"] = (
+        stu["col_privs"].get("mentor_consultation", {}).get("UPDATE", set()) == {"student_rating", "student_feedback"}
+    )
+    static_checks["role_student_has_v12_safe_procs"] = {
+        "sp_register_activity_safe",
+        "sp_promote_waitlist_safe",
+        "sp_report_back_leave_safe",
+        "sp_cancel_consultation_safe",
+    }.issubset(stu["exec_procs"])
 
-    # 3. role_committee：继承 role_student + 可申报 fund_budget（列级 INSERT）+ 无 4 审批表审批列 UPDATE（SoD）
+    # 3. role_committee：继承 role_student + 可申报 fund_budget（列级 INSERT）+ 无 5 审批/导师表审定列 UPDATE（SoD）
     comm = parsed["role_committee"]
     comm_approval_col_leaks = [
         t for t, appr_cols in APPROVAL_TABLE_COLUMNS.items()
@@ -1001,9 +1121,12 @@ def run_test_3_rbac_verification(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "sp_confirm_fee_payment",
         "sp_student_engagement_ranking",
         "sp_auto_close_expired_activities",
+        "sp_promote_waitlist_safe",
+        "sp_report_back_leave_safe",
+        "sp_cancel_consultation_safe",
     }.issubset(comm["exec_procs"])
 
-    # 4. role_teacher：独占 4 审批表审批列 UPDATE + 全部 5 视图只读 + 核心账本/审计/学籍/审批单零 DELETE
+    # 4. role_teacher：独占 5 审批/导师表核心审定列 UPDATE + 全部 5 视图只读 + 核心账本/审计/学籍/审批/候补/约谈表零 DELETE
     tea = parsed["role_teacher"]
     tea_approval_col_updates = {
         t: sorted(tea["col_privs"].get(t, {}).get("UPDATE", set())) for t in APPROVAL_TABLES
@@ -1011,8 +1134,8 @@ def run_test_3_rbac_verification(cfg: Dict[str, Any]) -> Dict[str, Any]:
     tea_forbidden_deletes = [
         t for t in TEACHER_ZERO_DELETE_TABLES if "DELETE" in tea["table_privs"].get(t, set())
     ]
-    static_checks["role_teacher_exclusive_4_approval_updates"] = all(
-        set(tea_approval_col_updates[t]) == APPROVAL_TABLE_COLUMNS[t] for t in APPROVAL_TABLES
+    static_checks["role_teacher_exclusive_5_approval_updates"] = all(
+        set(tea_approval_col_updates[t]) == TEACHER_EXPECTED_UPDATE_COLUMNS[t] for t in APPROVAL_TABLES
     )
     static_checks["role_teacher_has_all_5_views"] = {
         "v_activity_overview",
@@ -1055,29 +1178,46 @@ def run_test_3_rbac_verification(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
         if created_any:
             live_probe["executed"] = True
-            # 正向可用校验
-            for tag, (uname, _rname), probe_sql in (
-                ("stu_allow_safe_student_select", tmp_users["stu"], "SELECT student_id, student_no, real_name FROM student LIMIT 1"),
-                ("comm_allow_unread_view", tmp_users["comm"], "SELECT COUNT(*) AS cnt FROM v_notice_unread_tracker"),
-                ("tea_allow_mentor_view", tmp_users["tea"], "SELECT COUNT(*) AS cnt FROM v_mentor_mentee_overview"),
+            # 正向可用校验（含 v12.0 role_student 沙盒回滚调用 sp_promote_waitlist_safe 与 sp_report_back_leave_safe）
+            for tag, (uname, _rname), probe_sql, rollback_tx in (
+                ("stu_allow_safe_student_select", tmp_users["stu"], "SELECT student_id, student_no, real_name FROM student LIMIT 1", False),
+                ("stu_allow_call_sp_promote_waitlist_safe", tmp_users["stu"], "CALL sp_promote_waitlist_safe(5, @p_stu_id, @p_wl_id)", True),
+                ("stu_allow_call_sp_report_back_leave_safe", tmp_users["stu"], "CALL sp_report_back_leave_safe(4, 'STUDENT', 8, 'RBAC探针自助销假验证')", True),
+                ("comm_allow_unread_view", tmp_users["comm"], "SELECT COUNT(*) AS cnt FROM v_notice_unread_tracker", False),
+                ("tea_allow_mentor_view", tmp_users["tea"], "SELECT COUNT(*) AS cnt FROM v_mentor_mentee_overview", False),
             ):
-                c = open_conn(cfg, database=db_name, autocommit=True, user=uname, password=tmp_pwd)
+                c = open_conn(cfg, database=db_name, autocommit=not rollback_tx, user=uname, password=tmp_pwd)
                 try:
                     with c.cursor() as cur:
                         cur.execute(probe_sql)
-                        cur.fetchone()
+                        if cur.description is not None:
+                            cur.fetchall()
+                        while cur.nextset():
+                            if cur.description is not None:
+                                cur.fetchall()
+                    if rollback_tx:
+                        c.rollback()
                     live_probe["cases"][tag] = {"passed": True, "detail": "ALLOWED_AS_EXPECTED"}
                 except pymysql.MySQLError as exc:
                     live_probe["cases"][tag] = {"passed": False, "detail": str(exc)}
                     errors.append(f"正向 RBAC 连库探针失败 {tag}: {exc}")
                 finally:
+                    if rollback_tx:
+                        try:
+                            c.rollback()
+                        except Exception:
+                            pass
                     c.close()
 
-            # 负向越权拦截校验
+            # 负向越权拦截校验（含 v12.0 禁改 leave_request.approval_status / mentor_consultation.mentor_minutes / DELETE 核心表）
             negative_specs = (
                 ("stu_deny_password_hash", tmp_users["stu"][0], "SELECT password_hash FROM student LIMIT 1"),
                 ("stu_deny_award_vote_select", tmp_users["stu"][0], "SELECT * FROM award_vote LIMIT 1"),
                 ("stu_deny_audit_log_select", tmp_users["stu"][0], "SELECT * FROM sys_audit_change_log LIMIT 1"),
+                ("stu_deny_leave_approval_status_update", tmp_users["stu"][0], "UPDATE leave_request SET approval_status = 'APPROVED' WHERE leave_id = 7"),
+                ("stu_deny_consult_mentor_minutes_update", tmp_users["stu"][0], "UPDATE mentor_consultation SET mentor_minutes = '越权伪造导师指导纪要' WHERE consultation_id = 4"),
+                ("stu_deny_core_leave_delete", tmp_users["stu"][0], "DELETE FROM leave_request WHERE leave_id = -1"),
+                ("stu_deny_core_consult_delete", tmp_users["stu"][0], "DELETE FROM mentor_consultation WHERE consultation_id = -1"),
                 ("comm_deny_teacher_password_hash", tmp_users["comm"][0], "SELECT password_hash FROM teacher LIMIT 1"),
                 ("comm_deny_budget_self_approve", tmp_users["comm"][0], "UPDATE fund_budget SET approval_status = 'APPROVED' WHERE budget_id = 1"),
                 ("tea_deny_student_password_hash", tmp_users["tea"][0], "SELECT password_hash FROM student LIMIT 1"),
@@ -1144,7 +1284,8 @@ def print_human_report(report: Dict[str, Any]) -> None:
     print(
         f"  比对一致: {t1['table_count']} 张物理表 / 合计 {t1['total_rows']:,} 行 | "
         f"视图 {objs['views']} / 触发器 {objs['triggers']} / 存储过程 {objs['procedures']} / "
-        f"存储函数 {objs['functions']} / 定时事件 {objs['events']}"
+        f"存储函数 {objs['functions']} / 定时事件 {objs['events']} / "
+        f"复合索引 {objs['indexes']} / 全文索引 {objs['fulltext_indexes']} / CDC 审计链 {objs['cdc_rows']} 条"
     )
     for acc in t1["fund_accounts"]:
         print(

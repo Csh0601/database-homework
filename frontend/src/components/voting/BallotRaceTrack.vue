@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue'
-import { useCountUp } from '../../composables/useMotion'
+import { useCountUp, getCappedStaggerMs } from '../../composables/useMotion'
 import { clampNumber, formatMentorLabel, formatMilestoneCount, formatPercent } from '../../utils/format'
 
 const props = defineProps({
@@ -137,7 +137,11 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
         type="button"
         class="race-row"
         :class="[`is-${row.tier}`, { 'is-boundary': row.isQuotaBoundary, 'is-leader': row.isLeader }]"
-        :style="{ '--i': idx }"
+        :style="{
+          '--row-delay': `${getCappedStaggerMs(idx, 36, 260)}ms`,
+          '--bar-delay': `${60 + getCappedStaggerMs(idx, 46, 320)}ms`,
+          '--val-delay': `${180 + getCappedStaggerMs(idx, 46, 320)}ms`,
+        }"
         :aria-label="`第 ${row.rankText} 名 ${row.displayName}，${row.vote_count} 票，占比 ${row.shareLabel}，${row.mentorLabel}，${row.milestoneLabel}，${row.deltaLabel}，点击定位候选人卡片`"
         @click="emit('select-candidate', row.candidate_id)"
       >
@@ -184,13 +188,13 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 
 <style scoped>
 .race-panel {
-  --race-cols: 268px minmax(0, 1fr) 216px;
+  --race-cols: 276px minmax(0, 1fr) 224px;
   --race-gap: 16px;
   --race-pad-x: 20px;
   background-color: var(--surface-card);
   border: 1px solid var(--border-strong);
   border-top: 2px solid var(--tech-blue);
-  box-shadow: var(--shadow-xs);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
   min-width: 0;
 }
 
@@ -207,7 +211,7 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 }
 
 .race-telemetry-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.race-quota-chip { padding: 2px 8px; background-color: var(--tech-blue); color: var(--stage-ink); font-size: 11px; font-weight: 700; letter-spacing: 0.02em; }
+.race-quota-chip { padding: 2px 8px; background-color: var(--tech-blue); color: var(--stage-ink); font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em; }
 .race-stat strong { font-weight: 700; color: var(--ink-primary); }
 .race-stat.is-accent, .race-stat strong.is-accent { color: var(--accent); }
 .race-stat.is-brass, .race-stat strong.is-brass { color: var(--brass); }
@@ -220,18 +224,18 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   align-items: end;
   padding: 10px var(--race-pad-x) 6px;
   border-bottom: 1px solid var(--border-default);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
 }
 
 .race-col-head.is-right { text-align: right; }
-.race-ruler-lane { position: relative; height: 32px; border-bottom: 1px solid var(--border-default); }
-.race-ruler-tick { position: absolute; bottom: 1px; font-size: 10px; line-height: 1.2; color: var(--ink-muted); z-index: 1; }
+.race-ruler-lane { position: relative; height: 36px; border-bottom: 1px solid var(--border-default); }
+.race-ruler-tick { position: absolute; bottom: 1px; font-size: 11.5px; line-height: 1.2; color: var(--ink-muted); z-index: 1; }
 .race-ruler-tick.is-start { left: 0; }
 .race-ruler-tick.is-end { right: 0; }
 .race-cutoff-cursor { position: absolute; top: 0; bottom: -7px; z-index: 3; pointer-events: none; }
-.race-cutoff-cursor::after { content: ''; position: absolute; left: 0; top: 17px; bottom: 0; width: 0; border-left: 1.5px solid var(--brass); transform: translateX(-0.75px); }
-.race-cutoff-tag { position: relative; z-index: 1; display: inline-block; padding: 2px 7px; background-color: var(--brass); color: var(--ink-on-brand); font-size: 10.5px; font-weight: 600; line-height: 1.25; white-space: nowrap; }
+.race-cutoff-cursor::after { content: ''; position: absolute; left: 0; top: 20px; bottom: 0; width: 0; border-left: 1.5px solid var(--brass); transform: translateX(-0.75px); }
+.race-cutoff-tag { position: relative; z-index: 1; display: inline-block; padding: 2px 7px; background-color: var(--brass); color: var(--ink-on-brand); font-size: 11.5px; font-weight: 600; line-height: 1.25; white-space: nowrap; }
 .race-cutoff-cursor.is-center .race-cutoff-tag { transform: translateX(-50%); }
 .race-cutoff-cursor.is-left .race-cutoff-tag { transform: translateX(0); }
 .race-cutoff-cursor.is-right .race-cutoff-tag { transform: translateX(-100%); }
@@ -240,6 +244,17 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 .race-guide-overlay { position: absolute; inset: 0; display: grid; grid-template-columns: var(--race-cols); column-gap: var(--race-gap); padding: 0 var(--race-pad-x); pointer-events: none; z-index: 2; }
 .race-guide-lane { position: relative; height: 100%; }
 .race-cutoff-line { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1.5px dashed rgba(138, 106, 47, 0.72); transform: translateX(-0.75px); }
+
+@keyframes raceRowReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
 
 .race-row {
   position: relative;
@@ -253,9 +268,49 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   cursor: pointer;
   border-bottom: 1px solid var(--border-subtle);
   background-color: transparent;
+  --row-edge-color: rgba(122, 12, 53, 0.34);
+  --row-rail-color: var(--accent);
+  animation: raceRowReveal 280ms var(--ease-out-expo) var(--row-delay, 0ms) both;
   transition:
+    transform 190ms var(--ease-out-expo),
     background-color 160ms var(--ease-editorial),
-    box-shadow 160ms var(--ease-editorial);
+    box-shadow 200ms var(--ease-out-expo);
+}
+
+.race-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--row-rail-color) 0%, rgba(255, 255, 255, 0) 86%);
+  opacity: 0;
+  transform: scaleX(0.28);
+  transform-origin: left center;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease-editorial), transform 240ms var(--ease-out-expo);
+}
+
+.race-row.is-rank-1 {
+  --row-edge-color: rgba(122, 12, 53, 0.38);
+  --row-rail-color: var(--accent);
+}
+.race-row.is-rank-2 {
+  --row-edge-color: rgba(24, 47, 83, 0.32);
+  --row-rail-color: var(--tech-blue);
+}
+.race-row.is-rank-3 {
+  --row-edge-color: rgba(138, 106, 47, 0.42);
+  --row-rail-color: var(--brass);
+}
+.race-row.is-quota {
+  --row-edge-color: rgba(31, 106, 88, 0.34);
+  --row-rail-color: var(--jade);
+}
+.race-row.is-chase {
+  --row-edge-color: rgba(138, 106, 47, 0.32);
+  --row-rail-color: var(--brass);
 }
 
 .race-row.is-leader {
@@ -264,12 +319,27 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 
 .race-row:last-child { border-bottom: none; }
 .race-row.is-boundary { border-bottom: 1.5px dashed rgba(138, 106, 47, 0.52); }
-.race-row:hover, .race-row:focus-visible { background: var(--bg-subtle); }
+.race-row:hover, .race-row:focus-visible {
+  z-index: 3;
+  background: var(--surface-hover);
+  transform: translate3d(0, -1px, 0);
+  box-shadow:
+    inset 0 0 0 1px var(--row-edge-color),
+    0 6px 14px -6px rgba(18, 33, 56, 0.12);
+}
+.race-row:hover::before, .race-row:focus-visible::before {
+  opacity: 1;
+  transform: scaleX(1);
+}
+.race-row:active {
+  background: var(--bg-subtle);
+  transform: translate3d(0, 0, 0);
+}
 .race-row.is-rank-1:hover, .race-row.is-rank-1:focus-visible { background: linear-gradient(90deg, rgba(138, 106, 47, 0.09) 0%, var(--accent-soft) 52%, rgba(246, 239, 242, 0.72) 100%); }
 .race-row.is-rank-2:hover, .race-row.is-rank-2:focus-visible { background: var(--tech-blue-soft); }
 .race-row.is-rank-3:hover, .race-row.is-rank-3:focus-visible { background: var(--brass-soft); }
 .race-row.is-quota:hover, .race-row.is-quota:focus-visible { background: var(--jade-soft); }
-.race-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.race-row:focus-visible { outline: 2px solid var(--row-rail-color); outline-offset: -2px; }
 
 .race-id { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .race-rank {
@@ -289,9 +359,9 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 }
 .race-rank.is-rank-1 {
   color: var(--accent);
-  background: linear-gradient(180deg, #FDFBF5 0%, var(--brass-soft) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--brass-soft) 100%);
   border: 1px solid rgba(138, 106, 47, 0.36);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  box-shadow: var(--shadow-inset-top);
 }
 .race-rank.is-rank-2 { color: var(--tech-blue); }
 .race-rank.is-rank-3 { color: var(--brass); }
@@ -311,12 +381,12 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   white-space: nowrap;
   padding: 0 5px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 700;
-  line-height: 1.55;
+  line-height: 1.45;
   letter-spacing: 0.02em;
   color: var(--brass);
-  background: linear-gradient(180deg, #FDFBF5 0%, var(--brass-soft) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--brass-soft) 100%);
   border: 1px solid rgba(138, 106, 47, 0.36);
   transition:
     background-color 160ms var(--ease-editorial),
@@ -331,8 +401,8 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   color: var(--ink-on-brand);
 }
 
-.race-voted-stamp { flex-shrink: 0; white-space: nowrap; padding: 0 5px; font-size: 10px; font-weight: 600; line-height: 1.55; color: var(--jade); background-color: var(--jade-soft); border: 1px solid var(--jade-border); }
-.race-mentor { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; font-size: 11px; color: var(--ink-muted); line-height: 1.35; }
+.race-voted-stamp { flex-shrink: 0; white-space: nowrap; padding: 0 5px; font-size: 11.5px; font-weight: 600; line-height: 1.45; color: var(--jade); background-color: var(--jade-soft); border: 1px solid var(--jade-border); }
+.race-mentor { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; font-size: 11.5px; color: var(--ink-muted); line-height: 1.35; }
 .race-mentor-text { min-width: 0; max-width: 100%; }
 .race-meta-sep { color: var(--ink-muted); flex-shrink: 0; }
 .race-milestone { color: var(--tech-blue); font-weight: 600; white-space: nowrap; flex-shrink: 0; }
@@ -342,7 +412,7 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   position: relative;
   display: block;
   width: 100%;
-  height: 22px;
+  height: 24px;
   background-color: var(--bg-subtle);
   box-shadow: inset 0 0 0 1px var(--tech-blue-border);
   overflow: hidden;
@@ -361,7 +431,7 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   justify-content: flex-end;
   height: 100%;
   min-width: 0;
-  transition: width 460ms var(--ease-out-expo);
+  transition: width 460ms var(--ease-editorial);
 }
 
 @keyframes raceBarLaunch {
@@ -382,34 +452,13 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   }
 }
 
-@keyframes leaderBrassGlint {
-  0%,
-  62% {
-    transform: translateX(-135%) skewX(-18deg);
-    opacity: 0;
-  }
-  70% {
-    opacity: 1;
-  }
-  96% {
-    transform: translateX(260%) skewX(-18deg);
-    opacity: 0.9;
-  }
-  100% {
-    transform: translateX(260%) skewX(-18deg);
-    opacity: 0;
-  }
-}
-
 .race-bar-surface {
   position: absolute;
   inset: 0;
-  border-radius: 0 3px 3px 0;
+  border-radius: 0 2px 2px 0;
   transform-origin: left center;
   overflow: hidden;
-  will-change: transform;
-  animation: raceBarLaunch 680ms var(--ease-editorial) both;
-  animation-delay: calc(60ms + min(var(--i, 0), 10) * 55ms);
+  animation: raceBarLaunch 560ms var(--ease-out-expo) var(--bar-delay, 60ms) both;
   transition:
     filter 180ms var(--ease-editorial),
     box-shadow 180ms var(--ease-editorial);
@@ -417,26 +466,7 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 
 .race-bar-surface.is-rank-1 {
   background: linear-gradient(90deg, #5C0827 0%, var(--accent) 56%, #9B284E 100%);
-  box-shadow: inset 0 1px 0 rgba(207, 175, 112, 0.44);
-}
-
-.race-bar-surface.is-rank-1::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 34%;
-  pointer-events: none;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    rgba(207, 175, 112, 0.24) 44%,
-    rgba(255, 248, 232, 0.36) 50%,
-    rgba(207, 175, 112, 0.2) 56%,
-    transparent 100%
-  );
-  animation: leaderBrassGlint 5.2s var(--ease-editorial) 820ms infinite;
+  box-shadow: inset 0 1px 0 rgba(207, 175, 112, 0.48);
 }
 
 .race-bar-surface.is-rank-2 {
@@ -464,21 +494,20 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 .race-row:focus-visible .race-bar-surface.is-rank-1 {
   box-shadow:
     inset 0 1px 0 rgba(207, 175, 112, 0.62),
-    0 2px 8px -2px rgba(122, 12, 53, 0.28);
+    0 2px 8px -2px rgba(122, 12, 53, 0.24);
 }
 
 .race-bar-val {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
   z-index: 3;
-  animation: raceValFade 320ms var(--ease-editorial) both;
-  animation-delay: calc(220ms + min(var(--i, 0), 10) * 55ms);
+  animation: raceValFade 280ms var(--ease-out-expo) var(--val-delay, 180ms) both;
   transition:
     color 160ms var(--ease-editorial),
     background-color 160ms var(--ease-editorial),
-    transform 180ms var(--ease-out-expo);
+    transform 180ms var(--ease-editorial);
 }
 
 .race-bar-val.is-inside {
@@ -495,21 +524,21 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   top: 50%;
   transform: translateY(-50%);
   transform-origin: left center;
-  padding: 0 4px;
+  padding: 0 5px;
   color: var(--ink-primary);
-  background-color: rgba(239, 241, 244, 0.94);
+  background-color: var(--bg-subtle);
 }
 
 .race-row:hover .race-bar-val.is-inside,
 .race-row:focus-visible .race-bar-val.is-inside {
-  transform: scale(1.05);
+  transform: scale(1.04);
 }
 
 .race-row:hover .race-bar-val.is-outside,
 .race-row:focus-visible .race-bar-val.is-outside {
   color: var(--accent);
-  background-color: rgba(255, 255, 255, 0.96);
-  transform: translateY(-50%) scale(1.05);
+  background-color: var(--surface-card);
+  transform: translateY(-50%) scale(1.04);
 }
 
 .race-row.is-rank-2:hover .race-bar-val.is-outside,
@@ -542,7 +571,7 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   flex-shrink: 0;
   padding: 2px 6px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.35;
   white-space: nowrap;
@@ -604,7 +633,7 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
   flex-shrink: 0;
   padding: 2px 8px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.35;
   white-space: nowrap;
@@ -638,33 +667,34 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
 .race-row:hover .race-delta-badge.is-muted, .race-row:focus-visible .race-delta-badge.is-muted { color: var(--ink-primary); background-color: var(--bg-subtle); border-color: var(--border-strong); }
 
 @media (max-width: 900px) {
-  .race-panel { --race-cols: 204px minmax(0, 1fr) 172px; --race-gap: 12px; --race-pad-x: 16px; }
+  .race-panel { --race-cols: 212px minmax(0, 1fr) 182px; --race-gap: 12px; --race-pad-x: 16px; }
 }
 @media (max-width: 640px) {
-  .race-panel { --race-cols: 120px minmax(0, 1fr) 92px; --race-gap: 8px; --race-pad-x: 10px; }
-  .race-telemetry { padding: 8px 10px; font-size: 11px; }
-  .race-col-head { font-size: 10px; }
-  .race-row { padding: 8px 10px; }
+  .race-panel { --race-cols: 136px minmax(0, 1fr) 108px; --race-gap: 8px; --race-pad-x: 10px; }
+  .race-telemetry { padding: 8px 10px; font-size: 11.5px; }
+  .race-col-head { font-size: 11.5px; }
+  .race-row { padding: 9px 10px; }
   .race-id { gap: 5px; }
-  .race-rank { font-size: 12px; width: 18px; height: 18px; }
-  .race-name { font-size: 12px; }
-  .race-leader-chip { padding: 0 3px; font-size: 9.5px; }
-  .race-mentor { font-size: 10px; }
+  .race-rank { font-size: 12px; width: 20px; height: 20px; }
+  .race-name { font-size: 12.5px; }
+  .race-leader-chip { padding: 0 4px; font-size: 11.5px; }
+  .race-mentor { font-size: 11.5px; }
   .race-meta-sep { display: none; }
-  .race-voted-stamp { padding: 0 3px; font-size: 9.5px; }
-  .race-bar-track { height: 18px; }
+  .race-voted-stamp { padding: 0 4px; font-size: 11.5px; }
+  .race-bar-track { height: 20px; }
   .race-bar-fill { justify-content: flex-start; }
-  .race-bar-val { font-size: 10px; }
+  .race-bar-val { font-size: 11.5px; }
   .race-bar-val.is-inside { padding: 0 4px 0 5px; margin-right: 0; transform-origin: left center; }
   .race-delta { flex-direction: column; align-items: flex-end; gap: 3px; }
-  .race-share-pill { padding: 1px 4px; font-size: 9.5px; }
-  .race-delta-badge { padding: 1px 5px; font-size: 10px; }
+  .race-share-pill { padding: 1px 5px; font-size: 11.5px; }
+  .race-delta-badge { padding: 1px 6px; font-size: 11.5px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .race-bar-fill,
   .race-bar-surface,
   .race-bar-track,
   .race-row,
+  .race-row::before,
   .race-rank,
   .race-bar-val,
   .race-share-pill,
@@ -674,6 +704,7 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
     transition-duration: 0.01ms !important;
   }
 
+  .race-row,
   .race-bar-surface,
   .race-bar-val {
     animation: none !important;
@@ -681,11 +712,9 @@ const trackRows = computed(() => ranked.value.map((c, idx) => {
     transform: none !important;
   }
 
-  .race-bar-surface.is-rank-1::after {
-    animation: none !important;
-    display: none;
-  }
-
+  .race-row:hover,
+  .race-row:focus-visible,
+  .race-row:active,
   .race-row:hover .race-bar-val.is-inside,
   .race-row:focus-visible .race-bar-val.is-inside,
   .race-row:hover .race-share-pill,

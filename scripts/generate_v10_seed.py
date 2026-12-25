@@ -23,6 +23,7 @@ import mod1_org_roster  # noqa: E402
 import mod2_finance_ledger  # noqa: E402
 import mod3_activities_leaves  # noqa: E402
 import mod4_governance_polls  # noqa: E402
+import mod5_waitlist_consultation  # noqa: E402
 
 RNG = random.Random(20261219)
 RNG_V11 = random.Random(20261220)
@@ -1788,6 +1789,121 @@ def build_activities_and_leaves(students_by_id: Dict[int, Dict[str, Any]]) -> Di
         if lv.get("literal_proof") is None and lv.get("proof_prefix"):
             lv["literal_proof"] = f"{lv['proof_prefix']}_{rname}_{stu['student_no']}.{lv['proof_ext']}"
 
+    # --- v12.0 Leave Return-Channel Backfill & Realistic Overdue Un-Reported-Back Samples ---
+    # Keep 3 overdue APPROVED leaves (end_time < 2026-12-20) per grade (never touching anchors #4/#6/#7/#12/#20),
+    # converting older historical APPROVED leaves (leave_id >= 25) to REPORTED_BACK with valid return metadata.
+    self_return_notes: Tuple[str, ...] = (
+        "已安全返抵沧海校区宿舍，完成线上定位销假",
+        "已完成校外行程并顺利返校归寝，提交自主线上销假",
+        "按期返抵深圳大学沧海社区宿舍，核对课程与实验日程后线上销假",
+        "已平安返校报到并向寝室长确认归寝，完成自助销假登记",
+    )
+    teacher_confirm_notes: Tuple[str, ...] = (
+        "已当面/电话核验返校归寝，准予销假归档",
+        "已在致真楼当面确认学生安全返校并复核状态，准予销假归档",
+        "经辅导员电话核验返校归寝无误，代办确认销假归档",
+        "已与学业导师核实返校进组情况，确认归寝并完成销假",
+    )
+
+    overdue_cutoff = _dt("2026-12-20 00:00:00")
+    demo_stus_set = {CLASS_META[c]["demo_stu"] for c in (1, 2, 3)}
+    # Identify already-preserved overdue APPROVED leaves in 1..24 (C1: #3,#5; C2: #11; C3: #19)
+    kept_overdue_by_class: Dict[int, List[int]] = {1: [], 2: [], 3: []}
+    for lv in leaves[:24]:
+        if lv["target_status"] == "APPROVED" and _dt(lv["end_time"]) < overdue_cutoff:
+            cid_lv = int(students_by_id[lv["student_id"]]["class_id"])
+            kept_overdue_by_class[cid_lv].append(int(lv["leave_id"]))
+
+    # Select latest historical APPROVED leaves from leave_id >= 25 so each grade has exact 3 overdue APPROVED leaves
+    for cid_lv in (1, 2, 3):
+        need_more = max(0, 3 - len(kept_overdue_by_class[cid_lv]))
+        cands = [
+            lv for lv in leaves[24:]
+            if int(students_by_id[lv["student_id"]]["class_id"]) == cid_lv
+            and lv["target_status"] == "APPROVED"
+            and _dt(lv["end_time"]) < overdue_cutoff
+            and lv["student_id"] not in demo_stus_set
+        ]
+        # Prefer latest end_time (most recent realistic overdue un-reported-back leaves)
+        cands.sort(key=lambda x: (_dt(x["end_time"]), int(x["leave_id"])), reverse=True)
+        chosen_keep = cands[:need_more]
+        for lv in chosen_keep:
+            kept_overdue_by_class[cid_lv].append(int(lv["leave_id"]))
+
+    kept_overdue_ids = set(
+        kept_overdue_by_class[1] + kept_overdue_by_class[2] + kept_overdue_by_class[3]
+    )
+
+    # Add 1 non-activity-linked recent overdue APPROVED leave for student_id=110 (2025级 mentee of T2024007 程砚秋)
+    # so both counselor 陆承安 and mentor 程砚秋 immediately see an overdue un-reported-back alert!
+    stu110 = students_by_id[110]
+    rname110 = stu110["real_name"]
+    surname110 = rname110[:2] if rname110[:2] in ("欧阳", "司马", "上官", "诸葛", "皇甫", "尉迟") else rname110[:1]
+    leaves.append({
+        "leave_id": next_lid,
+        "student_id": 110,
+        "activity_id": None,
+        "leave_no": f"LV20261215{next_lid:03d}",
+        "leave_type": "COMPETITION",
+        "start_time": "2026-12-15 14:00:00",
+        "end_time": "2026-12-16 18:00:00",
+        "destination": "深圳市南山区西丽大学城国际会议中心视觉感知分会场",
+        "literal_contact": f"{surname110}母 13859127740",
+        "reason": "随学业导师课题组赴西丽大学城协助步态视觉演示样机联调与学术Poster交流，申请一天半科研公假。",
+        "literal_proof": f"课题组校外科研联调备案单_{rname110}_{stu110['student_no']}.pdf",
+        "target_status": "APPROVED",
+        "reviewer_teacher_id": 1,
+        "review_comment": "已与学业导师核实跨校区联调安排，准予公假，返校归寝后请及时在系统提交销假。",
+        "reviewed_at": "2026-12-15 10:30:00",
+        "report_back_time": None,
+        "created_at": "2026-12-14 20:15:00",
+    })
+    kept_overdue_ids.add(next_lid)
+    next_lid += 1
+
+    # Convert all other historical APPROVED leaves (leave_id >= 25) to REPORTED_BACK
+    for lv in leaves[24:]:
+        if lv["target_status"] == "APPROVED" and _dt(lv["end_time"]) < overdue_cutoff:
+            if int(lv["leave_id"]) not in kept_overdue_ids:
+                lv["target_status"] = "REPORTED_BACK"
+                end_dt = _dt(lv["end_time"])
+                rev_dt = _dt(lv["reviewed_at"])
+                rb_dt = max(end_dt + timedelta(hours=2), rev_dt + timedelta(hours=3))
+                if rb_dt > _dt("2026-12-19 20:00:00"):
+                    rb_dt = _dt("2026-12-19 19:30:00")
+                if rb_dt <= rev_dt:
+                    rb_dt = rev_dt + timedelta(minutes=30)
+                lv["report_back_time"] = _fmt(rb_dt)
+
+    # Backfill return_confirm_by / return_channel / return_note across all 186 leaves
+    for lv in leaves:
+        lid = int(lv["leave_id"])
+        stu = students_by_id[lv["student_id"]]
+        cid_lv = int(stu["class_id"])
+        if lv["target_status"] == "REPORTED_BACK":
+            # Ensure report_back_time strictly follows reviewed_at
+            rev_dt = _dt(lv["reviewed_at"])
+            rb_dt = _dt(lv["report_back_time"])
+            if rb_dt <= rev_dt:
+                rb_dt = rev_dt + timedelta(hours=2)
+                lv["report_back_time"] = _fmt(rb_dt)
+            if lv.get("return_channel") is None:
+                # Deterministic ~65% STUDENT_SELF, ~35% TEACHER_CONFIRM
+                if (lid * 7) % 20 < 13:
+                    lv["return_channel"] = "STUDENT_SELF"
+                    lv["return_confirm_by"] = None
+                    lv["return_note"] = self_return_notes[lid % len(self_return_notes)]
+                else:
+                    lv["return_channel"] = "TEACHER_CONFIRM"
+                    mentor_tid = stu.get("mentor_teacher_id")
+                    lv["return_confirm_by"] = 1 if (lid % 2 == 0 or mentor_tid is None) else int(mentor_tid)
+                    lv["return_note"] = teacher_confirm_notes[lid % len(teacher_confirm_notes)]
+        else:
+            lv["report_back_time"] = None
+            lv["return_confirm_by"] = None
+            lv["return_channel"] = None
+            lv["return_note"] = None
+
     return {
         "activities": activities,
         "reg_plan": reg_plan,
@@ -2681,7 +2797,7 @@ def generate_v10_sql() -> Tuple[str, Dict[str, int]]:
     lines.append("")
 
     # --- Section 3: Activities, Leaves, Registrations, Check-ins & Summaries ---
-    lines.append("-- [3/5] Activities(135), Leaves(186), Registrations, Sessions(96), Check-ins & Summaries(90)")
+    lines.append("-- [3/6] Activities(135), Leaves(187), Registrations, Sessions(96), Check-ins & Summaries(90)")
     lines.extend(_batch_inserts(
         "INSERT INTO activity (activity_id, class_id, category_id, publisher_id, budget_id, title, subtitle, location, start_time, end_time, reg_deadline, max_participants, current_participants, reward_points, is_mandatory, activity_status, cover_tag, description, created_at) VALUES",
         [
@@ -2691,9 +2807,9 @@ def generate_v10_sql() -> Tuple[str, Dict[str, int]]:
         50,
     ))
     lines.extend(_batch_inserts(
-        "INSERT INTO leave_request (leave_id, student_id, activity_id, reviewer_teacher_id, leave_no, leave_type, start_time, end_time, destination, emergency_contact, reason, proof_file_name, approval_status, review_comment, reviewed_at, report_back_time, created_at) VALUES",
+        "INSERT INTO leave_request (leave_id, student_id, activity_id, reviewer_teacher_id, leave_no, leave_type, start_time, end_time, destination, emergency_contact, reason, proof_file_name, approval_status, review_comment, reviewed_at, report_back_time, return_confirm_by, return_channel, return_note, created_at) VALUES",
         [
-            f"({lv['leave_id']},{lv['student_id']},{_q(lv['activity_id'])},NULL,{_q(lv['leave_no'])},{_q(lv['leave_type'])},{_q(lv['start_time'])},{_q(lv['end_time'])},{_q(lv['destination'])},{_q(lv['literal_contact'])},{_q(lv['reason'])},{_q(lv['literal_proof'])},'PENDING',NULL,NULL,NULL,{_q(lv['created_at'])})"
+            f"({lv['leave_id']},{lv['student_id']},{_q(lv['activity_id'])},NULL,{_q(lv['leave_no'])},{_q(lv['leave_type'])},{_q(lv['start_time'])},{_q(lv['end_time'])},{_q(lv['destination'])},{_q(lv['literal_contact'])},{_q(lv['reason'])},{_q(lv['literal_proof'])},'PENDING',NULL,NULL,NULL,NULL,NULL,NULL,{_q(lv['created_at'])})"
             for lv in act_data["leaves"]
         ],
         50,
@@ -2714,7 +2830,7 @@ def generate_v10_sql() -> Tuple[str, Dict[str, int]]:
                 rb_ts = lv["report_back_time"]
                 leave_cdc_events.append((
                     rb_ts, lid * 10 + 2,
-                    f"SET @sim_biz_time={_q(rb_ts)}; UPDATE leave_request SET approval_status='REPORTED_BACK', report_back_time={_q(rb_ts)} WHERE leave_id={lid};"
+                    f"SET @sim_biz_time={_q(rb_ts)}; UPDATE leave_request SET approval_status='REPORTED_BACK', report_back_time={_q(rb_ts)}, return_confirm_by={_q(lv['return_confirm_by'])}, return_channel={_q(lv['return_channel'])}, return_note={_q(lv['return_note'])} WHERE leave_id={lid};"
                 ))
         elif tstat == "REJECTED":
             leave_cdc_events.append((
@@ -2898,14 +3014,29 @@ def generate_v10_sql() -> Tuple[str, Dict[str, int]]:
     ))
     lines.append("SET @sim_biz_time = NULL;")
     lines.append("")
-    lines.append("-- Refresh InnoDB persistent optimizer statistics across all 24 base tables")
+
+    # --- Section 6: Activity Waitlist & Mentor Consultation (v12.0 Mod 5) ---
+    waitlist_rows = mod5_waitlist_consultation.build_waitlist_data(
+        roster, act_data["activities"], act_data["reg_plan"]
+    )
+    consult_rows = mod5_waitlist_consultation.build_consultation_data(roster)
+    mod5_waitlist_consultation.validate_mod5_invariants(
+        waitlist_rows, consult_rows, roster, act_data["activities"], act_data["reg_plan"]
+    )
+    mod5_lines, cdc_consult = mod5_waitlist_consultation.emit_waitlist_and_consultation_sql(
+        waitlist_rows, consult_rows
+    )
+    lines.extend(mod5_lines)
+
+    lines.append("-- Refresh InnoDB persistent optimizer statistics across all 26 base tables")
     lines.append("ANALYZE TABLE")
     lines.append("    class_info, teacher, student, committee_member, activity_category,")
     lines.append("    class_fund_account, fund_budget, fee_collection_batch, fee_payment,")
     lines.append("    expense_claim, fund_transaction, activity, activity_registration,")
     lines.append("    checkin_session, checkin_record, activity_summary, notice, notice_read,")
     lines.append("    leave_request, award_poll, award_candidate, award_vote,")
-    lines.append("    class_announcement, sys_audit_change_log;")
+    lines.append("    class_announcement, activity_waitlist, mentor_consultation,")
+    lines.append("    sys_audit_change_log;")
     lines.append("")
 
     full_sql = "\n".join(lines)
@@ -2950,6 +3081,8 @@ def generate_v10_sql() -> Tuple[str, Dict[str, int]]:
         assert len(sm["highlights"]) <= 255, f"summary highlights too long: {sm['summary_id']}"
         assert len(sm["attachment_name"] or "") <= 150, f"summary attachment too long: {sm['summary_id']}"
     seen_leave_nos = set()
+    overdue_by_class: Dict[int, int] = {1: 0, 2: 0, 3: 0}
+    rb_channel_cnt: Dict[str, int] = {"STUDENT_SELF": 0, "TEACHER_CONFIRM": 0}
     for lv in act_data["leaves"]:
         assert lv["leave_no"] not in seen_leave_nos, f"duplicate leave_no: {lv['leave_no']}"
         seen_leave_nos.add(lv["leave_no"])
@@ -2961,6 +3094,28 @@ def generate_v10_sql() -> Tuple[str, Dict[str, int]]:
             assert act_lookup[lv["activity_id"]]["class_id"] == students_by_id[lv["student_id"]]["class_id"], (
                 f"cross-class leave activity link: leave #{lv['leave_id']}"
             )
+        if lv["target_status"] == "REPORTED_BACK":
+            assert lv["report_back_time"] is not None and lv["reviewed_at"] is not None
+            assert _dt(lv["reviewed_at"]) < _dt(lv["report_back_time"]), f"leave #{lv['leave_id']} rb<=rev"
+            assert lv["return_channel"] in ("STUDENT_SELF", "TEACHER_CONFIRM")
+            if lv["return_channel"] == "TEACHER_CONFIRM":
+                assert lv["return_confirm_by"] is not None and 1 <= int(lv["return_confirm_by"]) <= 58
+            else:
+                assert lv["return_confirm_by"] is None
+            assert lv["return_note"] is not None and len(lv["return_note"]) <= 200
+            rb_channel_cnt[lv["return_channel"]] += 1
+        else:
+            assert lv["return_confirm_by"] is None and lv["return_channel"] is None and lv["return_note"] is None
+            if lv["target_status"] == "APPROVED" and _dt(lv["end_time"]) < _dt("2026-12-20 00:00:00"):
+                overdue_by_class[int(students_by_id[lv["student_id"]]["class_id"])] += 1
+    for cid_chk in (1, 2, 3):
+        assert 2 <= overdue_by_class[cid_chk] <= 4, (
+            f"Class {cid_chk} overdue APPROVED leave count {overdue_by_class[cid_chk]} outside [2, 4]!"
+        )
+    lv_by_id = {int(lv["leave_id"]): lv for lv in act_data["leaves"]}
+    assert lv_by_id[4]["target_status"] == "APPROVED" and lv_by_id[4]["student_id"] == 8 and lv_by_id[4]["activity_id"] == 7
+    assert lv_by_id[6]["target_status"] == "PENDING"
+    assert lv_by_id[7]["target_status"] == "PENDING" and lv_by_id[7]["student_id"] == 7
     # 2. Verify notices & demo student unread mandatory invariant (exact 3 per demo student: local_idx 1, 5, 20)
     notice_by_id = {n["notice_id"]: n for n in gov["notices"]}
     read_pairs = set()
@@ -3092,10 +3247,12 @@ def generate_v10_sql() -> Tuple[str, Dict[str, int]]:
         "award_candidate": len(gov["candidates"]),
         "award_vote": len(gov["votes"]),
         "class_announcement": len(gov["announcements"]),
-        "sys_audit_change_log": cdc_budget + cdc_claim + cdc_leave + cdc_cand,
+        "activity_waitlist": len(waitlist_rows),
+        "mentor_consultation": len(consult_rows),
+        "sys_audit_change_log": cdc_budget + cdc_claim + cdc_leave + cdc_cand + cdc_consult,
     }
     grand_total = sum(counts.values())
-    assert 22500 <= grand_total <= 24500, f"Grand total {grand_total} outside target [22500, 24500]!"
+    assert 23000 <= grand_total <= 25000, f"Grand total {grand_total} outside target [23000, 25000]!"
     return full_sql, counts
 
 
@@ -3154,16 +3311,20 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    out_path = OUTPUT_SQL_PATH
+    if len(sys.argv) >= 3 and sys.argv[1] == "--output":
+        out_path = Path(sys.argv[2])
+
     sql_text, counts = generate_v10_sql()
-    OUTPUT_SQL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_SQL_PATH, "w", encoding="utf-8", newline="\n") as fh:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(sql_text)
 
     total_rows = sum(counts.values())
     line_cnt = sql_text.count("\n")
     size_kb = len(sql_text.encode("utf-8")) / 1024.0
-    print(f"[PASS] Generated {OUTPUT_SQL_PATH} ({line_cnt:,} lines, {size_kb:.1f} KB)")
-    print(f"[SUMMARY] Expected total rows across 24 tables: {total_rows:,}")
+    print(f"[PASS] Generated {out_path} ({line_cnt:,} lines, {size_kb:.1f} KB)")
+    print(f"[SUMMARY] Expected total rows across 26 tables: {total_rows:,}")
     for k, v in counts.items():
         print(f"  - {k:<24}: {v:>5}")
 

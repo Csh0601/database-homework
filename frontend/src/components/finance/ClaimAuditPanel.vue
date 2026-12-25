@@ -1,23 +1,42 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
-import { ArrowRight, Search, AlertTriangle, Loader2 } from 'lucide-vue-next'
+import { ArrowRight, Search, AlertTriangle, Loader2, Undo2, RotateCcw } from 'lucide-vue-next'
 import StatusBadge from '../ui/StatusBadge.vue'
 import EmptyState from '../ui/EmptyState.vue'
 import BaseModal from '../ui/BaseModal.vue'
-import { formatMoney, formatMoneyCompact, formatDate } from '../../utils/format'
+import { useTableSort } from '../../composables/useTableSort'
+import { usePageSearchShortcut } from '../../composables/usePageSearchShortcut'
+import { isElementVisible } from '../../composables/useFocusTrap'
+import { formatMoney, formatMoneyCompact, formatDate, formatDateTime } from '../../utils/format'
 
 const props = defineProps({
   claims: { type: Array, default: () => [] },
   isTeacher: { type: Boolean, default: false },
+  isCommittee: { type: Boolean, default: false },
+  myStudentId: { type: [Number, String], default: null },
   busyKey: { type: String, default: '' },
   filter: { type: String, default: 'ALL' },
 })
-const emit = defineEmits(['update:filter', 'approve-claim', 'reject-claim', 'select-claim'])
+const emit = defineEmits([
+  'update:filter',
+  'approve-claim',
+  'reject-claim',
+  'select-claim',
+  'withdraw-claim',
+  'resubmit-claim',
+])
 
 const keyword = ref('')
 const overBudgetOnly = ref(false)
 const localBusyKey = ref('')
 const overBudgetTarget = ref(null)
+const confirmWithdrawId = ref(null)
+const searchInputRef = ref(null)
+
+usePageSearchShortcut(searchInputRef, {
+  enabled: () =>
+    !overBudgetTarget.value && Boolean(searchInputRef.value && isElementVisible(searchInputRef.value)),
+})
 
 const FILTER_OPTIONS = [
   { key: 'ALL', label: '全部' },
@@ -28,6 +47,7 @@ const FILTER_OPTIONS = [
 
 const normStatus = (c) => String(c?.audit_status || 'PENDING').toUpperCase()
 const getClaimAmount = (c) => Number(c?.claim_amount ?? c?.amount ?? 0)
+const getClaimSubmitTime = (c) => c?.submitted_at || c?.created_at || c?.claim_time || c?.expense_date || ''
 
 function getBudgetRemaining(c) {
   const raw = c?.budget_remaining ?? c?.remaining_budget
@@ -58,8 +78,43 @@ function isClaimRejecting(c) {
   return Boolean(c?.claim_id && effectiveBusyKey.value === `clm_rej_${c.claim_id}`)
 }
 
+function isClaimWithdrawing(c) {
+  return Boolean(c?.claim_id && effectiveBusyKey.value === `clm_wd_${c.claim_id}`)
+}
+
 function isClaimRowBusy(c) {
-  return isClaimApproving(c) || isClaimRejecting(c)
+  return isClaimApproving(c) || isClaimRejecting(c) || isClaimWithdrawing(c)
+}
+
+function isMyOwnClaim(c) {
+  if (!props.isCommittee || props.isTeacher) return false
+  const sid = Number(props.myStudentId)
+  return Number.isFinite(sid) && sid > 0 && Number(c?.applicant_id) === sid
+}
+
+function requestWithdrawClaim(claim) {
+  if (!isMyOwnClaim(claim) || normStatus(claim) !== 'PENDING' || isClaimRowBusy(claim)) return
+  confirmWithdrawId.value = claim.claim_id
+}
+
+function cancelWithdrawClaim() {
+  confirmWithdrawId.value = null
+}
+
+function confirmWithdrawClaim(claim) {
+  if (!isMyOwnClaim(claim) || normStatus(claim) !== 'PENDING' || isClaimRowBusy(claim)) return
+  confirmWithdrawId.value = null
+  const key = `clm_wd_${claim.claim_id}`
+  localBusyKey.value = key
+  emit('withdraw-claim', claim)
+  nextTick(() => {
+    if (!props.busyKey) localBusyKey.value = ''
+  })
+}
+
+function handleResubmitClick(claim) {
+  if (!isMyOwnClaim(claim) || normStatus(claim) !== 'REJECTED') return
+  emit('resubmit-claim', claim)
 }
 
 watch(
@@ -119,9 +174,22 @@ watch(overBudgetCount, (cnt) => {
 watch(
   () => props.claims,
   (list) => {
+    if (confirmWithdrawId.value !== null) {
+      const stillPending = list.some(
+        (c) => Number(c.claim_id) === Number(confirmWithdrawId.value) && normStatus(c) === 'PENDING',
+      )
+      if (!stillPending) confirmWithdrawId.value = null
+    }
     if (!overBudgetTarget.value) return
     const latest = list.find((c) => Number(c.claim_id) === Number(overBudgetTarget.value.claim_id))
     if (!latest || !isOverBudgetPending(latest)) overBudgetTarget.value = null
+  },
+)
+
+watch(
+  () => props.filter,
+  () => {
+    confirmWithdrawId.value = null
   },
 )
 
@@ -139,6 +207,30 @@ const filteredClaims = computed(() => {
 const filteredTotalAmount = computed(() =>
   Math.round(filteredClaims.value.reduce((s, c) => s + Math.max(0, getClaimAmount(c)), 0) * 100) / 100,
 )
+
+const { sortKey, sortDir, sortedRows: sortedClaims, toggleSort, getAriaSort } = useTableSort(
+  filteredClaims,
+  {
+    defaultKey: '',
+    defaultDir: 'desc',
+    accessors: {
+      amount: (c) => getClaimAmount(c),
+      submitted_at: (c) => getClaimSubmitTime(c),
+    },
+  },
+)
+
+const hasActiveFilters = computed(
+  () => props.filter !== 'ALL' || overBudgetOnly.value || Boolean(keyword.value.trim()),
+)
+
+function clearFilters() {
+  keyword.value = ''
+  overBudgetOnly.value = false
+  if (props.filter !== 'ALL') {
+    emit('update:filter', 'ALL')
+  }
+}
 
 function toggleOverBudgetOnly() {
   overBudgetOnly.value = !overBudgetOnly.value
@@ -232,14 +324,17 @@ function onFilterKeydown(event, idx) {
           </button>
         </div>
 
-        <label class="search-wrap" aria-label="检索报销单据">
+        <label class="search-wrap claim-search-wrap" aria-label="检索报销单据">
           <Search class="search-icon" :size="14" aria-hidden="true" />
           <input
+            ref="searchInputRef"
             v-model="keyword"
             type="search"
-            class="ed-input search-input"
-            placeholder="搜索事项、经办人、单号或预算…"
+            class="ed-input search-input claim-search-input"
+            placeholder="搜事项、单号或经办人"
+            aria-keyshortcuts="/"
           />
+          <kbd v-if="!keyword" class="search-kbd" title="按 / 键快速聚焦搜索" aria-hidden="true">/</kbd>
         </label>
       </div>
 
@@ -276,10 +371,21 @@ function onFilterKeydown(event, idx) {
       variant="document"
       code="NO_CLAIMS"
       title="暂无符合条件的报销单"
-      description="当前筛选条件下没有报销审批记录"
+      :description="hasActiveFilters ? '当前筛选条件下没有报销审批记录，可一键清除筛选查看全部报销单。' : '当前班级暂未提交任何报销审批记录。'"
       compact
       bordered
-    />
+    >
+      <template v-if="hasActiveFilters" #action>
+        <button
+          type="button"
+          class="ed-btn ed-btn--outline ed-btn--sm"
+          @click="clearFilters"
+        >
+          <RotateCcw :size="13" aria-hidden="true" />
+          <span>清除筛选</span>
+        </button>
+      </template>
+    </EmptyState>
 
     <div v-else class="ed-table-wrap claim-table-wrap">
       <table class="ed-table claim-table">
@@ -303,27 +409,125 @@ function onFilterKeydown(event, idx) {
         </colgroup>
         <thead>
           <tr v-if="isTeacher">
-            <th class="col-title">报销事项 / 单号</th>
-            <th>经办人</th>
-            <th>所属预算与余量</th>
-            <th class="num-col">申请金额</th>
-            <th>状态</th>
-            <th class="num-col">操作</th>
-            <th class="col-arrow-head" aria-label="查看单据凭证" />
+            <th scope="col" class="col-title">报销事项 / 单号</th>
+            <th scope="col" :aria-sort="getAriaSort('submitted_at')">
+              <button
+                type="button"
+                class="ed-sort-th-btn"
+                :class="{ 'is-active': sortKey === 'submitted_at' }"
+                title="按提交时间排序"
+                aria-label="经办人与提交时间，点击按提交时间排序"
+                @click="toggleSort('submitted_at', 'desc')"
+              >
+                <span class="ed-sort-th-label">经办 / 时间</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'submitted_at' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'submitted_at' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col">所属预算与余量</th>
+            <th scope="col" class="num-col" :aria-sort="getAriaSort('amount')">
+              <button
+                type="button"
+                class="ed-sort-th-btn is-num"
+                :class="{ 'is-active': sortKey === 'amount' }"
+                title="按申请金额排序"
+                @click="toggleSort('amount', 'desc')"
+              >
+                <span class="ed-sort-th-label">申请金额</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'amount' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'amount' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col">状态</th>
+            <th scope="col" class="num-col">操作</th>
+            <th scope="col" class="col-arrow-head" aria-label="查看单据凭证" />
           </tr>
           <tr v-else>
-            <th class="col-title">报销事项 / 单号</th>
-            <th>经办人</th>
-            <th>挂靠预算</th>
-            <th>发票号与商户</th>
-            <th class="num-col">金额</th>
-            <th>审核状态与教师批注</th>
-            <th class="col-arrow-head" aria-label="查看单据凭证" />
+            <th scope="col" class="col-title">报销事项 / 单号</th>
+            <th scope="col" :aria-sort="getAriaSort('submitted_at')">
+              <button
+                type="button"
+                class="ed-sort-th-btn"
+                :class="{ 'is-active': sortKey === 'submitted_at' }"
+                title="按提交时间排序"
+                aria-label="经办人与提交时间，点击按提交时间排序"
+                @click="toggleSort('submitted_at', 'desc')"
+              >
+                <span class="ed-sort-th-label">经办 / 时间</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'submitted_at' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'submitted_at' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col">挂靠预算</th>
+            <th scope="col">发票号与商户</th>
+            <th scope="col" class="num-col" :aria-sort="getAriaSort('amount')">
+              <button
+                type="button"
+                class="ed-sort-th-btn is-num"
+                :class="{ 'is-active': sortKey === 'amount' }"
+                title="按报销金额排序"
+                @click="toggleSort('amount', 'desc')"
+              >
+                <span class="ed-sort-th-label">金额</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'amount' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'amount' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col">审核状态与教师批注</th>
+            <th scope="col" class="col-arrow-head" aria-label="查看单据凭证" />
           </tr>
         </thead>
         <tbody>
           <tr
-            v-for="claim in filteredClaims"
+            v-for="claim in sortedClaims"
             :key="claim.claim_id"
             class="claim-row"
             :class="{ 'is-over-budget': isOverBudgetPending(claim) }"
@@ -354,7 +558,12 @@ function onFilterKeydown(event, idx) {
                 <div class="claim-primary claim-person truncate" :title="claim.applicant_name || '本班学生'">
                   {{ claim.applicant_name || '本班学生' }}
                 </div>
-                <div class="claim-sub mono-meta whitespace-nowrap">{{ formatDate(claim.expense_date) }}</div>
+                <div
+                  class="claim-sub mono-meta whitespace-nowrap"
+                  :title="getClaimSubmitTime(claim) ? `提交时间 ${formatDateTime(getClaimSubmitTime(claim))}` : ''"
+                >
+                  {{ formatDate(getClaimSubmitTime(claim)) }}
+                </div>
               </td>
               <td class="col-cell-clip">
                 <div class="claim-primary truncate" :title="claim.budget_title || `预算 #${claim.budget_id}`">
@@ -433,6 +642,12 @@ function onFilterKeydown(event, idx) {
                 <div class="claim-primary claim-person truncate" :title="claim.applicant_name || '本班学生'">
                   {{ claim.applicant_name || '本班学生' }}
                 </div>
+                <div
+                  class="claim-sub mono-meta whitespace-nowrap"
+                  :title="getClaimSubmitTime(claim) ? `提交时间 ${formatDateTime(getClaimSubmitTime(claim))}` : ''"
+                >
+                  {{ formatDate(getClaimSubmitTime(claim)) }}
+                </div>
               </td>
               <td class="col-cell-clip">
                 <div class="claim-primary truncate" :title="claim.budget_title || `预算 #${claim.budget_id}`">
@@ -457,7 +672,54 @@ function onFilterKeydown(event, idx) {
               </td>
               <td class="col-cell-clip">
                 <div class="claim-status-opinion">
-                  <StatusBadge :tone="statusMeta(claim).tone" :label="statusMeta(claim).label" dot size="sm" />
+                  <div class="claim-status-head">
+                    <StatusBadge :tone="statusMeta(claim).tone" :label="statusMeta(claim).label" dot size="sm" />
+                    <div
+                      v-if="isMyOwnClaim(claim) && normStatus(claim) === 'PENDING'"
+                      class="claim-own-actions"
+                      @click.stop
+                    >
+                      <template v-if="confirmWithdrawId === claim.claim_id">
+                        <button
+                          type="button"
+                          class="ed-btn ed-btn--accent ed-btn--xs"
+                          :disabled="isClaimRowBusy(claim)"
+                          :aria-busy="isClaimWithdrawing(claim)"
+                          @click.stop="confirmWithdrawClaim(claim)"
+                        >
+                          <Loader2 v-if="isClaimWithdrawing(claim)" :size="11" class="btn-spin" aria-hidden="true" />
+                          <span>{{ isClaimWithdrawing(claim) ? '撤回中…' : '确认撤回' }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="ed-btn ed-btn--outline ed-btn--xs"
+                          :disabled="isClaimRowBusy(claim)"
+                          @click.stop="cancelWithdrawClaim"
+                        >
+                          取消
+                        </button>
+                      </template>
+                      <button
+                        v-else
+                        type="button"
+                        class="claim-own-btn is-withdraw"
+                        :disabled="isClaimRowBusy(claim)"
+                        @click.stop="requestWithdrawClaim(claim)"
+                      >
+                        <Undo2 :size="12" aria-hidden="true" />
+                        <span>撤回</span>
+                      </button>
+                    </div>
+                    <button
+                      v-else-if="isMyOwnClaim(claim) && normStatus(claim) === 'REJECTED'"
+                      type="button"
+                      class="claim-own-btn is-resubmit"
+                      @click.stop="handleResubmitClick(claim)"
+                    >
+                      <RotateCcw :size="12" aria-hidden="true" />
+                      <span>基于原单重提</span>
+                    </button>
+                  </div>
                   <div class="claim-sub claim-opinion-text truncate" :title="opinionDisplay(claim)">
                     {{ opinionDisplay(claim) }}
                   </div>
@@ -557,7 +819,7 @@ function onFilterKeydown(event, idx) {
 .claim-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
   min-width: 0;
   max-width: 100%;
 }
@@ -605,7 +867,7 @@ function onFilterKeydown(event, idx) {
   padding: 10px 14px;
   background-color: var(--accent-soft);
   border: 1px solid var(--accent-border);
-  border-left: 3px solid var(--accent);
+  border-top: 2px solid var(--accent);
   min-width: 0;
 }
 .over-banner-copy {
@@ -674,7 +936,7 @@ function onFilterKeydown(event, idx) {
   width: 118px;
 }
 .col-w-applicant-c {
-  width: 112px;
+  width: 128px;
 }
 .col-w-budget {
   width: 210px;
@@ -695,7 +957,7 @@ function onFilterKeydown(event, idx) {
   width: 164px;
 }
 .col-w-opinion {
-  width: 210px;
+  width: 238px;
 }
 .col-w-arrow {
   width: 34px;
@@ -710,6 +972,92 @@ function onFilterKeydown(event, idx) {
   z-index: 2;
   background-color: var(--bg-subtle);
   box-shadow: inset 0 -1px 0 var(--border-brand-navy);
+}
+.claim-search-input {
+  padding-right: 28px;
+}
+.search-kbd {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ink-muted);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  pointer-events: none;
+}
+.claim-search-wrap:focus-within .search-kbd {
+  opacity: 0;
+}
+.ed-sort-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+  line-height: 1.25;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 1px 2px;
+  margin: -1px -2px;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 150ms var(--ease-snap);
+}
+.ed-sort-th-btn.is-num {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+.ed-sort-th-label {
+  line-height: 1.25;
+}
+.ed-sort-th-icons {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ed-sort-svg {
+  display: block;
+}
+.ed-sort-arrow {
+  fill: var(--ink-faint);
+  opacity: 0.48;
+  transition: fill 150ms var(--ease-snap), opacity 150ms var(--ease-snap);
+}
+.ed-sort-th-btn:hover {
+  color: var(--tech-blue);
+}
+.ed-sort-th-btn:hover .ed-sort-arrow:not(.is-lit) {
+  fill: var(--tech-blue);
+  opacity: 0.72;
+}
+.ed-sort-th-btn.is-active {
+  color: var(--accent);
+}
+.ed-sort-th-btn.is-active .ed-sort-arrow {
+  fill: var(--ink-faint);
+  opacity: 0.28;
+}
+.ed-sort-th-btn.is-active .ed-sort-arrow.is-lit {
+  fill: var(--accent);
+  opacity: 1;
+}
+.ed-sort-th-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .col-title,
 .col-cell-clip,
@@ -762,9 +1110,60 @@ function onFilterKeydown(event, idx) {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
   max-width: 100%;
+}
+.claim-status-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.claim-own-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.claim-own-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--ink-secondary);
+  transition: background-color 140ms var(--ease-snap), border-color 140ms var(--ease-snap), color 140ms var(--ease-snap);
+}
+.claim-own-btn.is-withdraw:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+}
+.claim-own-btn.is-resubmit {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+}
+.claim-own-btn.is-resubmit:hover:not(:disabled) {
+  border-color: var(--accent);
+  background-color: var(--surface-card);
+}
+.claim-own-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.ed-btn--xs {
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 12px;
 }
 .claim-opinion-text {
   width: 100%;
@@ -843,7 +1242,7 @@ function onFilterKeydown(event, idx) {
   padding: 11px 12px;
   background-color: var(--accent-soft);
   border: 1px solid var(--accent-border);
-  border-left: 3px solid var(--accent);
+  border-top: 2px solid var(--accent);
   min-width: 0;
 }
 .over-modal-alert-copy {
@@ -931,7 +1330,7 @@ function onFilterKeydown(event, idx) {
     width: 108px;
   }
   .col-w-applicant-c {
-    width: 104px;
+    width: 120px;
   }
   .col-w-budget {
     width: 172px;
@@ -949,10 +1348,10 @@ function onFilterKeydown(event, idx) {
     width: 84px;
   }
   .col-w-actions {
-    width: 154px;
+    width: 168px;
   }
   .col-w-opinion {
-    width: 164px;
+    width: 196px;
   }
   .col-w-arrow {
     width: 30px;
@@ -982,9 +1381,9 @@ function onFilterKeydown(event, idx) {
     padding-right: 8px;
   }
 }
-@media (max-width: 767px) {
+@media (max-width: 1080px) {
   .claim-table {
-    min-width: 760px;
+    min-width: 920px;
   }
 }
 @media (max-width: 640px) {
@@ -1007,7 +1406,10 @@ function onFilterKeydown(event, idx) {
 }
 @media (prefers-reduced-motion: reduce) {
   .row-arrow,
-  .over-filter-btn {
+  .over-filter-btn,
+  .claim-own-btn,
+  .ed-sort-th-btn,
+  .ed-sort-arrow {
     transition: none;
   }
   .btn-spin {

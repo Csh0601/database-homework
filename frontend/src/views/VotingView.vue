@@ -19,6 +19,8 @@ import { api, authState, pushToast } from '../api/client'
 import { useCurrentUser } from '../composables/useCurrentUser'
 import { useCountUp, useRoleRefresh, useValuePulse, prefersReducedMotion } from '../composables/useMotion'
 import { useDraftingSpotlight } from '../composables/useDraftingSpotlight'
+import { usePageSearchShortcut } from '../composables/usePageSearchShortcut'
+import { readUrlParams, syncUrlParams } from '../composables/useUrlState'
 import {
   clampNumber,
   formatDateTime,
@@ -39,7 +41,10 @@ import PollIntegrityVerifyPanel from '../components/voting/PollIntegrityVerifyPa
 import PollArchiveSection from '../components/voting/PollArchiveSection.vue'
 import VotingModals from '../components/voting/VotingModals.vue'
 
-const props = defineProps({ currentUser: { type: Object, default: null } })
+const props = defineProps({
+  currentUser: { type: Object, default: null },
+  initialContext: { type: Object, default: null },
+})
 const emit = defineEmits(['refresh-user'])
 const { isTeacher, isCommittee, isStudentOrCommittee, myDisplayName } = useCurrentUser(() => props.currentUser)
 
@@ -49,7 +54,18 @@ const STATUS_META = {
   ENDED: { label: '已结束公示', tone: 'muted' },
 }
 
+const VALID_POLL_PHASES = new Set(['ALL', 'ACTIVE', 'ENDED'])
+
+function normalizePhaseParam(raw) {
+  const token = String(raw || '').trim().toUpperCase()
+  if (token === 'ACTIVE' || token === 'VOTING' || token === 'UPCOMING') return 'ACTIVE'
+  if (token === 'ENDED' || token === 'ARCHIVED') return 'ENDED'
+  if (token === 'ALL') return 'ALL'
+  return ''
+}
+
 const loading = ref(false)
+const loadError = ref('')
 const polls = ref([])
 const pollPhaseFilter = ref('ALL')
 const activePollId = ref(null)
@@ -57,6 +73,9 @@ const candidateQuery = ref('')
 const unvotedOnly = ref(false)
 const busyCandId = ref(null)
 const highlightedCandId = ref(null)
+const pendingVotingTarget = ref(null)
+const pendingReviewFocused = ref(false)
+const highlightedPendingCandId = ref(null)
 const quorumReady = ref(false)
 const verifyOpen = ref(false)
 const voteBlockNotice = ref(null)
@@ -78,15 +97,30 @@ const ui = reactive({
 })
 
 let highlightTimer = null
+let pendingFocusTimer = null
 let highlightRafId = 0
 let quorumRafId = 0
-let requestSeq = 0
+let fetchSeq = 0
+let isApplyingContext = false
 let isUnmounted = false
+let pollTabsResizeObserver = null
+let pollTabsObservedShell = null
 
 const stageHostRef = ref(null)
 const spotOverlayRef = ref(null)
 const pollTabsHostRef = ref(null)
+const pollTabsCanScrollRight = ref(false)
+const searchInputRef = ref(null)
 useDraftingSpotlight(stageHostRef, spotOverlayRef)
+usePageSearchShortcut(searchInputRef, {
+  enabled: () =>
+    !ui.voteTarget &&
+    !ui.rejectTarget &&
+    !ui.closePollTarget &&
+    !ui.showApply &&
+    !ui.showCreatePoll &&
+    !showCompareDrawer.value,
+})
 
 function formatPollTabTitle(poll) {
   const raw = String(poll?.poll_title || '').trim() || '评优场次'
@@ -165,9 +199,54 @@ const pollTabItems = computed(() =>
   })),
 )
 
+function syncPollTabOverflow() {
+  const shell = pollTabsHostRef.value?.querySelector('.ed-tabs-shell')
+  if (!shell) {
+    pollTabsCanScrollRight.value = false
+    return
+  }
+  pollTabsCanScrollRight.value = shell.scrollWidth - shell.clientWidth - shell.scrollLeft > 4
+}
+
+function unbindPollTabsScrollObserver() {
+  if (pollTabsObservedShell) {
+    pollTabsObservedShell.removeEventListener('scroll', syncPollTabOverflow)
+    pollTabsObservedShell = null
+  }
+  if (pollTabsResizeObserver) {
+    pollTabsResizeObserver.disconnect()
+    pollTabsResizeObserver = null
+  }
+}
+
+function bindPollTabsScrollObserver() {
+  const shell = pollTabsHostRef.value?.querySelector('.ed-tabs-shell') || null
+  if (shell === pollTabsObservedShell) {
+    syncPollTabOverflow()
+    return
+  }
+  unbindPollTabsScrollObserver()
+  if (!shell) {
+    pollTabsCanScrollRight.value = false
+    return
+  }
+  pollTabsObservedShell = shell
+  shell.addEventListener('scroll', syncPollTabOverflow, { passive: true })
+  if (typeof ResizeObserver !== 'undefined') {
+    pollTabsResizeObserver = new ResizeObserver(() => syncPollTabOverflow())
+    pollTabsResizeObserver.observe(shell)
+    if (shell.firstElementChild) pollTabsResizeObserver.observe(shell.firstElementChild)
+  }
+  syncPollTabOverflow()
+}
+
 function syncPollTabTitles() {
   const host = pollTabsHostRef.value
-  if (!host) return
+  if (!host) {
+    unbindPollTabsScrollObserver()
+    pollTabsCanScrollRight.value = false
+    return
+  }
   const items = pollTabItems.value
   const tabBtns = host.querySelectorAll('[role="tab"]')
   tabBtns.forEach((btn, idx) => {
@@ -176,6 +255,7 @@ function syncPollTabTitles() {
       btn.setAttribute('title', fullTitle)
     }
   })
+  bindPollTabsScrollObserver()
 }
 
 function handlePollTabsWheel(event) {
@@ -184,6 +264,7 @@ function handlePollTabsWheel(event) {
   if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
     const prev = shell.scrollLeft
     shell.scrollLeft += event.deltaY
+    syncPollTabOverflow()
     if (shell.scrollLeft !== prev && event.cancelable) {
       event.preventDefault()
     }
@@ -365,7 +446,8 @@ function resetSessionFeedback() {
 }
 
 function setPollPhaseFilter(next) {
-  pollPhaseFilter.value = next
+  const normalized = normalizePhaseParam(next) || 'ALL'
+  pollPhaseFilter.value = VALID_POLL_PHASES.has(normalized) ? normalized : 'ALL'
   const list = visiblePolls.value
   if (list.length && !list.some((p) => Number(p.poll_id) === Number(activePollId.value))) {
     activePollId.value = Number(list[0].poll_id)
@@ -411,11 +493,12 @@ function buildFriendlyInterceptNotice(err, cand) {
 }
 
 async function loadPolls() {
-  const seq = ++requestSeq
+  const seq = ++fetchSeq
   loading.value = true
+  loadError.value = ''
   try {
     const res = await api.get('/governance/polls')
-    if (seq !== requestSeq) return
+    if (isUnmounted || seq !== fetchSeq) return
     const list = Array.isArray(res) ? res : res?.polls || res?.items || []
     polls.value = Array.isArray(list) ? list : []
     if (!hasMixedPhases.value) pollPhaseFilter.value = 'ALL'
@@ -426,13 +509,22 @@ async function loadPolls() {
     const validIds = new Set(qualifiedCandidates.value.map((c) => c.candidate_id))
     compareIds.value = compareIds.value.filter((id) => validIds.has(Number(id)))
     if (compareIds.value.length === 0) showCompareDrawer.value = false
+    if (pendingVotingTarget.value) {
+      await resolvePendingVotingTarget()
+    }
   } catch (err) {
-    if (seq !== requestSeq) return
-    const msg = extractErrorMessage(err, '请稍后重试')
+    if (isUnmounted || seq !== fetchSeq) return
+    const msg = extractErrorMessage(err, '网络或服务异常，请稍后重试')
+    loadError.value = msg || '加载评优投票数据失败，请检查网络后重试'
     if (msg) pushToast({ type: 'danger', title: '加载评优项目失败', message: msg })
   } finally {
-    if (seq === requestSeq) loading.value = false
+    if (!isUnmounted && seq === fetchSeq) loading.value = false
   }
+}
+
+function handleRetryLoad() {
+  if (loading.value) return
+  loadPolls()
 }
 
 async function runAction(busyKey, fn, okTitle, okFallback, errTitle, errFallback, onSuccess) {
@@ -465,7 +557,7 @@ function handleCandidateVoteClick(cand) {
 }
 
 async function castVoteDirect(cand, commentText, busyKey = '') {
-  if (isTeacher.value) return
+  if (isTeacher.value || busyCandId.value || (busyKey && ui[busyKey])) return
   busyCandId.value = cand.candidate_id
   if (busyKey) ui[busyKey] = true
   const trimmed = String(commentText || '').trim()
@@ -518,7 +610,7 @@ async function castVoteDirect(cand, commentText, busyKey = '') {
 }
 
 async function submitModalVote(commentText) {
-  if (!ui.voteTarget) return
+  if (!ui.voteTarget || ui.voting || busyCandId.value) return
   await castVoteDirect(ui.voteTarget, commentText, 'voting')
   ui.voteTarget = null
 }
@@ -531,29 +623,32 @@ function dismissActiveReceipt() {
 }
 
 async function handleReviewCandidate(cand, targetStatus, remarkText = '', busyKey = '') {
-  if (!isTeacher.value) return
+  if (!isTeacher.value || busyCandId.value) return
   busyCandId.value = cand.candidate_id
   const remark = String(remarkText || '').trim()
-  await runAction(
-    busyKey,
-    () =>
-      api.post(`/governance/candidates/${cand.candidate_id}/review`, {
-        qualify_status: targetStatus,
-        decision: targetStatus,
-        status: targetStatus,
-        review_remark: remark,
-        comment: remark,
-      }),
-    targetStatus === 'QUALIFIED' ? '已通过参评资格' : '已驳回参评申请',
-    `${cand.real_name} 的资格审查已完成`,
-    '资格审查失败',
-    '请检查当前角色权限',
-  )
-  busyCandId.value = null
+  try {
+    await runAction(
+      busyKey,
+      () =>
+        api.post(`/governance/candidates/${cand.candidate_id}/review`, {
+          qualify_status: targetStatus,
+          decision: targetStatus,
+          status: targetStatus,
+          review_remark: remark,
+          comment: remark,
+        }),
+      targetStatus === 'QUALIFIED' ? '已通过参评资格' : '已驳回参评申请',
+      `${cand.real_name} 的资格审查已完成`,
+      '资格审查失败',
+      '请检查当前角色权限',
+    )
+  } finally {
+    busyCandId.value = null
+  }
 }
 
 async function submitRejectCandidate(remarkText) {
-  if (!ui.rejectTarget) return
+  if (!ui.rejectTarget || ui.rejecting || busyCandId.value) return
   await handleReviewCandidate(ui.rejectTarget, 'REJECTED', remarkText, 'rejecting')
   ui.rejectTarget = null
 }
@@ -616,6 +711,164 @@ function clearHighlightHandles() {
   if (highlightTimer !== null) {
     clearTimeout(highlightTimer)
     highlightTimer = null
+  }
+  if (pendingFocusTimer !== null) {
+    clearTimeout(pendingFocusTimer)
+    pendingFocusTimer = null
+  }
+}
+
+function parseBoolFlag(val) {
+  if (typeof val === 'boolean') return val
+  if (typeof val === 'number') return val !== 0
+  const norm = String(val ?? '').trim().toLowerCase()
+  return norm === '1' || norm === 'true' || norm === 'yes'
+}
+
+async function scrollToPendingReviewSection(candidateId = null) {
+  if (isUnmounted || !isTeacher.value) return
+  await nextTick()
+  const section = document.getElementById('voting-pending-review-section')
+  if (!section) return
+  section.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' })
+  if (pendingFocusTimer !== null) {
+    clearTimeout(pendingFocusTimer)
+    pendingFocusTimer = null
+  }
+  pendingReviewFocused.value = true
+  highlightedPendingCandId.value = candidateId ? Number(candidateId) : null
+  pendingFocusTimer = setTimeout(() => {
+    pendingFocusTimer = null
+    if (!isUnmounted) {
+      pendingReviewFocused.value = false
+      highlightedPendingCandId.value = null
+    }
+  }, 1600)
+}
+
+async function resolvePendingVotingTarget() {
+  const target = pendingVotingTarget.value
+  if (!target || !polls.value.length) return
+  pendingVotingTarget.value = null
+
+  let matchedPoll = null
+  if (target.pollId) {
+    matchedPoll = polls.value.find((p) => Number(p.poll_id) === Number(target.pollId)) || null
+  }
+  if (!matchedPoll && target.candidateId) {
+    matchedPoll =
+      polls.value.find((p) =>
+        (p.candidates || []).some((c) => Number(c.candidate_id) === Number(target.candidateId)),
+      ) || null
+  }
+  if (!matchedPoll && target.focusPendingReview) {
+    matchedPoll =
+      polls.value.find((p) =>
+        (p.candidates || []).some((c) => String(c.qualify_status || '').toUpperCase() === 'PENDING'),
+      ) || null
+  }
+
+  isApplyingContext = true
+  try {
+    if (target.phaseFilter) {
+      if (target.phaseFilter === 'ALL') {
+        pollPhaseFilter.value = 'ALL'
+      } else if (hasMixedPhases.value) {
+        pollPhaseFilter.value = target.phaseFilter
+      }
+    }
+
+    if (matchedPoll) {
+      if (!visiblePolls.value.some((p) => Number(p.poll_id) === Number(matchedPoll.poll_id))) {
+        pollPhaseFilter.value = 'ALL'
+      }
+      activePollId.value = Number(matchedPoll.poll_id)
+    }
+
+    if (typeof target.query === 'string') {
+      candidateQuery.value = target.query
+    }
+    if (target.unvotedOnly !== null && !isTeacher.value) {
+      unvotedOnly.value = Boolean(target.unvotedOnly)
+    }
+
+    await nextTick()
+  } finally {
+    isApplyingContext = false
+  }
+
+  if (target.candidateId) {
+    const isPendingCand = pendingCandidates.value.some(
+      (c) => Number(c.candidate_id) === Number(target.candidateId),
+    )
+    if (isPendingCand && isTeacher.value) {
+      await scrollToPendingReviewSection(target.candidateId)
+      return
+    }
+    if (qualifiedCandidates.value.some((c) => Number(c.candidate_id) === Number(target.candidateId))) {
+      await nextTick()
+      focusCandidateCard(target.candidateId)
+      return
+    }
+  }
+
+  if (target.focusPendingReview && isTeacher.value && pendingCandidates.value.length > 0) {
+    await scrollToPendingReviewSection()
+  }
+}
+
+function applyInitialContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return
+
+  const rawPollId = Number(ctx.pollId ?? ctx.poll_id)
+  const pollId = Number.isInteger(rawPollId) && rawPollId > 0 ? rawPollId : null
+  const rawCandId = Number(ctx.candidateId ?? ctx.candidate_id)
+  const candidateId = Number.isInteger(rawCandId) && rawCandId > 0 ? rawCandId : null
+
+  const rawStatus = String(ctx.status || '').trim().toUpperCase()
+  const rawTab = String(ctx.tab || '').trim().toUpperCase()
+
+  let phaseFilter = ''
+  let focusPendingReview = false
+
+  for (const token of [rawStatus, rawTab]) {
+    if (!token) continue
+    if (token === 'ACTIVE' || token === 'VOTING' || token === 'UPCOMING') {
+      phaseFilter = 'ACTIVE'
+    } else if (token === 'ENDED' || token === 'ARCHIVED') {
+      phaseFilter = 'ENDED'
+    } else if (token === 'ALL') {
+      phaseFilter = 'ALL'
+    } else if (
+      token === 'PENDING' ||
+      token === 'REVIEW' ||
+      token === 'PENDING_CANDIDATES' ||
+      token === 'CANDIDATES_PENDING'
+    ) {
+      focusPendingReview = true
+    }
+  }
+
+  const rawQuery = ctx.q ?? ctx.search ?? ctx.keyword
+  const query = typeof rawQuery === 'string' ? rawQuery.trim() : null
+  const rawUnvoted = ctx.unvotedOnly ?? ctx.unvoted
+  const unvotedFlag = rawUnvoted !== undefined ? parseBoolFlag(rawUnvoted) : null
+
+  if (query !== null) candidateQuery.value = query
+  if (unvotedFlag !== null && !isTeacher.value) unvotedOnly.value = unvotedFlag
+
+  if (pollId || candidateId || phaseFilter || focusPendingReview || query !== null || unvotedFlag !== null) {
+    pendingVotingTarget.value = {
+      pollId,
+      candidateId,
+      phaseFilter,
+      focusPendingReview,
+      query,
+      unvotedOnly: unvotedFlag,
+    }
+    if (polls.value.length > 0) {
+      resolvePendingVotingTarget()
+    }
   }
 }
 
@@ -699,17 +952,35 @@ watch(
 
 watch(activePollId, () => {
   voteBlockNotice.value = null
-  candidateQuery.value = ''
-  unvotedOnly.value = false
   compareIds.value = []
   showCompareDrawer.value = false
+  if (isApplyingContext) return
+  candidateQuery.value = ''
+  unvotedOnly.value = false
 })
+
+watch(pollPhaseFilter, (val) => {
+  const safe = VALID_POLL_PHASES.has(val) ? val : 'ALL'
+  syncUrlParams(
+    { status: safe === 'ALL' ? null : safe },
+    { isTeacher: isTeacher.value },
+  )
+})
+
+watch(
+  () => props.initialContext,
+  (ctx) => {
+    if (ctx) applyInitialContext(ctx)
+  },
+  { deep: true },
+)
 
 watch(
   () => authState.activeClassId,
   (nextId, prevId) => {
     if (nextId !== prevId) {
       polls.value = []
+      loadError.value = ''
       pollPhaseFilter.value = 'ALL'
       activePollId.value = null
       candidateQuery.value = ''
@@ -732,6 +1003,12 @@ useRoleRefresh(
 )
 
 onMounted(() => {
+  const urlState = readUrlParams({ isTeacher: isTeacher.value })
+  const urlPhase = normalizePhaseParam(urlState.status)
+  if (urlPhase && VALID_POLL_PHASES.has(urlPhase)) {
+    pollPhaseFilter.value = urlPhase
+  }
+  if (props.initialContext) applyInitialContext(props.initialContext)
   loadPolls()
   nextTick(syncPollTabTitles)
   if (prefersReducedMotion() || typeof window === 'undefined') {
@@ -746,8 +1023,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isUnmounted = true
-  requestSeq += 1
+  fetchSeq += 1
   clearHighlightHandles()
+  unbindPollTabsScrollObserver()
   if (quorumRafId && typeof window !== 'undefined') {
     window.cancelAnimationFrame(quorumRafId)
     quorumRafId = 0
@@ -757,12 +1035,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="voting-page">
-    <header class="voting-header clip-reveal" style="--i: 0">
-      <div class="voting-heading">
-        <h1 class="voting-title display-title">
+    <header class="voting-header ed-page-head clip-reveal" style="--i: 0">
+      <div class="voting-heading ed-page-head-main">
+        <h1 class="voting-title ed-page-title">
           {{ isTeacher ? '评优投票后台监控与资格审查' : '民主评优投票' }}
         </h1>
-        <p class="voting-sub mono-meta">
+        <p class="voting-sub ed-page-sub mono-meta">
           {{
             isTeacher
               ? '指导教师专属后台 · 实时参投率、得票排行与候选人资格审查'
@@ -770,7 +1048,7 @@ onBeforeUnmount(() => {
           }}
         </p>
       </div>
-      <div class="voting-actions">
+      <div class="voting-actions ed-page-head-actions">
         <button
           v-if="!isTeacher && activePoll?.poll_status === 'VOTING'"
           type="button"
@@ -803,7 +1081,12 @@ onBeforeUnmount(() => {
     </header>
 
     <div v-if="polls.length > 1 && activePollId !== null" class="filter-bar poll-switcher-bar">
-      <div ref="pollTabsHostRef" class="filter-tabs" @wheel="handlePollTabsWheel">
+      <div
+        ref="pollTabsHostRef"
+        class="filter-tabs"
+        :class="{ 'has-right-fade': pollTabsCanScrollRight }"
+        @wheel="handlePollTabsWheel"
+      >
         <EditorialTabs
           v-model="activePollId"
           :items="pollTabItems"
@@ -845,9 +1128,43 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="loadError && activePoll" class="voting-error-banner" role="alert">
+      <span>{{ loadError }}</span>
+      <button
+        type="button"
+        class="ed-btn ed-btn--outline ed-btn--sm"
+        :disabled="loading"
+        @click="handleRetryLoad"
+      >
+        <RefreshCw :size="13" :class="{ 'is-spinning': loading }" aria-hidden="true" />
+        <span>{{ loading ? '重新加载中…' : '重新加载' }}</span>
+      </button>
+    </div>
+
     <div v-if="loading && !activePoll" class="voting-skeleton" aria-busy="true">
       <SkeletonLoader variant="card-grid" :count="3" label="正在加载班级评优投票数据" />
     </div>
+
+    <EmptyState
+      v-else-if="loadError && !activePoll"
+      variant="grid"
+      bordered
+      code="LOAD FAILED"
+      title="评优投票数据加载失败"
+      :description="loadError"
+    >
+      <template #action>
+        <button
+          type="button"
+          class="ed-btn ed-btn--ink ed-btn--sm"
+          :disabled="loading"
+          @click="handleRetryLoad"
+        >
+          <RefreshCw :size="14" :class="{ 'is-spinning': loading }" aria-hidden="true" />
+          <span>{{ loading ? '重新加载中…' : '重新加载' }}</span>
+        </button>
+      </template>
+    </EmptyState>
 
     <EmptyState
       v-else-if="!activePoll"
@@ -875,7 +1192,7 @@ onBeforeUnmount(() => {
             <p class="poll-stage-desc">{{ activePoll.description }}</p>
             <div class="poll-stage-meta mono-meta">
               <span>截止 {{ formatDateTime(activePoll.end_time) }}</span>
-              <span>监督教师 {{ activePoll.supervisor_teacher_name || '陆承安' }}</span>
+              <span>监督教师 {{ activePoll.supervisor_teacher_name || '指导教师' }}</span>
             </div>
           </div>
 
@@ -890,7 +1207,7 @@ onBeforeUnmount(() => {
                   本轮投票已截止（剩余 {{ myVoteStats.remaining }} 票） · 拟评选 {{ activePoll.award_quota }} 名
                 </template>
                 <template v-else>
-                  我的投票进度：已投 {{ myVoteStats.used }} / {{ myVoteStats.max }} 票（剩余 {{ myVoteStats.remaining }} 票）
+                  剩余 {{ myVoteStats.remaining }} 票可投 · 差额当选 {{ activePoll.award_quota ?? activePoll.quota }} 名
                 </template>
               </span>
             </div>
@@ -1053,7 +1370,12 @@ onBeforeUnmount(() => {
         @select-candidate="focusCandidateCard"
       />
 
-      <section v-if="isTeacher && pendingCandidates.length > 0" class="section-rule section-block">
+      <section
+        v-if="isTeacher && pendingCandidates.length > 0"
+        id="voting-pending-review-section"
+        class="section-rule section-block"
+        :class="{ 'is-context-focus': pendingReviewFocused }"
+      >
         <div class="block-head">
           <div class="voting-actions">
             <ShieldCheck :size="16" class="text-brass" aria-hidden="true" />
@@ -1074,7 +1396,11 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="pc in pendingCandidates" :key="pc.candidate_id">
+              <tr
+                v-for="pc in pendingCandidates"
+                :key="pc.candidate_id"
+                :class="{ 'is-pending-focus': Number(pc.candidate_id) === Number(highlightedPendingCandId) }"
+              >
                 <td>
                   <div class="pend-name" :title="pc.real_name">{{ pc.real_name }}</div>
                   <div v-if="pc.student_no" class="mono-meta text-muted tabular-nums whitespace-nowrap">{{ pc.student_no }}</div>
@@ -1134,17 +1460,29 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="block-head-tools">
-            <div v-if="displayCandidates.length >= 4" class="search-wrap cand-search-wrap">
+            <div v-if="displayCandidates.length >= 4" class="ed-search-wrap cand-search-wrap">
               <label for="voting-cand-search" class="sr-only">搜索候选人姓名、导师或事迹</label>
-              <Search :size="13" class="search-icon" aria-hidden="true" />
+              <Search :size="14" class="ed-search-icon" aria-hidden="true" />
               <input
                 id="voting-cand-search"
+                ref="searchInputRef"
                 v-model="candidateQuery"
                 type="search"
                 autocomplete="off"
-                class="ed-input search-input cand-search-input"
-                placeholder="搜候选人、导师或荣誉…"
+                aria-keyshortcuts="/"
+                class="ed-search-input cand-search-input"
+                placeholder="搜候选人、导师或荣誉（/）…"
               />
+              <button
+                v-if="candidateQuery"
+                type="button"
+                class="ed-search-clear cand-search-clear"
+                aria-label="清空搜索关键词"
+                title="清空搜索"
+                @click="candidateQuery = ''; searchInputRef?.focus()"
+              >
+                <X :size="13" aria-hidden="true" />
+              </button>
             </div>
 
             <button
@@ -1193,7 +1531,7 @@ onBeforeUnmount(() => {
                 :aria-label="`移出 ${c.real_name}`"
                 @click="removeFromCompare(c.candidate_id)"
               >
-                <X :size="11" aria-hidden="true" />
+                <X :size="12" aria-hidden="true" />
               </button>
             </span>
           </div>
@@ -1333,11 +1671,10 @@ onBeforeUnmount(() => {
 .poll-content-shell {
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 24px;
   min-width: 0;
 }
 
-.voting-header,
 .block-head,
 .poll-stage-bar {
   display: flex;
@@ -1347,20 +1684,32 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-.voting-header { align-items: flex-end; gap: 16px; }
-
-.voting-heading,
 .section-block {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
   min-width: 0;
 }
 
-.voting-heading { gap: 6px; }
-.voting-title { font-size: clamp(1.75rem, 2.5vw, 2.2rem); color: var(--ink-primary); }
-.voting-sub { color: var(--ink-secondary); }
+.voting-sub {
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
 .voting-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+
+.voting-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  border: 1px solid var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+}
 
 .poll-switcher-bar {
   align-items: flex-end;
@@ -1372,13 +1721,26 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .poll-switcher-bar .filter-tabs {
-  flex: 1 1 0%;
+  position: relative;
+  flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
   margin-bottom: -1px;
+}
+.poll-switcher-bar .filter-tabs.has-right-fade::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 1px;
+  width: 36px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, var(--bg-canvas) 88%);
 }
 .poll-switcher-bar :deep(.ed-tabs-shell) {
   scroll-behavior: smooth;
+  scrollbar-width: thin;
 }
 .poll-switcher-bar :deep(.ed-tabs-list) {
   gap: 18px;
@@ -1423,12 +1785,11 @@ onBeforeUnmount(() => {
   contain: strict;
   opacity: var(--spot-opacity, 0);
   background: radial-gradient(
-    460px circle at var(--mx, -999px) var(--my, -999px),
-    rgba(107, 179, 160, 0.06),
-    rgba(207, 175, 112, 0.035) 40%,
-    transparent 66%
+    340px circle at var(--mx, -999px) var(--my, -999px),
+    rgba(207, 175, 112, 0.045),
+    transparent 62%
   );
-  transition: opacity 220ms var(--ease-snap);
+  transition: opacity 200ms var(--ease-editorial);
 }
 
 .poll-stage-main {
@@ -1447,7 +1808,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.poll-stage-title { font-size: clamp(1.35rem, 2vw, 1.75rem); color: var(--stage-ink); overflow-wrap: break-word; }
+.poll-stage-title { font-size: clamp(1.35rem, 2vw, 1.75rem); color: var(--stage-ink); overflow-wrap: break-word; text-wrap: balance; }
 .poll-stage-desc { font-size: 13.5px; line-height: 1.6; color: var(--stage-muted); overflow-wrap: break-word; }
 .poll-stage-meta { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; color: var(--stage-muted); padding-top: 4px; }
 
@@ -1465,8 +1826,8 @@ onBeforeUnmount(() => {
 }
 .stage-kpi:last-child { border-bottom: none; }
 .stage-kpi-val { font-size: clamp(1.5rem, 2.2vw, 2rem); color: var(--stage-ink); }
-.stage-kpi-val.is-crimson { color: var(--accent-bright); }
-.stage-kpi-val.is-brass { color: var(--brass-bright); }
+.stage-kpi-val.is-crimson { color: #FFFFFF; }
+.stage-kpi-val.is-brass { color: #F8E5B8; }
 .stage-kpi-sub { font-size: 12.5px; color: var(--stage-muted); }
 
 .poll-quorum-band {
@@ -1505,8 +1866,7 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   transform-origin: left center;
-  will-change: transform;
-  transition: transform 540ms var(--ease-expo), background-color 220ms var(--ease-snap);
+  transition: transform 540ms var(--ease-editorial), background-color 220ms var(--ease-editorial);
 }
 .quorum-fill.is-met { background-color: var(--jade); }
 .quorum-fill.is-pending { background-color: var(--brass-bright); }
@@ -1548,13 +1908,13 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 11px;
+  height: 30px;
+  padding: 0 12px;
   font-size: 12px;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap), transform 80ms var(--ease-snap);
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 120ms var(--ease-editorial);
 }
 
 .stage-close-poll-btn {
@@ -1565,7 +1925,7 @@ onBeforeUnmount(() => {
 }
 .stage-close-poll-btn:hover:not(:disabled) { background-color: var(--accent-hover); border-color: var(--brass-bright); }
 .stage-close-poll-btn:active:not(:disabled),
-.stage-verify-toggle:active { transform: translateY(1px); }
+.stage-verify-toggle:active { transform: translateY(1px) scale(0.985); }
 .stage-close-poll-btn:disabled { opacity: 0.6; cursor: not-allowed; }
 
 .stage-verify-toggle {
@@ -1578,17 +1938,19 @@ onBeforeUnmount(() => {
 .stage-verify-toggle.is-open { background-color: var(--surface-card); border-color: var(--surface-card); color: var(--stage-dark); }
 
 .strip-close-btn {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid transparent;
+  flex-shrink: 0;
   cursor: pointer;
   color: var(--ink-muted);
-  transition: background-color 130ms var(--ease-snap), color 130ms var(--ease-snap), border-color 130ms var(--ease-snap);
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 120ms var(--ease-editorial);
 }
-.strip-close-btn:hover { color: var(--ink-primary); border-color: var(--border-default); background-color: var(--bg-surface); }
+.strip-close-btn:hover { color: var(--ink-primary); border-color: var(--border-default); background-color: var(--surface-hover); }
+.strip-close-btn:active { transform: scale(0.95); }
 
 .intercept-inline-notice {
   display: flex;
@@ -1598,7 +1960,7 @@ onBeforeUnmount(() => {
   padding: 12px 18px;
   background-color: var(--accent-soft);
   border: 1px solid var(--accent-border);
-  border-left: 3px solid var(--accent);
+  border-top: 2px solid var(--accent);
 }
 .intercept-inline-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .intercept-inline-icon { flex-shrink: 0; margin-top: 2px; }
@@ -1607,7 +1969,26 @@ onBeforeUnmount(() => {
 
 .block-hint { font-size: 12.5px; color: var(--ink-muted); }
 .block-head-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.cand-search-input { width: 210px; height: 32px; }
+.cand-search-wrap { flex-shrink: 0; }
+.cand-search-input {
+  width: 224px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 34px 0 34px;
+  font-size: 13px;
+}
+.cand-search-input::-webkit-search-decoration,
+.cand-search-input::-webkit-search-cancel-button,
+.cand-search-input::-webkit-search-results-button,
+.cand-search-input::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+.cand-search-clear {
+  right: 2px;
+  width: 28px;
+  height: 28px;
+}
 .compare-trigger-bar { display: inline-flex; align-items: center; gap: 6px; }
 
 .compare-dock {
@@ -1616,10 +1997,10 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 9px 14px;
+  padding: 10px 14px;
   background-color: var(--tech-blue-soft);
   border: 1px solid var(--tech-blue-border);
-  border-left: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
 }
 .compare-dock-label { font-size: 11.5px; font-weight: 700; color: var(--tech-blue); white-space: nowrap; flex-shrink: 0; }
 .compare-dock-chips { flex: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
@@ -1627,7 +2008,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 8px;
+  padding: 2px 4px 2px 8px;
   background-color: var(--surface-card);
   border: 1px solid var(--tech-blue-border);
   font-size: 12.5px;
@@ -1637,18 +2018,26 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 .compare-dock-name { white-space: nowrap; flex-shrink: 0; }
-.compare-dock-idx { font-size: 11px; color: var(--accent); font-weight: 700; white-space: nowrap; flex-shrink: 0; }
+.compare-dock-idx { font-size: 11.5px; color: var(--accent); font-weight: 700; white-space: nowrap; flex-shrink: 0; }
 .compare-dock-x {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
   color: var(--ink-muted);
   cursor: pointer;
-  transition: color 120ms var(--ease-snap);
+  flex-shrink: 0;
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 120ms var(--ease-editorial);
 }
-.compare-dock-x:hover { color: var(--accent); }
+.compare-dock-x:hover,
+.compare-dock-x:focus-visible {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.compare-dock-x:active { transform: scale(0.94); }
 .compare-dock-go { flex-shrink: 0; }
 
 .cand-compare-cell {
@@ -1656,7 +2045,7 @@ onBeforeUnmount(() => {
   z-index: 0;
   display: flex;
   flex-direction: column;
-  background-color: var(--bg-elevated);
+  background-color: var(--surface-card);
   min-width: 0;
 }
 .cand-compare-cell:hover,
@@ -1674,13 +2063,14 @@ onBeforeUnmount(() => {
   background-color: var(--bg-canvas);
 }
 .cand-card-target.is-compare-selected .cand-compare-strip { background-color: var(--tech-blue-soft); }
-.cand-card-target.is-voted .cand-compare-strip { background-color: rgba(237, 245, 242, 0.34); border-top-color: var(--jade-border); }
+.cand-card-target.is-voted .cand-compare-strip { background-color: var(--jade-soft); border-top-color: var(--jade-border); }
 
 .cand-compare-toggle {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
+  min-height: 28px;
+  padding: 3px 10px;
   border: 1px solid var(--border-default);
   background-color: var(--surface-card);
   color: var(--ink-secondary);
@@ -1689,15 +2079,16 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 130ms var(--ease-snap), color 130ms var(--ease-snap), border-color 130ms var(--ease-snap);
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 140ms var(--ease-editorial);
 }
 .cand-compare-toggle:hover:not(:disabled),
-.cand-compare-toggle:focus-visible:not(:disabled) { background-color: var(--bg-subtle); color: var(--ink-primary); border-color: var(--border-strong); }
+.cand-compare-toggle:focus-visible:not(:disabled) { background-color: var(--surface-hover); color: var(--ink-primary); border-color: var(--border-strong); }
+.cand-compare-toggle:active:not(:disabled) { transform: translateY(0) scale(0.975); }
 .cand-compare-toggle.is-active { background-color: var(--tech-blue); color: var(--ink-on-brand); border-color: var(--tech-blue); }
 .cand-compare-toggle.is-active:hover:not(:disabled),
 .cand-compare-toggle.is-active:focus-visible:not(:disabled) { background-color: var(--tech-blue-hover); border-color: var(--tech-blue-hover); }
 .cand-compare-toggle:disabled { opacity: 0.45; cursor: not-allowed; }
-.cand-compare-slot { font-size: 11px; font-weight: 600; color: var(--tech-blue); white-space: nowrap; flex-shrink: 0; }
+.cand-compare-slot { font-size: 11.5px; font-weight: 600; color: var(--tech-blue); white-space: nowrap; flex-shrink: 0; }
 
 .pend-name { font-weight: 600; color: var(--ink-primary); white-space: nowrap; }
 .pend-mentor { font-size: 13px; font-weight: 600; color: var(--ink-primary); white-space: nowrap; }
@@ -1713,7 +2104,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   flex: 1;
   min-width: 0;
-  background-color: var(--bg-elevated);
+  background-color: var(--surface-card);
   transition:
     transform 220ms var(--ease-editorial),
     box-shadow 220ms var(--ease-editorial),
@@ -1722,13 +2113,13 @@ onBeforeUnmount(() => {
 .cand-card-target:hover,
 .cand-card-target:focus-within {
   transform: translateY(-2px);
-  box-shadow: inset 3px 0 0 var(--accent), var(--shadow-card-lift);
+  box-shadow: inset 0 0 0 1px var(--accent-border), var(--shadow-card-lift);
 }
 .cand-card-target.is-voted:hover,
 .cand-card-target.is-voted:focus-within {
-  box-shadow: inset 3px 0 0 var(--jade), 0 8px 22px -6px rgba(31, 106, 88, 0.16), var(--shadow-sm);
+  box-shadow: inset 0 0 0 1px var(--jade-border), 0 8px 22px -6px rgba(31, 106, 88, 0.14), var(--shadow-sm);
 }
-.cand-card-target :deep(.cand-vote-btn:active:not(:disabled)) { transform: translateY(1px); }
+.cand-card-target :deep(.cand-vote-btn:active:not(:disabled)) { transform: translateY(1px) scale(0.975); }
 
 .poll-switch-enter-active {
   transition: opacity 200ms var(--ease-editorial), transform 220ms var(--ease-editorial);
@@ -1746,26 +2137,35 @@ onBeforeUnmount(() => {
 }
 
 .panel-slide-enter-active,
-.panel-slide-leave-active { transition: opacity 220ms var(--ease-expo), transform 220ms var(--ease-expo); }
+.panel-slide-leave-active { transition: opacity 220ms var(--ease-editorial), transform 220ms var(--ease-editorial); }
 .panel-slide-enter-from,
 .panel-slide-leave-to { opacity: 0; transform: translateY(-8px); }
 
 @keyframes raceCardPulse {
   0% { box-shadow: inset 0 0 0 2px var(--accent); background-color: var(--accent-soft); }
   45% { box-shadow: inset 0 0 0 2px var(--accent); background-color: var(--bg-canvas); }
-  100% { box-shadow: inset 0 0 0 0 transparent; background-color: var(--bg-elevated); }
+  100% { box-shadow: inset 0 0 0 0 transparent; background-color: var(--surface-card); }
 }
 
 .cand-card-target.is-race-pulse {
   position: relative;
   z-index: 2;
-  animation: raceCardPulse 1000ms var(--ease-expo) 1;
+  animation: raceCardPulse 1000ms var(--ease-editorial) 1;
+}
+
+.section-block.is-context-focus {
+  outline: 2px solid var(--brass);
+  outline-offset: 6px;
+}
+
+.ed-table tbody tr.is-pending-focus td {
+  background-color: var(--brass-soft);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .poll-switcher-bar :deep(.ed-tabs-shell) { scroll-behavior: auto; }
-  .stage-spotlight-layer, .quorum-fill, .stage-verify-toggle, .stage-close-poll-btn, .strip-close-btn, .cand-card-target, .cand-compare-toggle, .panel-slide-enter-active, .panel-slide-leave-active, .poll-switch-enter-active, .poll-switch-leave-active { transition: none; }
-  .cand-card-target:hover, .cand-card-target:focus-within, .stage-verify-toggle:active, .stage-close-poll-btn:active, .cand-card-target :deep(.cand-vote-btn:active:not(:disabled)) { transform: none; }
+  .stage-spotlight-layer, .quorum-fill, .stage-verify-toggle, .stage-close-poll-btn, .strip-close-btn, .compare-dock-x, .cand-card-target, .cand-compare-toggle, .panel-slide-enter-active, .panel-slide-leave-active, .poll-switch-enter-active, .poll-switch-leave-active { transition: none; }
+  .cand-card-target:hover, .cand-card-target:focus-within, .stage-verify-toggle:active, .stage-close-poll-btn:active, .strip-close-btn:active, .compare-dock-x:active, .cand-compare-toggle:active, .cand-card-target :deep(.cand-vote-btn:active:not(:disabled)) { transform: none; }
   .cand-card-target.is-race-pulse { animation: none; box-shadow: inset 0 0 0 2px var(--accent); }
 }
 
@@ -1801,8 +2201,11 @@ onBeforeUnmount(() => {
     max-width: 100%;
     overflow-x: auto;
   }
-  .candidate-gallery { grid-template-columns: 1fr; }
   .poll-stage-left, .stage-kpi, .poll-quorum-band, .poll-confidential-band, .poll-stage-bar { padding-left: 20px; padding-right: 20px; }
+}
+
+@media (max-width: 680px) {
+  .candidate-gallery { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 640px) {

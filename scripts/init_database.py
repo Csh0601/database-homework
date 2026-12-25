@@ -12,13 +12,14 @@
      注释、条件注释 `/*! ... */` 以及多行存储过程/触发器/函数/定时事件定义。
   2. 跨平台配置自举：按 `CLI 参数 > 进程环境变量 > backend/.env > 仓库根 .env > 默认值`
      读取 MySQL 连接配置（即使未安装 python-dotenv 亦可使用内置零依赖解析器）。
-  3. 幂等防误覆盖：若目标库已包含全部 24 张基础表且未传入 `--force`，自动跳过导入并
+  3. 幂等防误覆盖：若目标库已包含全部 26 张基础表且未传入 `--force`，自动跳过导入并
      转为只读核验，避免意外覆盖实验数据。
   4. 自定义库名与异库沙盒安全：传入 `--database <custom_db>` 时，词法级安全重写
      `01/02/03` SQL 中的库名引用；当检测到同实例主库 `class_affairs_db` 已存在时，
      默认跳过全局 RBAC 角色重建以保证主库权限零污染（可通过 `--apply-rbac` 显式覆盖）。
-  5. 导入后全维度自检：核验 24 表精确行数、5 视图、15 触发器、5 存储过程、3 函数、
-     1 定时事件、12 核心复合索引及三届阳光账本收支恒等式。
+  5. 导入后全维度自检：核验 v12.0 基准 26 表精确行数（23,689 行）、5 视图、23 触发器、
+     8 存储过程、3 函数、1 定时事件、27 核心复合索引、5 FULLTEXT 倒排索引、4 生成列、
+     848 条 CDC 链及三届阳光账本收支恒等式。
 
 常见用法：
   python scripts/init_database.py --verify-only
@@ -60,7 +61,7 @@ SQL_PIPELINE_FILES: Tuple[str, ...] = (
     "03_seed_realistic_data.sql",
 )
 
-EXPECTED_24_TABLES: Tuple[str, ...] = (
+EXPECTED_26_TABLES: Tuple[str, ...] = (
     "class_info",
     "student",
     "teacher",
@@ -68,6 +69,7 @@ EXPECTED_24_TABLES: Tuple[str, ...] = (
     "activity_category",
     "activity",
     "activity_registration",
+    "activity_waitlist",
     "checkin_session",
     "checkin_record",
     "activity_summary",
@@ -84,6 +86,7 @@ EXPECTED_24_TABLES: Tuple[str, ...] = (
     "award_candidate",
     "award_vote",
     "class_announcement",
+    "mentor_consultation",
     "sys_audit_change_log",
 )
 
@@ -95,14 +98,21 @@ EXPECTED_5_VIEWS: Tuple[str, ...] = (
     "v_mentor_mentee_overview",
 )
 
-EXPECTED_15_TRIGGERS: Tuple[str, ...] = (
+EXPECTED_23_TRIGGERS: Tuple[str, ...] = (
     "trg_before_activity_reg_insert",
     "trg_after_activity_reg_insert",
     "trg_before_activity_reg_update",
     "trg_after_activity_reg_update",
+    "trg_after_activity_reg_delete",
+    "trg_before_activity_waitlist_insert",
+    "trg_before_activity_waitlist_update",
     "trg_before_activity_delete",
+    "trg_before_fund_budget_update",
     "trg_before_expense_claim_approve",
     "trg_after_expense_claim_approve",
+    "trg_before_leave_request_update",
+    "trg_before_mentor_consult_insert",
+    "trg_before_mentor_consult_update",
     "trg_before_award_vote_insert",
     "trg_after_award_vote_insert",
     "trg_before_fund_trans_update",
@@ -111,14 +121,18 @@ EXPECTED_15_TRIGGERS: Tuple[str, ...] = (
     "trg_cdc_after_claim_update",
     "trg_cdc_after_leave_update",
     "trg_cdc_after_candidate_update",
+    "trg_cdc_after_consult_update",
 )
 
-EXPECTED_5_PROCS: Tuple[str, ...] = (
+EXPECTED_8_PROCS: Tuple[str, ...] = (
     "sp_register_activity_safe",
     "sp_settle_activity_attendance",
     "sp_confirm_fee_payment",
     "sp_student_engagement_ranking",
     "sp_auto_close_expired_activities",
+    "sp_promote_waitlist_safe",
+    "sp_report_back_leave_safe",
+    "sp_cancel_consultation_safe",
 )
 
 EXPECTED_3_FUNCS: Tuple[str, ...] = (
@@ -131,19 +145,49 @@ EXPECTED_1_EVENTS: Tuple[str, ...] = (
     "evt_auto_close_expired_activities",
 )
 
-EXPECTED_12_INDEXES: Tuple[str, ...] = (
+EXPECTED_27_INDEXES: Tuple[str, ...] = (
+    "idx_act_reg_act_status_stu",
+    "idx_act_reg_stu_status_act",
     "idx_activity_class_status_time",
     "idx_activity_status_endtime",
+    "idx_announce_class_feat_pub",
+    "idx_award_poll_class_status",
+    "idx_award_poll_status_endtime",
     "idx_award_vote_voter_cand",
     "idx_cdc_table_time",
+    "idx_chkrec_sess_status_stu",
+    "idx_chkrec_stu_status_sess",
+    "idx_consult_mentor_status_time",
+    "idx_consult_stu_time",
     "idx_expense_claim_bgt_status",
     "idx_expense_claim_status_created",
     "idx_fee_payment_batch_status",
+    "idx_feepay_stu_status_batch",
     "idx_fund_trans_acc_time_type",
+    "idx_fund_trans_acc_ym_type_amt",
+    "idx_leave_status_created",
     "idx_leave_stu_status_act",
     "idx_notice_class_pin_level_pub",
+    "idx_session_act_status_until",
     "idx_student_class_points_status",
     "idx_student_mentor_status_class_pts",
+    "idx_waitlist_act_status_join",
+    "idx_waitlist_stu_status",
+)
+
+EXPECTED_5_FULLTEXT_INDEXES: Tuple[str, ...] = (
+    "ft_activity_search",
+    "ft_announce_search",
+    "ft_claim_search",
+    "ft_leave_search",
+    "ft_notice_search",
+)
+
+EXPECTED_4_GENERATED_COLS: Tuple[str, ...] = (
+    "activity.remaining_slots",
+    "fund_budget.remaining_amount",
+    "fund_transaction.trans_ym",
+    "leave_request.leave_hours",
 )
 
 EXPECTED_3_ROLES: Tuple[str, ...] = (
@@ -152,7 +196,8 @@ EXPECTED_3_ROLES: Tuple[str, ...] = (
     "role_teacher",
 )
 
-EXPECTED_SEED_TOTAL_ROWS = 23049
+EXPECTED_SEED_TOTAL_ROWS = 23689
+EXPECTED_SEED_CDC_ROWS = 848
 VALID_DB_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,63}$")
 SET_GLOBAL_TRUST_RE = re.compile(
     r"^\s*SET\s+GLOBAL\s+log_bin_trust_function_creators\s*=", re.IGNORECASE
@@ -765,6 +810,7 @@ class VerifyReport:
     passed: bool = True
     table_counts: Dict[str, int] = field(default_factory=dict)
     total_rows: int = 0
+    cdc_rows: int = 0
     missing_tables: List[str] = field(default_factory=list)
     missing_views: List[str] = field(default_factory=list)
     missing_triggers: List[str] = field(default_factory=list)
@@ -772,12 +818,16 @@ class VerifyReport:
     missing_funcs: List[str] = field(default_factory=list)
     missing_events: List[str] = field(default_factory=list)
     missing_indexes: List[str] = field(default_factory=list)
+    missing_fulltext_indexes: List[str] = field(default_factory=list)
+    missing_generated_cols: List[str] = field(default_factory=list)
     found_views: int = 0
     found_triggers: int = 0
     found_procs: int = 0
     found_funcs: int = 0
     found_events: int = 0
     found_indexes: int = 0
+    found_fulltext_indexes: int = 0
+    found_generated_cols: int = 0
     ledger_ok: bool = True
     ledger_details: List[str] = field(default_factory=list)
     rbac_checked: bool = False
@@ -793,28 +843,29 @@ def verify_database(
     check_rbac: bool = True,
     verbose: bool = False,
 ) -> VerifyReport:
-    """全维度核验目标库的 24 表精确行数、5 视图、15 触发器、5 过程、3 函数、1 事件、12 索引与三届账本。"""
+    """全维度核验目标库的 26 表精确行数、5 视图、23 触发器、8 过程、3 函数、1 事件、27 复合索引、5 全文索引、4 生成列、848 CDC 与三届账本。"""
     t0 = time.perf_counter()
     report = VerifyReport(database=target_db)
 
     if not _database_exists(conn, target_db):
         report.passed = False
-        report.missing_tables = list(EXPECTED_24_TABLES)
+        report.missing_tables = list(EXPECTED_26_TABLES)
         report.verify_seconds = time.perf_counter() - t0
         return report
 
     with conn.cursor() as cur:
-        # 1) 24 张基础表与精确行数
+        # 1) 26 张基础表与精确行数
         existing_tables = _get_existing_base_tables(conn, target_db)
-        report.missing_tables = [t for t in EXPECTED_24_TABLES if t not in existing_tables]
+        report.missing_tables = [t for t in EXPECTED_26_TABLES if t not in existing_tables]
         total_rows = 0
-        for tbl in EXPECTED_24_TABLES:
+        for tbl in EXPECTED_26_TABLES:
             if tbl in existing_tables:
                 cur.execute(f"SELECT COUNT(*) AS cnt FROM `{target_db}`.`{tbl}`")
                 cnt = int(cur.fetchone()["cnt"])
                 report.table_counts[tbl] = cnt
                 total_rows += cnt
         report.total_rows = total_rows
+        report.cdc_rows = report.table_counts.get("sys_audit_change_log", 0)
 
         # 2) 5 个视图
         cur.execute(
@@ -829,7 +880,7 @@ def verify_database(
         report.found_views = len(views)
         report.missing_views = [v for v in EXPECTED_5_VIEWS if v not in views]
 
-        # 3) 15 个触发器
+        # 3) 23 个触发器
         cur.execute(
             """
             SELECT TRIGGER_NAME
@@ -840,9 +891,9 @@ def verify_database(
         )
         triggers = {row["TRIGGER_NAME"] for row in cur.fetchall()}
         report.found_triggers = len(triggers)
-        report.missing_triggers = [t for t in EXPECTED_15_TRIGGERS if t not in triggers]
+        report.missing_triggers = [t for t in EXPECTED_23_TRIGGERS if t not in triggers]
 
-        # 4) 5 个存储过程 & 3 个存储函数
+        # 4) 8 个存储过程 & 3 个存储函数
         cur.execute(
             """
             SELECT ROUTINE_NAME, ROUTINE_TYPE
@@ -860,7 +911,7 @@ def verify_database(
                 funcs.add(row["ROUTINE_NAME"])
         report.found_procs = len(procs)
         report.found_funcs = len(funcs)
-        report.missing_procs = [p for p in EXPECTED_5_PROCS if p not in procs]
+        report.missing_procs = [p for p in EXPECTED_8_PROCS if p not in procs]
         report.missing_funcs = [f for f in EXPECTED_3_FUNCS if f not in funcs]
 
         # 5) 1 个定时事件
@@ -876,18 +927,36 @@ def verify_database(
         report.found_events = len(events)
         report.missing_events = [e for e in EXPECTED_1_EVENTS if e not in events]
 
-        # 6) 12 个核心复合索引
+        # 6) 27 个核心复合索引 & 5 个 FULLTEXT ngram 倒排索引
         cur.execute(
             """
-            SELECT DISTINCT INDEX_NAME
+            SELECT DISTINCT INDEX_NAME, INDEX_TYPE
               FROM information_schema.STATISTICS
              WHERE TABLE_SCHEMA = %s
             """,
             (target_db,),
         )
-        indexes = {row["INDEX_NAME"] for row in cur.fetchall()}
-        report.missing_indexes = [idx for idx in EXPECTED_12_INDEXES if idx not in indexes]
-        report.found_indexes = len(EXPECTED_12_INDEXES) - len(report.missing_indexes)
+        stat_rows = cur.fetchall()
+        indexes = {row["INDEX_NAME"] for row in stat_rows}
+        ft_indexes = {row["INDEX_NAME"] for row in stat_rows if row["INDEX_TYPE"] == "FULLTEXT"}
+        report.missing_indexes = [idx for idx in EXPECTED_27_INDEXES if idx not in indexes]
+        report.found_indexes = len(EXPECTED_27_INDEXES) - len(report.missing_indexes)
+        report.missing_fulltext_indexes = [ft for ft in EXPECTED_5_FULLTEXT_INDEXES if ft not in ft_indexes]
+        report.found_fulltext_indexes = len(EXPECTED_5_FULLTEXT_INDEXES) - len(report.missing_fulltext_indexes)
+
+        # 6.5) 4 个 MySQL 8.0 生成列（VIRTUAL / STORED GENERATED）
+        cur.execute(
+            """
+            SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS col_key
+              FROM information_schema.COLUMNS
+             WHERE TABLE_SCHEMA = %s
+               AND (EXTRA LIKE '%%VIRTUAL GENERATED%%' OR EXTRA LIKE '%%STORED GENERATED%%')
+            """,
+            (target_db,),
+        )
+        gen_cols = {row["col_key"] for row in cur.fetchall()}
+        report.missing_generated_cols = [gc for gc in EXPECTED_4_GENERATED_COLS if gc not in gen_cols]
+        report.found_generated_cols = len(EXPECTED_4_GENERATED_COLS) - len(report.missing_generated_cols)
 
         # 7) 三届阳光账本收支恒等式核验
         if "class_fund_account" in existing_tables and "fund_transaction" in existing_tables:
@@ -958,8 +1027,11 @@ def verify_database(
         and not report.missing_funcs
         and not report.missing_events
         and not report.missing_indexes
+        and not report.missing_fulltext_indexes
+        and not report.missing_generated_cols
         and report.ledger_ok
         and report.total_rows > 0
+        and report.cdc_rows >= EXPECTED_SEED_CDC_ROWS
         and (report.rbac_ok if report.rbac_checked else True)
     )
     report.verify_seconds = time.perf_counter() - t0
@@ -984,12 +1056,15 @@ def print_verify_report(report: VerifyReport, *, verbose: bool = False) -> None:
     funcs_ok = not report.missing_funcs
     events_ok = not report.missing_events
     indexes_ok = not report.missing_indexes
+    ft_ok = not report.missing_fulltext_indexes
+    gen_ok = not report.missing_generated_cols
+    cdc_ok = report.cdc_rows >= EXPECTED_SEED_CDC_ROWS
 
     print(
         f"  [{_status(tables_ok)}] 基础表 (Tables):       "
-        f"{len(report.table_counts)}/{len(EXPECTED_24_TABLES)} 表，"
+        f"{len(report.table_counts)}/{len(EXPECTED_26_TABLES)} 表，"
         f"总计 {report.total_rows:,} 行"
-        f"{'（与基准 23,049 行完全一致）' if report.total_rows == EXPECTED_SEED_TOTAL_ROWS else ''}"
+        f"{f'（与 v12.0 基准 {EXPECTED_SEED_TOTAL_ROWS:,} 行完全一致）' if report.total_rows == EXPECTED_SEED_TOTAL_ROWS else ''}"
     )
     if report.missing_tables:
         print(f"         缺失表: {', '.join(report.missing_tables)}")
@@ -1003,14 +1078,14 @@ def print_verify_report(report: VerifyReport, *, verbose: bool = False) -> None:
 
     print(
         f"  [{_status(triggers_ok)}] 触发器 (Triggers):     "
-        f"{report.found_triggers}/{len(EXPECTED_15_TRIGGERS)}"
+        f"{report.found_triggers}/{len(EXPECTED_23_TRIGGERS)}"
     )
     if report.missing_triggers:
         print(f"         缺失触发器: {', '.join(report.missing_triggers)}")
 
     print(
         f"  [{_status(procs_ok)}] 存储过程 (Procedures): "
-        f"{report.found_procs}/{len(EXPECTED_5_PROCS)}"
+        f"{report.found_procs}/{len(EXPECTED_8_PROCS)}"
     )
     if report.missing_procs:
         print(f"         缺失存储过程: {', '.join(report.missing_procs)}")
@@ -1031,10 +1106,30 @@ def print_verify_report(report: VerifyReport, *, verbose: bool = False) -> None:
 
     print(
         f"  [{_status(indexes_ok)}] 核心复合索引 (Indexes): "
-        f"{report.found_indexes}/{len(EXPECTED_12_INDEXES)}"
+        f"{report.found_indexes}/{len(EXPECTED_27_INDEXES)}"
     )
     if report.missing_indexes:
         print(f"         缺失索引: {', '.join(report.missing_indexes)}")
+
+    print(
+        f"  [{_status(ft_ok)}] 全文索引 (FULLTEXT):   "
+        f"{report.found_fulltext_indexes}/{len(EXPECTED_5_FULLTEXT_INDEXES)}"
+    )
+    if report.missing_fulltext_indexes:
+        print(f"         缺失全文索引: {', '.join(report.missing_fulltext_indexes)}")
+
+    print(
+        f"  [{_status(gen_ok)}] 生成列 (Generated):    "
+        f"{report.found_generated_cols}/{len(EXPECTED_4_GENERATED_COLS)}"
+    )
+    if report.missing_generated_cols:
+        print(f"         缺失生成列: {', '.join(report.missing_generated_cols)}")
+
+    print(
+        f"  [{_status(cdc_ok)}] CDC 审计链 (Audit):    "
+        f"{report.cdc_rows:,} 条"
+        f"{f'（与基准 {EXPECTED_SEED_CDC_ROWS} 条完全一致）' if report.cdc_rows == EXPECTED_SEED_CDC_ROWS else f'（基准 >= {EXPECTED_SEED_CDC_ROWS} 条）'}"
+    )
 
     print(f"  [{_status(report.ledger_ok)}] 三届阳光账本恒等式:    {'3/3 账实一致' if report.ledger_ok else '存在差异'}")
     for line in report.ledger_details:
@@ -1050,8 +1145,8 @@ def print_verify_report(report: VerifyReport, *, verbose: bool = False) -> None:
 
     if verbose and report.table_counts:
         print("-" * 78)
-        print("  24 张基础表精确行数明细：")
-        for idx, tbl in enumerate(EXPECTED_24_TABLES, start=1):
+        print("  26 张基础表精确行数明细：")
+        for idx, tbl in enumerate(EXPECTED_26_TABLES, start=1):
             cnt = report.table_counts.get(tbl, -1)
             print(f"    {idx:2d}. {tbl:<26s} {cnt:>8,d} 行")
 
@@ -1081,7 +1176,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="强制重建：即使目标库已包含全部 24 张表，依然重新执行 01/02/03 SQL 脚本",
+        help="强制重建：即使目标库已包含全部 26 张表，依然重新执行 01/02/03 SQL 脚本",
     )
     parser.add_argument(
         "--verify-only",
@@ -1115,7 +1210,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "-v",
         "--verbose",
         action="store_true",
-        help="输出全部 24 张表的逐表行数明细",
+        help="输出全部 26 张表的逐表行数明细",
     )
     return parser
 
@@ -1144,7 +1239,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print("  环境文件: 未检测到 .env（使用进程环境变量 / CLI / 默认配置）")
     mode_label = "只读核验 (--verify-only)" if args.verify_only else (
-        "强制重建 (--force)" if args.force else "幂等初始化（若 24 表齐全则自动跳过）"
+        "强制重建 (--force)" if args.force else "幂等初始化（若 26 表齐全则自动跳过）"
     )
     print(f"  运行模式: {mode_label}")
     print("-" * 78)
@@ -1182,17 +1277,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[ERROR] 缺少核心 SQL 文件：{', '.join(missing_files)}", file=sys.stderr)
                 return 1
 
-            # 幂等保护：目标库已有全部 24 张基础表且未传 --force，自动跳过防止误覆盖
+            # 幂等保护：目标库已有全部 26 张基础表且未传 --force，自动跳过防止误覆盖
             existing_tables = (
                 _get_existing_base_tables(conn, target_db)
                 if _database_exists(conn, target_db)
                 else set()
             )
-            has_all_24 = all(t in existing_tables for t in EXPECTED_24_TABLES)
+            has_all_26 = all(t in existing_tables for t in EXPECTED_26_TABLES)
 
-            if has_all_24 and not args.force:
+            if has_all_26 and not args.force:
                 print(
-                    f"  [SKIP] 目标库 `{target_db}` 已存在全部 24 张基础表且未指定 `--force`，"
+                    f"  [SKIP] 目标库 `{target_db}` 已存在全部 26 张基础表且未指定 `--force`，"
                     f"自动跳过导入以防误覆盖。"
                 )
                 print("         如需清空并重新初始化，请追加 `--force` 参数。")

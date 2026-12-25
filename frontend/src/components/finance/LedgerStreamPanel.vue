@@ -1,9 +1,12 @@
 <script setup>
-import { computed, ref } from 'vue'
-import { Download, ArrowRight, ShieldCheck, Search } from 'lucide-vue-next'
+import { computed, ref, watch } from 'vue'
+import { Download, ArrowRight, ShieldCheck, Search, Calendar, RotateCcw } from 'lucide-vue-next'
 import StatusBadge from '../ui/StatusBadge.vue'
 import EmptyState from '../ui/EmptyState.vue'
 import { api, pushToast } from '../../api/client'
+import { useTableSort } from '../../composables/useTableSort'
+import { usePageSearchShortcut } from '../../composables/usePageSearchShortcut'
+import { isElementVisible } from '../../composables/useFocusTrap'
 import { formatDateTime, formatMoney } from '../../utils/format'
 import { exportLedgerCsv } from '../../utils/financeExport'
 
@@ -13,12 +16,19 @@ const props = defineProps({
   busyKey: { type: String, default: '' },
   identityCheck: { type: Object, default: () => ({}) },
   account: { type: Object, default: () => ({}) },
+  classInfo: { type: Object, default: () => ({}) },
 })
 
 const emit = defineEmits(['update:typeFilter', 'select-transaction'])
 
 const verifyingTamper = ref(false)
 const keyword = ref('')
+const monthFilter = ref('ALL')
+const searchInputRef = ref(null)
+
+usePageSearchShortcut(searchInputRef, {
+  enabled: () => Boolean(searchInputRef.value && isElementVisible(searchInputRef.value)),
+})
 
 const TYPE_OPTIONS = [
   { key: 'ALL', label: '全部流水' },
@@ -30,11 +40,37 @@ function isIncome(tx) {
   return String(tx?.trans_type || '').toUpperCase() === 'INCOME'
 }
 
-const visibleTransactions = computed(() => {
+function extractTxMonthKey(tx) {
+  const raw = String(tx?.trans_ym || tx?.trans_time || '').trim()
+  const match = raw.match(/^(\d{4})[-/](\d{1,2})/)
+  if (!match) return ''
+  return `${match[1]}-${String(match[2]).padStart(2, '0')}`
+}
+
+const availableMonths = computed(() => {
+  const list = Array.isArray(props.transactions) ? props.transactions : []
+  const set = new Set()
+  for (const tx of list) {
+    const mk = extractTxMonthKey(tx)
+    if (mk) set.add(mk)
+  }
+  return Array.from(set).sort((a, b) => b.localeCompare(a))
+})
+
+watch(availableMonths, (months) => {
+  if (monthFilter.value !== 'ALL' && !months.includes(monthFilter.value)) {
+    monthFilter.value = 'ALL'
+  }
+})
+
+const filteredTransactions = computed(() => {
   const list = Array.isArray(props.transactions) ? props.transactions : []
   const q = keyword.value.trim().toLowerCase()
   return list.filter((t) => {
     if (props.typeFilter !== 'ALL' && String(t?.trans_type || '').toUpperCase() !== props.typeFilter) {
+      return false
+    }
+    if (monthFilter.value !== 'ALL' && extractTxMonthKey(t) !== monthFilter.value) {
       return false
     }
     if (!q) return true
@@ -43,10 +79,37 @@ const visibleTransactions = computed(() => {
   })
 })
 
+const {
+  sortKey,
+  sortDir,
+  sortedRows: visibleTransactions,
+  toggleSort,
+  getAriaSort,
+} = useTableSort(filteredTransactions, {
+  defaultKey: '',
+  defaultDir: 'desc',
+  accessors: {
+    trans_time: (t) => t?.trans_time || '',
+    amount: (t) => Math.abs(Number(t?.amount || 0)),
+  },
+})
+
+const isFilteredView = computed(
+  () => monthFilter.value !== 'ALL' || props.typeFilter !== 'ALL' || Boolean(keyword.value.trim()),
+)
+
+function clearFilters() {
+  keyword.value = ''
+  monthFilter.value = 'ALL'
+  if (props.typeFilter !== 'ALL') {
+    emit('update:typeFilter', 'ALL')
+  }
+}
+
 const filteredSubtotals = computed(() => {
   let income = 0
   let expense = 0
-  for (const tx of visibleTransactions.value) {
+  for (const tx of filteredTransactions.value) {
     const amt = Math.abs(Number(tx?.amount || 0))
     if (!Number.isFinite(amt)) continue
     if (isIncome(tx)) income += amt
@@ -54,11 +117,22 @@ const filteredSubtotals = computed(() => {
   }
   const inc = Math.round(income * 100) / 100
   const exp = Math.round(expense * 100) / 100
+  const ascSorted = [...filteredTransactions.value].sort((a, b) => {
+    const idA = Number(a?.trans_id ?? 0)
+    const idB = Number(b?.trans_id ?? 0)
+    if (Number.isFinite(idA) && Number.isFinite(idB) && idA !== idB) return idA - idB
+    return String(a?.trans_time || '').localeCompare(String(b?.trans_time || ''))
+  })
+  const lastTx = ascSorted[ascSorted.length - 1]
+  const endingBalance = lastTx && Number.isFinite(Number(lastTx.balance_after))
+    ? Number(Number(lastTx.balance_after).toFixed(2))
+    : 0
   return {
-    count: visibleTransactions.value.length,
+    count: filteredTransactions.value.length,
     income: inc,
     expense: exp,
     net: Math.round((inc - exp) * 100) / 100,
+    endingBalance,
   }
 })
 
@@ -94,17 +168,47 @@ function operatorLabel(tx) {
   return tx?.operator_name || tx?.counterparty || '系统记账'
 }
 
+function buildFilterPeriodLabel() {
+  const parts = [monthFilter.value === 'ALL' ? '全部月份' : monthFilter.value]
+  if (props.typeFilter === 'INCOME') parts.push('仅收入')
+  else if (props.typeFilter === 'EXPENSE') parts.push('仅支出')
+  const q = keyword.value.trim()
+  if (q) parts.push(`关键词:${q}`)
+  return parts.join(' · ')
+}
+
 function handleExportCsv() {
-  if (!props.transactions.length) {
-    pushToast({ type: 'warning', title: '暂无可导出的流水', message: '当前班级班费台账尚无已入账明细' })
+  if (!filteredTransactions.value.length) {
+    pushToast({
+      type: 'warning',
+      title: '暂无可导出的流水',
+      message: props.transactions.length
+        ? '当前筛选条件下没有符合条件的流水明细'
+        : '当前班级班费台账尚无已入账明细',
+    })
     return
   }
   try {
-    const result = exportLedgerCsv({ transactions: props.transactions, account: props.account })
+    const periodLabel = buildFilterPeriodLabel()
+    const result = exportLedgerCsv({
+      transactions: visibleTransactions.value,
+      account: props.account,
+      classInfo: props.classInfo,
+      className: props.classInfo?.class_name || '',
+      classCode: props.classInfo?.class_code || '',
+      periodLabel,
+      monthKey: monthFilter.value === 'ALL' ? '' : monthFilter.value,
+      summary: {
+        totalIncome: filteredSubtotals.value.income,
+        totalExpense: filteredSubtotals.value.expense,
+        netChange: filteredSubtotals.value.net,
+        endingBalance: filteredSubtotals.value.endingBalance,
+      },
+    })
     pushToast({
       type: 'success',
       title: 'CSV 对账单已导出',
-      message: `已按流水序号升序导出 ${result.rowCount} 笔明细（${result.filename}）`,
+      message: `已导出 ${periodLabel} 共 ${result.rowCount} 笔明细及汇总行（${result.filename}）`,
     })
   } catch {
     pushToast({ type: 'danger', title: '导出 CSV 失败', message: '浏览器文件下载受限，请稍后重试' })
@@ -200,14 +304,25 @@ function onTypeFilterKeydown(event, idx) {
           </button>
         </div>
 
-        <label class="search-wrap" aria-label="检索资金流水">
+        <label class="month-select-wrap" aria-label="按月份筛选资金流水">
+          <Calendar class="month-select-icon" :size="14" aria-hidden="true" />
+          <select v-model="monthFilter" class="ed-select ledger-month-select tabular-nums">
+            <option value="ALL">全部月份</option>
+            <option v-for="m in availableMonths" :key="m" :value="m">{{ m }}</option>
+          </select>
+        </label>
+
+        <label class="search-wrap ledger-search-wrap" aria-label="检索资金流水">
           <Search class="search-icon" :size="14" aria-hidden="true" />
           <input
+            ref="searchInputRef"
             v-model="keyword"
             type="search"
-            class="ed-input search-input"
+            class="ed-input search-input ledger-search-input"
             placeholder="搜索摘要、单号或经办人…"
+            aria-keyshortcuts="/"
           />
+          <kbd v-if="!keyword" class="search-kbd" title="按 / 键快速聚焦搜索" aria-hidden="true">/</kbd>
         </label>
       </div>
 
@@ -231,11 +346,11 @@ function onTypeFilterKeydown(event, idx) {
         <button
           type="button"
           class="ed-btn ed-btn--outline ed-btn--sm"
-          :disabled="transactions.length === 0"
+          :disabled="filteredTransactions.length === 0"
           @click="handleExportCsv"
         >
           <Download :size="14" :stroke-width="2" aria-hidden="true" />
-          <span>导出 CSV</span>
+          <span>{{ isFilteredView ? '导出筛选 CSV' : '导出 CSV' }}</span>
         </button>
       </div>
     </div>
@@ -280,13 +395,61 @@ function onTypeFilterKeydown(event, idx) {
         </colgroup>
         <thead>
           <tr>
-            <th>时间</th>
-            <th>流水单号与摘要</th>
-            <th>类型</th>
-            <th class="num-col">变动金额</th>
-            <th class="num-col">交易后结余</th>
-            <th>经办人</th>
-            <th class="col-arrow-head" aria-label="查看单据凭证" />
+            <th scope="col" :aria-sort="getAriaSort('trans_time')">
+              <button
+                type="button"
+                class="ed-sort-th-btn"
+                :class="{ 'is-active': sortKey === 'trans_time' }"
+                title="按交易时间排序"
+                @click="toggleSort('trans_time', 'desc')"
+              >
+                <span class="ed-sort-th-label">时间</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'trans_time' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'trans_time' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col">流水单号与摘要</th>
+            <th scope="col">类型</th>
+            <th scope="col" class="num-col" :aria-sort="getAriaSort('amount')">
+              <button
+                type="button"
+                class="ed-sort-th-btn is-num"
+                :class="{ 'is-active': sortKey === 'amount' }"
+                title="按变动金额排序"
+                @click="toggleSort('amount', 'desc')"
+              >
+                <span class="ed-sort-th-label">变动金额</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'amount' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'amount' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col" class="num-col">交易后结余</th>
+            <th scope="col">经办人</th>
+            <th scope="col" class="col-arrow-head" aria-label="查看单据凭证" />
           </tr>
         </thead>
         <tbody>
@@ -336,10 +499,21 @@ function onTypeFilterKeydown(event, idx) {
       v-else
       variant="ledger"
       title="暂无资金流水"
-      description="当前筛选条件下尚无已入账的班费收支明细。"
+      :description="isFilteredView ? '当前筛选条件下尚无符合要求的班费收支明细，可清除筛选查看全部流水。' : '当前班级班费台账尚无已入账的收支明细。'"
       compact
       bordered
-    />
+    >
+      <template v-if="isFilteredView" #action>
+        <button
+          type="button"
+          class="ed-btn ed-btn--outline ed-btn--sm"
+          @click="clearFilters"
+        >
+          <RotateCcw :size="13" aria-hidden="true" />
+          <span>清除筛选</span>
+        </button>
+      </template>
+    </EmptyState>
   </section>
 </template>
 
@@ -364,6 +538,25 @@ function onTypeFilterKeydown(event, idx) {
   gap: 10px;
   flex-wrap: wrap;
   min-width: 0;
+}
+.month-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.month-select-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+.ledger-month-select {
+  height: 32px;
+  min-width: 122px;
+  padding: 0 28px 0 28px;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 .ledger-audit-group {
   display: inline-flex;
@@ -411,7 +604,7 @@ function onTypeFilterKeydown(event, idx) {
   padding: 10px 14px;
   background-color: var(--bg-subtle);
   border: 1px solid var(--border-default);
-  border-left: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
 }
 .summary-cells {
   display: inline-flex;
@@ -486,6 +679,92 @@ function onTypeFilterKeydown(event, idx) {
   z-index: 2;
   background-color: var(--bg-subtle);
   box-shadow: inset 0 -1px 0 var(--border-brand-navy), 0 1px 0 rgba(20, 28, 38, 0.06);
+}
+.ledger-search-input {
+  padding-right: 28px;
+}
+.search-kbd {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ink-muted);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  pointer-events: none;
+}
+.ledger-search-wrap:focus-within .search-kbd {
+  opacity: 0;
+}
+.ed-sort-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+  line-height: 1.25;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 1px 2px;
+  margin: -1px -2px;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 150ms var(--ease-snap);
+}
+.ed-sort-th-btn.is-num {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+.ed-sort-th-label {
+  line-height: 1.25;
+}
+.ed-sort-th-icons {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ed-sort-svg {
+  display: block;
+}
+.ed-sort-arrow {
+  fill: var(--ink-faint);
+  opacity: 0.48;
+  transition: fill 150ms var(--ease-snap), opacity 150ms var(--ease-snap);
+}
+.ed-sort-th-btn:hover {
+  color: var(--tech-blue);
+}
+.ed-sort-th-btn:hover .ed-sort-arrow:not(.is-lit) {
+  fill: var(--tech-blue);
+  opacity: 0.72;
+}
+.ed-sort-th-btn.is-active {
+  color: var(--accent);
+}
+.ed-sort-th-btn.is-active .ed-sort-arrow {
+  fill: var(--ink-faint);
+  opacity: 0.28;
+}
+.ed-sort-th-btn.is-active .ed-sort-arrow.is-lit {
+  fill: var(--accent);
+  opacity: 1;
+}
+.ed-sort-th-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .col-time {
   color: var(--ink-secondary);
@@ -605,9 +884,9 @@ function onTypeFilterKeydown(event, idx) {
     padding-right: 8px;
   }
 }
-@media (max-width: 767px) {
+@media (max-width: 960px) {
   .ledger-table {
-    min-width: 720px;
+    min-width: 760px;
   }
 }
 @media (max-width: 640px) {
@@ -625,7 +904,9 @@ function onTypeFilterKeydown(event, idx) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .row-arrow {
+  .row-arrow,
+  .ed-sort-th-btn,
+  .ed-sort-arrow {
     transition: none;
   }
 }

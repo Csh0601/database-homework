@@ -72,8 +72,8 @@ const isCreatePollBusy = computed(() => props.creatingPollBusy || localBusy.crea
 const isRejectBusy = computed(() => props.rejectingBusy || localBusy.reject)
 const isClosePollBusy = computed(() => props.closingPollBusy || localBusy.closePoll)
 
-const applyForm = reactive({ milestone_count: 3, honor_tags: '', achievement_statement: '' })
-const pollForm = reactive({
+const defaultApplyForm = () => ({ milestone_count: 3, honor_tags: '', achievement_statement: '' })
+const defaultPollForm = () => ({
   poll_title: '',
   term_name: '2026-2027学年第一学期',
   poll_category: '校级优秀学生',
@@ -83,6 +83,50 @@ const pollForm = reactive({
   end_time: '2027-01-25T22:00',
   description: '',
 })
+
+const applyForm = reactive(defaultApplyForm())
+const pollForm = reactive(defaultPollForm())
+const applyInitialSnapshot = ref('')
+const pollInitialSnapshot = ref('')
+
+function snapshotApplyForm(f) {
+  return JSON.stringify({
+    milestone_count: Number(f.milestone_count ?? 3),
+    honor_tags: String(f.honor_tags ?? '').trim(),
+    achievement_statement: String(f.achievement_statement ?? '').trim(),
+  })
+}
+
+function snapshotPollForm(f) {
+  return JSON.stringify({
+    poll_title: String(f.poll_title ?? '').trim(),
+    term_name: String(f.term_name ?? '').trim(),
+    poll_category: String(f.poll_category ?? '').trim(),
+    award_quota: Number(f.award_quota ?? 3),
+    max_votes_per_student: Number(f.max_votes_per_student ?? 3),
+    is_anonymous: Boolean(f.is_anonymous),
+    end_time: String(f.end_time ?? '').trim(),
+    description: String(f.description ?? '').trim(),
+  })
+}
+
+const isVoteDirty = computed(() =>
+  Boolean(props.voteTarget && !isVoteBusy.value && voterComment.value.trim().length > 0),
+)
+
+const isApplyDirty = computed(() => {
+  if (!props.showApply || isApplyBusy.value || !applyInitialSnapshot.value) return false
+  return snapshotApplyForm(applyForm) !== applyInitialSnapshot.value
+})
+
+const isCreatePollDirty = computed(() => {
+  if (!props.showCreatePoll || isCreatePollBusy.value || !pollInitialSnapshot.value) return false
+  return snapshotPollForm(pollForm) !== pollInitialSnapshot.value
+})
+
+const isRejectDirty = computed(() =>
+  Boolean(props.rejectTarget && !isRejectBusy.value && rejectRemark.value.trim().length > 0),
+)
 
 function focusRejectTextarea() {
   nextTick(() => {
@@ -102,17 +146,15 @@ watch(() => props.creatingPollBusy, (v) => { if (!v) localBusy.createPoll = fals
 watch(() => props.rejectingBusy, (v) => { if (!v) localBusy.reject = false })
 watch(() => props.closingPollBusy, (v) => { if (!v) localBusy.closePoll = false })
 
-watch(() => props.voteTarget, (v) => {
+watch(() => props.voteTarget, () => {
   localBusy.vote = false
-  if (v) voterComment.value = ''
+  voterComment.value = ''
 })
 watch(() => props.rejectTarget, (v) => {
   localBusy.reject = false
   rejectError.value = ''
-  if (v) {
-    rejectRemark.value = ''
-    focusRejectTextarea()
-  }
+  rejectRemark.value = ''
+  if (v) focusRejectTextarea()
 })
 watch(rejectRemark, () => {
   if (rejectError.value) rejectError.value = ''
@@ -122,23 +164,14 @@ watch(() => props.closePollTarget, () => {
 })
 watch(() => props.showApply, (open) => {
   localBusy.apply = false
-  if (open) Object.assign(applyForm, { milestone_count: 3, honor_tags: '', achievement_statement: '' })
-})
+  Object.assign(applyForm, defaultApplyForm())
+  applyInitialSnapshot.value = open ? snapshotApplyForm(applyForm) : ''
+}, { immediate: true })
 watch(() => props.showCreatePoll, (open) => {
   localBusy.createPoll = false
-  if (open) {
-    Object.assign(pollForm, {
-      poll_title: '',
-      term_name: '2026-2027学年第一学期',
-      poll_category: '校级优秀学生',
-      award_quota: 3,
-      max_votes_per_student: 3,
-      is_anonymous: true,
-      end_time: '2027-01-25T22:00',
-      description: '',
-    })
-  }
-})
+  Object.assign(pollForm, defaultPollForm())
+  pollInitialSnapshot.value = open ? snapshotPollForm(pollForm) : ''
+}, { immediate: true })
 
 function buildCandidateAttr(c) {
   const mentor = formatMentorLabel(c?.mentor_name, '')
@@ -268,7 +301,7 @@ function onConfirmClosePoll() {
 </script>
 
 <template>
-  <BaseModal :model-value="Boolean(voteTarget)" title="确认投出选票" :subtitle="voteSubtitle" max-width="460px" :close-on-overlay="!isVoteBusy" @close="!isVoteBusy && emit('close-vote')">
+  <BaseModal :model-value="Boolean(voteTarget)" title="确认投出选票" :subtitle="voteSubtitle" max-width="460px" :close-on-overlay="!isVoteBusy" :dirty="isVoteDirty" discard-message="已编写匿名推荐语尚未投票，关闭后内容将丢失，确认放弃吗？" @close="!isVoteBusy && emit('close-vote')">
     <form id="voting-cast-form" class="v-modal-form" @submit.prevent="onSubmitVote">
       <div class="field">
         <label class="field-label" for="vote-comment-input">匿名推荐语（选填）</label>
@@ -284,7 +317,7 @@ function onConfirmClosePoll() {
     </template>
   </BaseModal>
 
-  <BaseModal :model-value="showApply" title="自荐参选申报" subtitle="填写代表实绩与事迹陈述，提交后进入资格审查" max-width="580px" :close-on-overlay="!isApplyBusy" @close="!isApplyBusy && emit('close-apply')">
+  <BaseModal :model-value="showApply" title="自荐参选申报" subtitle="填写代表实绩与事迹陈述，提交后进入资格审查" max-width="580px" :close-on-overlay="!isApplyBusy" :dirty="isApplyDirty" discard-message="参选申报信息尚未提交，关闭后填写内容将丢失，确认放弃吗？" @close="!isApplyBusy && emit('close-apply')">
     <form id="voting-apply-form" class="v-modal-form" @submit.prevent="onSubmitApply">
       <div v-if="activePollTitle || applicantName" class="v-target-bar">
         <span class="v-target-tag">评优项目</span>
@@ -330,7 +363,7 @@ function onConfirmClosePoll() {
     </template>
   </BaseModal>
 
-  <BaseModal :model-value="showCreatePoll" title="发起评优项目" subtitle="创建后将立即开放同学自荐申报与民主评议投票" max-width="600px" :close-on-overlay="!isCreatePollBusy" @close="!isCreatePollBusy && emit('close-create-poll')">
+  <BaseModal :model-value="showCreatePoll" title="发起评优项目" subtitle="创建后将立即开放同学自荐申报与民主评议投票" max-width="600px" :close-on-overlay="!isCreatePollBusy" :dirty="isCreatePollDirty" discard-message="评优项目尚未创建，关闭后填写内容将丢失，确认放弃吗？" @close="!isCreatePollBusy && emit('close-create-poll')">
     <form id="voting-create-form" class="v-modal-form" @submit.prevent="onSubmitPoll">
       <div class="form-grid-2">
         <div class="field">
@@ -383,7 +416,7 @@ function onConfirmClosePoll() {
     </template>
   </BaseModal>
 
-  <BaseModal :model-value="Boolean(rejectTarget)" title="驳回参评资格" :subtitle="rejectSubtitle" max-width="490px" :close-on-overlay="!isRejectBusy" @close="!isRejectBusy && emit('close-reject')">
+  <BaseModal :model-value="Boolean(rejectTarget)" title="驳回参评资格" :subtitle="rejectSubtitle" max-width="490px" :close-on-overlay="!isRejectBusy" :dirty="isRejectDirty" discard-message="驳回理由尚未提交，关闭后填写内容将丢失，确认放弃吗？" @close="!isRejectBusy && emit('close-reject')">
     <form id="voting-reject-form" class="v-modal-form" novalidate @submit.prevent="onSubmitReject">
       <div v-if="rejectTarget" class="v-target-bar">
         <span class="v-target-tag">待审候选</span>
@@ -539,7 +572,6 @@ function onConfirmClosePoll() {
   padding: 8px 10px;
   background-color: var(--danger-soft);
   border: 1px solid var(--danger-border);
-  border-left: 3px solid var(--danger);
   color: var(--danger);
   font-size: 12.5px;
   font-weight: 600;

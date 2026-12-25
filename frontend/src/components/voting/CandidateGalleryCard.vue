@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { Check, Sparkles, Award } from 'lucide-vue-next'
 import StatusBadge from '../ui/StatusBadge.vue'
-import { useValuePulse } from '../../composables/useMotion'
+import { useValuePulse, getCappedStaggerMs } from '../../composables/useMotion'
 import { clampNumber, formatMentorLabel, formatMilestoneCount, formatPercent } from '../../utils/format'
 
 const props = defineProps({
@@ -68,10 +68,17 @@ const mentorName = computed(() => formatMentorLabel(props.candidate.mentor_name,
 const milestoneCount = computed(() => formatMilestoneCount(props.candidate.milestone_count))
 const voteCountPulsing = useValuePulse(() => Number(props.candidate.vote_count || 0), 380)
 const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_me), 420)
+const cardMotionStyle = computed(() => ({
+  '--cand-delay': `${getCappedStaggerMs(props.sequenceIndex, 44, 300)}ms`,
+}))
 </script>
 
 <template>
-  <article class="cand-cell" :class="[rankToneClass, { 'is-voted': candidate.voted_by_me }]">
+  <article
+    class="cand-cell"
+    :class="[rankToneClass, { 'is-voted': candidate.voted_by_me }]"
+    :style="cardMotionStyle"
+  >
     <header class="cand-head">
       <div class="cand-rank-block">
         <span v-if="showBackendTally" class="cand-rank display-num" :class="rankToneClass">{{ rankLabel }}</span>
@@ -176,16 +183,33 @@ const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_m
 </template>
 
 <style scoped>
+@keyframes candWaterfallIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .cand-cell {
   position: relative;
-  background-color: var(--bg-elevated);
+  background-color: var(--surface-card);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.65) 0%, rgba(255, 255, 255, 0) 28%);
   padding: 20px 22px 18px;
   display: flex;
   flex-direction: column;
   gap: 13px;
   min-width: 0;
-  --cand-rail-color: var(--tech-blue);
-  transition: background-color 180ms var(--ease-editorial), box-shadow 220ms var(--ease-editorial);
+  --cand-rail-color: var(--brass);
+  --cand-focus-edge: rgba(138, 106, 47, 0.36);
+  animation: candWaterfallIn 340ms var(--ease-out-expo) var(--cand-delay, 0ms) both;
+  transition:
+    transform 210ms var(--ease-out-expo),
+    background-color 180ms var(--ease-editorial),
+    box-shadow 220ms var(--ease-out-expo);
 }
 
 .cand-cell::before {
@@ -194,46 +218,45 @@ const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_m
   top: 0;
   left: 0;
   right: 0;
-  height: 3px;
+  height: 2px;
   background-color: var(--cand-rail-color);
   transform: scaleX(0);
   transform-origin: left center;
   pointer-events: none;
-  transition: transform 220ms var(--ease-editorial), background-color 180ms var(--ease-editorial), box-shadow 220ms var(--ease-editorial);
+  transition: transform 240ms var(--ease-out-expo), background-color 180ms var(--ease-editorial);
 }
 
-.cand-cell.is-rank-1 { --cand-rail-color: var(--accent); }
-.cand-cell.is-rank-2 { --cand-rail-color: var(--tech-blue); }
-.cand-cell.is-rank-3 { --cand-rail-color: var(--brass); }
-.cand-cell.is-rank-other,
-.cand-cell.is-neutral { --cand-rail-color: var(--tech-blue); }
+.cand-cell.is-rank-1 { --cand-rail-color: var(--accent); --cand-focus-edge: rgba(122, 12, 53, 0.40); }
+.cand-cell.is-rank-2 { --cand-rail-color: var(--tech-blue); --cand-focus-edge: rgba(24, 47, 83, 0.34); }
+.cand-cell.is-rank-3 { --cand-rail-color: var(--brass); --cand-focus-edge: rgba(138, 106, 47, 0.42); }
+.cand-cell.is-rank-other { --cand-rail-color: var(--brass); --cand-focus-edge: rgba(138, 106, 47, 0.34); }
+.cand-cell.is-neutral { --cand-rail-color: var(--accent); --cand-focus-edge: rgba(122, 12, 53, 0.32); }
 .cand-cell:hover,
-.cand-cell:focus-within { background-color: var(--bg-canvas); }
+.cand-cell:focus-within {
+  z-index: 2;
+  background-color: var(--surface-hover);
+  transform: translate3d(0, -2px, 0);
+  box-shadow:
+    var(--shadow-inset-top),
+    inset 0 0 0 1px var(--cand-focus-edge),
+    var(--shadow-card-lift);
+}
 .cand-cell:hover::before,
 .cand-cell:focus-within::before { transform: scaleX(1); }
 .cand-cell.is-voted {
-  background-color: rgba(237, 245, 242, 0.42);
-  background-image: linear-gradient(
-    180deg,
-    rgba(31, 106, 88, 0.085) 0%,
-    rgba(237, 245, 242, 0.32) 38%,
-    rgba(237, 245, 242, 0.12) 100%
-  );
-  box-shadow: inset 0 1px 0 rgba(107, 179, 160, 0.28);
+  background-color: var(--jade-soft);
+  --cand-rail-color: var(--jade);
+  --cand-focus-edge: var(--jade-border);
+  box-shadow: var(--shadow-inset-top);
 }
 .cand-cell.is-voted::before {
-  background: linear-gradient(90deg, var(--jade) 0%, #2C8770 46%, var(--jade-bright) 74%, var(--jade) 100%);
-  box-shadow: 0 1px 8px rgba(31, 106, 88, 0.28);
+  background-color: var(--jade);
   transform: scaleX(1);
-}
-.cand-cell.is-voted:hover::before,
-.cand-cell.is-voted:focus-within::before {
-  box-shadow: 0 2px 10px rgba(31, 106, 88, 0.36);
 }
 .cand-cell.is-voted .cand-merit-strip {
   border-color: var(--jade-border);
-  border-left-color: var(--jade);
-  background-color: rgba(255, 255, 255, 0.78);
+  border-top-color: var(--jade);
+  background-color: var(--surface-card);
 }
 
 .cand-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
@@ -243,7 +266,7 @@ const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_m
   line-height: 0.92;
   letter-spacing: -0.04em;
   flex-shrink: 0;
-  transition: color 160ms var(--ease-snap), transform 160ms var(--ease-expo);
+  transition: color 180ms var(--ease-editorial), transform 180ms var(--ease-editorial);
 }
 .cand-rank.is-rank-1 { color: var(--accent); }
 .cand-rank.is-rank-2 { color: var(--tech-blue); }
@@ -296,7 +319,7 @@ const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_m
   padding: 9px 11px;
   background-color: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
-  border-left: 2px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
   min-width: 0;
 }
 
@@ -344,7 +367,13 @@ const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_m
   overflow: hidden;
   overflow-wrap: break-word;
 }
-.cand-quote { padding: 4px 10px; border-left: 2px solid var(--accent); background-color: var(--accent-soft); font-size: 12px; color: var(--ink-secondary); }
+.cand-quote {
+  padding: 5px 10px;
+  border: 1px solid var(--accent-border);
+  background-color: var(--accent-soft);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
 
 .cand-foot {
   padding-top: 13px;
@@ -377,23 +406,23 @@ const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_m
 }
 
 .cand-vote-btn {
-  transition: background-color 120ms var(--ease-snap), color 120ms var(--ease-snap), border-color 120ms var(--ease-snap), transform 90ms var(--ease-snap);
+  transition: background-color 160ms var(--ease-editorial), color 160ms var(--ease-editorial), border-color 160ms var(--ease-editorial), transform 140ms var(--ease-editorial);
 }
 .cand-vote-btn.ed-btn--accent:hover:not(:disabled) { transform: translateY(-1px); }
-.cand-vote-btn:active:not(:disabled) { transform: translateY(1px) scale(0.97); transition-duration: 60ms; }
+.cand-vote-btn:active:not(:disabled) { transform: translateY(1px) scale(0.975); }
 .cand-cell :focus-visible,
 .cand-vote-btn.ed-btn--accent:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .cand-btn-voted {
   background-color: var(--jade-soft);
   color: var(--jade);
   border: 1px solid var(--jade);
-  box-shadow: inset 0 0 0 1px rgba(31, 106, 88, 0.16), 0 1px 3px rgba(31, 106, 88, 0.1);
+  box-shadow: var(--shadow-xs);
   font-weight: 700;
   letter-spacing: 0.04em;
   opacity: 0.98;
 }
 .cand-voted-seal {
-  box-shadow: inset 0 0 0 1px rgba(31, 106, 88, 0.14);
+  border-color: var(--jade-border);
 }
 .cand-btn-exhausted { color: var(--ink-muted); border-color: var(--border-default); background-color: var(--bg-canvas); cursor: not-allowed; }
 
@@ -418,7 +447,7 @@ const votedStampPulsing = useValuePulse(() => Boolean(props.candidate.voted_by_m
 }
 @media (prefers-reduced-motion: reduce) {
   .cand-cell, .cand-cell::before, .cand-rank, .cand-vote-btn { transition: none; }
-  .cand-cell:hover .cand-rank, .cand-cell:focus-within .cand-rank, .cand-vote-btn.ed-btn--accent:hover:not(:disabled), .cand-vote-btn:active:not(:disabled) { transform: none; }
-  .is-stamp-settle { animation: none; }
+  .cand-cell, .is-stamp-settle { animation: none; opacity: 1; }
+  .cand-cell:hover, .cand-cell:focus-within, .cand-cell:hover .cand-rank, .cand-cell:focus-within .cand-rank, .cand-vote-btn.ed-btn--accent:hover:not(:disabled), .cand-vote-btn:active:not(:disabled) { transform: none; }
 }
 </style>

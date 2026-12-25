@@ -1,13 +1,15 @@
 <script setup>
-import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
-import { Copy, Check, Search, Eye } from 'lucide-vue-next'
+import { ref, computed, watch, nextTick } from 'vue'
+import { Copy, Check, Search, Eye, RotateCcw } from 'lucide-vue-next'
 import StatusBadge from '../ui/StatusBadge.vue'
 import EmptyState from '../ui/EmptyState.vue'
-import { pushToast } from '../../api/client'
+import SkeletonLoader from '../ui/SkeletonLoader.vue'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
 import { useCurrentUser } from '../../composables/useCurrentUser'
+import { usePageSearchShortcut } from '../../composables/usePageSearchShortcut'
+import { isElementVisible } from '../../composables/useFocusTrap'
 import {
   clampNumber,
-  copyToClipboard,
   formatMoney,
   formatMoneyCompact,
   formatDate,
@@ -40,6 +42,11 @@ const CHANNEL_ALIAS = {
 
 const { isTeacher: authIsTeacher, isCommittee: authIsCommittee } = useCurrentUser()
 const keyword = ref('')
+const searchInputRef = ref(null)
+
+usePageSearchShortcut(searchInputRef, {
+  enabled: () => Boolean(searchInputRef.value && isElementVisible(searchInputRef.value)),
+})
 
 const isTeacherView = computed(() =>
   props.isTeacher !== null
@@ -133,55 +140,31 @@ function toggleTeacherUnpaidFilter() {
 const unpaidPayments = computed(() => props.payments.filter((p) => !isPaid(p)))
 const unpaidCount = computed(() => unpaidPayments.value.length)
 
-const copiedReminder = ref(false)
-let copyResetTimer = null
-let isUnmounted = false
-
-function clearCopyResetTimer() {
-  if (copyResetTimer !== null) {
-    window.clearTimeout(copyResetTimer)
-    copyResetTimer = null
-  }
-}
+const { copied: copiedReminder, copy: copyReminder, reset: resetCopyReminder } = useCopyFeedback({ duration: 2000 })
 
 watch(
   () => props.selectedBatchId,
   () => {
-    clearCopyResetTimer()
-    copiedReminder.value = false
+    resetCopyReminder()
     keyword.value = ''
   },
 )
 
-onBeforeUnmount(() => {
-  isUnmounted = true
-  clearCopyResetTimer()
-})
-
-async function handleCopyReminder() {
+function handleCopyReminder() {
   if (unpaidCount.value === 0 || !activeBatch.value) return
   const text = buildFeeReminderText({
     batch: activeBatch.value,
     unpaidList: unpaidPayments.value,
     payChannel: activePayChannel.value,
   })
-  const ok = await copyToClipboard(text)
-  if (isUnmounted) return
-  if (ok) {
-    copiedReminder.value = true
-    clearCopyResetTimer()
-    copyResetTimer = window.setTimeout(() => {
-      copyResetTimer = null
-      if (!isUnmounted) copiedReminder.value = false
-    }, 2000)
-    pushToast({
+  return copyReminder(text, {
+    successToast: {
       type: 'success',
       title: '未缴提醒已复制',
       message: `已按宿舍楼栋整理 ${unpaidCount.value} 位待缴同学，可直接粘贴至班级群`,
-    })
-  } else {
-    pushToast({ type: 'warning', title: '请手动复制未缴提醒', message: text })
-  }
+    },
+    errorToast: { type: 'warning', title: '请手动复制未缴提醒', message: text },
+  })
 }
 
 const filterOptions = computed(() => {
@@ -205,6 +188,17 @@ const filteredPayments = computed(() => {
     return hay.includes(q)
   })
 })
+
+const hasActiveFilters = computed(
+  () => props.filter !== 'ALL' || Boolean(keyword.value.trim()),
+)
+
+function clearFilters() {
+  keyword.value = ''
+  if (props.filter !== 'ALL') {
+    emit('update:filter', 'ALL')
+  }
+}
 
 function onBatchKeydown(event, idx) {
   const len = props.batches.length
@@ -289,14 +283,17 @@ function onFilterKeydown(event, idx) {
               {{ opt.label }}
             </button>
           </div>
-          <label class="search-wrap" aria-label="搜索同学学号或姓名">
+          <label class="search-wrap roster-search-wrap" aria-label="搜索同学学号或姓名">
             <Search class="search-icon" :size="14" aria-hidden="true" />
             <input
+              ref="searchInputRef"
               v-model="keyword"
               type="search"
               class="ed-input search-input roster-search"
               placeholder="搜姓名或学号…"
+              aria-keyshortcuts="/"
             />
+            <kbd v-if="!keyword" class="search-kbd" title="按 / 键快速聚焦搜索" aria-hidden="true">/</kbd>
           </label>
         </div>
 
@@ -364,42 +361,30 @@ function onFilterKeydown(event, idx) {
         </div>
       </div>
 
-      <div
+      <SkeletonLoader
         v-if="loadingPayments"
-        class="ed-table-wrap roster-table-wrap"
-        role="status"
-        aria-live="polite"
-        aria-busy="true"
-        aria-label="正在加载批次缴费名册"
+        variant="table"
+        :count="5"
+        label="正在加载批次缴费名册"
+      />
+      <EmptyState
+        v-else-if="filteredPayments.length === 0"
+        variant="ledger"
+        :title="hasActiveFilters ? '当前筛选下无缴费记录' : '暂无缴费名册'"
+        :description="hasActiveFilters ? '可清除姓名搜索或缴费状态筛选，查看本批次全部同学名单。' : '当前收缴批次尚未生成学生缴费记录。'"
+        compact
       >
-        <table class="ed-table roster-table roster-skeleton-table">
-          <thead>
-            <tr>
-              <th class="col-no">学号</th>
-              <th class="col-name">姓名</th>
-              <th class="col-status">状态</th>
-              <th class="col-amount num-col">实缴金额</th>
-              <th class="col-time">缴纳时间</th>
-              <th class="col-channel">缴费渠道</th>
-              <th v-if="!isTeacherView && isCommitteeView" class="col-action num-col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="n in 5" :key="n" aria-hidden="true">
-              <td class="col-no"><div class="skeleton sk-cell sk-cell--no" /></td>
-              <td class="col-name"><div class="skeleton sk-cell sk-cell--name" /></td>
-              <td class="col-status"><div class="skeleton sk-cell sk-cell--badge" /></td>
-              <td class="col-amount num-col"><div class="skeleton sk-cell sk-cell--num" /></td>
-              <td class="col-time"><div class="skeleton sk-cell sk-cell--time" /></td>
-              <td class="col-channel"><div class="skeleton sk-cell sk-cell--channel" /></td>
-              <td v-if="!isTeacherView && isCommitteeView" class="col-action num-col">
-                <div class="skeleton sk-cell sk-cell--action" />
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <EmptyState v-else-if="filteredPayments.length === 0" variant="ledger" title="当前筛选下无缴费记录" compact />
+        <template v-if="hasActiveFilters" #action>
+          <button
+            type="button"
+            class="ed-btn ed-btn--outline ed-btn--sm"
+            @click="clearFilters"
+          >
+            <RotateCcw :size="13" aria-hidden="true" />
+            <span>清除筛选</span>
+          </button>
+        </template>
+      </EmptyState>
       <div v-else class="ed-table-wrap roster-table-wrap">
         <table class="ed-table roster-table">
           <thead>
@@ -564,17 +549,17 @@ function onFilterKeydown(event, idx) {
 }
 .batch-item {
   width: 100%;
+  flex-shrink: 0;
   text-align: left;
   padding: 12px 14px;
   border-bottom: 1px solid var(--hairline);
-  border-left: 3px solid transparent;
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap);
+  transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap), box-shadow 140ms var(--ease-snap);
 }
 .batch-item:hover:not(.is-active) {
   background-color: var(--bg-surface);
@@ -582,7 +567,7 @@ function onFilterKeydown(event, idx) {
 .batch-item.is-active {
   background-color: var(--stage-dark);
   color: var(--stage-ink);
-  border-left-color: var(--accent);
+  box-shadow: inset 0 2px 0 var(--accent-bright);
 }
 .batch-row {
   display: flex;
@@ -635,8 +620,32 @@ function onFilterKeydown(event, idx) {
   flex-wrap: wrap;
 }
 .roster-search {
-  width: 152px;
+  width: 184px;
   height: 32px;
+  padding-right: 26px;
+}
+.search-kbd {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ink-muted);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  pointer-events: none;
+}
+.roster-search-wrap:focus-within .search-kbd {
+  opacity: 0;
 }
 .roster-toolbar-right {
   display: inline-flex;
@@ -662,8 +671,8 @@ function onFilterKeydown(event, idx) {
   flex-wrap: wrap;
   padding: 9px 14px;
   background-color: var(--tech-blue-soft);
+  border-top: 2px solid var(--tech-blue);
   border-bottom: 1px solid var(--tech-blue-border);
-  border-left: 3px solid var(--tech-blue);
   min-width: 0;
 }
 .readonly-bar-copy {
@@ -752,20 +761,6 @@ function onFilterKeydown(event, idx) {
   border-color: var(--jade);
   background-color: var(--jade-soft);
 }
-.roster-skeleton-table td {
-  padding-top: 12px;
-  padding-bottom: 12px;
-}
-.sk-cell {
-  height: 14px;
-}
-.sk-cell--no { width: 76px; }
-.sk-cell--name { width: 58px; }
-.sk-cell--badge { width: 48px; height: 20px; }
-.sk-cell--num { width: 52px; margin-left: auto; }
-.sk-cell--time { width: 96px; }
-.sk-cell--channel { width: 68px; }
-.sk-cell--action { width: 62px; height: 26px; margin-left: auto; }
 .student-cell {
   display: inline-flex;
   align-items: center;
@@ -791,6 +786,9 @@ function onFilterKeydown(event, idx) {
 @media (max-width: 1280px) {
   .fee-roster-grid {
     grid-template-columns: 244px minmax(0, 1fr);
+  }
+  .roster-search {
+    width: 168px;
   }
   .roster-table thead th,
   .roster-table tbody td {
@@ -820,7 +818,7 @@ function onFilterKeydown(event, idx) {
     font-size: 13px;
   }
   .batch-meta {
-    font-size: 11px;
+    font-size: 11.5px;
   }
   .roster-toolbar {
     padding: 10px 12px;
@@ -828,6 +826,10 @@ function onFilterKeydown(event, idx) {
   }
   .roster-search {
     width: 138px;
+    padding-right: 10px;
+  }
+  .search-kbd {
+    display: none;
   }
   .roster-table {
     font-size: 13.5px;

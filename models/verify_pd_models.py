@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SAP PowerDesigner 16.7 三层模型（CDM / LDM / PDM）自动化严苛校验器
+SAP PowerDesigner 16.7 三层模型（CDM / LDM / PDM · v12.0）自动化严苛校验器
 ================================================================================
 校验维度：
   1. XML 语法 100% 合法性及 <?PowerDesigner ...?> 头部签名核验；
   2. 全局 Id="oXX" 唯一性与 <a:ObjectID> UUID 全局唯一性；
   3. 100% 引用完整性与节点类型严格匹配（所有 <o:Tag Ref="oXX"/> 必须存在且标签一致）；
-  4. CDM 业务完整性：22 实体 + 2 带属性 Merise M:N 关联 + 3 条 1:1 DominantRole + 39 条 1:N 唯一命名；
-  5. LDM 逻辑完整性：24 逻辑实体（含 2 个复合主键关联实体）+ 46 条含 RelationshipJoin 的逻辑关系；
-  6. PDM 物理完整性：MySQL 5.0 Target、24 张物理表（257 列）、46 条唯一命名外键引用、12 个复合索引、5 个显式列视图（120 列）；
+  4. CDM 业务完整性：24 实体 + 2 带属性 Merise M:N 关联 + 3 条 1:1 DominantRole + 44 条 1:N 唯一命名；
+  5. LDM 逻辑完整性：26 逻辑实体（含 2 个复合主键关联实体）+ 51 条含 RelationshipJoin 的逻辑关系；
+  6. PDM 物理完整性：MySQL 5.0 Target、26 张物理表（290 列，含 4 个生成列）、51 条唯一命名外键引用、27 个复合索引 + 5 个 FULLTEXT 索引（共 32 个索引）、5 个显式列视图（122 列）；
   7. 敏感学业指标及遗留地名零残留断言：三层模型与生成/校验源码 100% 零敏感词/遗留地名残留；
-  8. 与 database/01_schema_tables.sql 跨层一致性对账（表名、字段集合、关键字段类型、外键约束名、复合索引名）及 02_views_triggers_procs.sql 视图对账；
-  9. 画布几何布局校验：所有节点符号 a:Rect 矩形两两 100% 零重叠并报告最小安全间距。
+  8. 与 database/01_schema_tables.sql 跨层一致性对账（表名、字段集合、关键字段类型、外键约束名、复合索引与全文索引名）及 02_views_triggers_procs.sql 视图对账；
+  9. 画布几何布局校验：所有节点符号 a:Rect 矩形两两 100% 零重叠且最小安全间距 >= 10000。
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ NS = {
     "o": "object",
 }
 
-EXPECTED_22_ENTITIES = {
+EXPECTED_24_ENTITIES = {
     "class_info",
     "student",
     "teacher",
@@ -42,6 +42,7 @@ EXPECTED_22_ENTITIES = {
     "activity_category",
     "activity",
     "activity_registration",
+    "activity_waitlist",
     "checkin_session",
     "checkin_record",
     "activity_summary",
@@ -57,6 +58,7 @@ EXPECTED_22_ENTITIES = {
     "award_vote",
     "class_announcement",
     "sys_audit_change_log",
+    "mentor_consultation",
 }
 
 EXPECTED_2_ASSOCIATIONS = {
@@ -202,7 +204,7 @@ def verify_canvas_non_overlap(
     diagram_elem: ET.Element,
     id_map: Dict[str, ET.Element],
     node_symbol_tags: List[str],
-    min_safe_margin: int = 1500,
+    min_safe_margin: int = 10000,
 ) -> Tuple[int, int]:
     """校验画布上所有实体/关联/表/视图矩形符号两两零重叠，返回 (节点符号数, 最小净间距)。"""
     symbols_container = diagram_elem.find("c:Symbols", NS)
@@ -256,12 +258,12 @@ def verify_cdm(cdm_path: Path) -> Dict[str, int]:
     assert_true("Notation=2" in opts_txt, "CDM: ModelOptionsText 未设置 Notation=2 (E/R + Merise)")
     assert_true("UniqueCode=No" in opts_txt, "CDM: ModelOptionsText 未关闭 DataItem UniqueCode")
 
-    # 1. 校验 22 个实体（21 核心业务实体 + sys_audit_change_log）
+    # 1. 校验 24 个实体（含 sys_audit_change_log、activity_waitlist、mentor_consultation）
     entities = model.findall("c:Entities/o:Entity", NS)
     ent_codes = {e.findtext("a:Code", default="", namespaces=NS) for e in entities}
     assert_true(
-        ent_codes == EXPECTED_22_ENTITIES,
-        f"CDM: 实体集合不匹配! 差异: {ent_codes ^ EXPECTED_22_ENTITIES}",
+        ent_codes == EXPECTED_24_ENTITIES,
+        f"CDM: 实体集合不匹配! 差异: {ent_codes ^ EXPECTED_24_ENTITIES}",
     )
     for e in entities:
         ecode = e.findtext("a:Code", default="", namespaces=NS)
@@ -324,9 +326,9 @@ def verify_cdm(cdm_path: Path) -> Dict[str, int]:
         f"CDM: fee_payment 连接实体错误: {assoc_linked_entities['fee_payment']}",
     )
 
-    # 3. 校验联系 (3 条 1:1 含 DominantRole + 39 条 1:N，且 Name / Code 全局唯一)
+    # 3. 校验联系 (3 条 1:1 含 DominantRole + 44 条 1:N，且 Name / Code 全局唯一)
     rels = model.findall("c:Relationships/o:Relationship", NS)
-    assert_true(len(rels) == 42, f"CDM: 预期 42 条二元联系，实际为 {len(rels)}")
+    assert_true(len(rels) == 47, f"CDM: 预期 47 条二元联系，实际为 {len(rels)}")
     rel_names: Set[str] = set()
     rel_codes: Set[str] = set()
     one_to_one_count = 0
@@ -348,16 +350,27 @@ def verify_cdm(cdm_path: Path) -> Dict[str, int]:
             one_to_many_count += 1
 
     assert_true(one_to_one_count == 3, f"CDM: 预期 3 条 1:1 联系，实际为 {one_to_one_count}")
-    assert_true(one_to_many_count == 39, f"CDM: 预期 39 条 1:N 联系，实际为 {one_to_many_count}")
-    assert_true("fk_student_mentor" in rel_codes, "CDM: 缺少第 39 条 1:N 导师指导联系 fk_student_mentor")
+    assert_true(one_to_many_count == 44, f"CDM: 预期 44 条 1:N 联系，实际为 {one_to_many_count}")
+    expected_v12_rels = {
+        "fk_student_mentor",
+        "fk_leave_return_confirm",
+        "fk_waitlist_activity",
+        "fk_waitlist_student",
+        "fk_consult_student",
+        "fk_consult_mentor",
+    }
+    assert_true(
+        expected_v12_rels.issubset(rel_codes),
+        f"CDM: 缺少预期联系: {expected_v12_rels - rel_codes}",
+    )
 
-    # 4. 校验画布零重叠
+    # 4. 校验画布零重叠与最小净间距 >= 10000
     diag = model.find("c:ConceptualDiagrams/o:ConceptualDiagram", NS)
     assert_true(diag is not None, "CDM: 缺少 o:ConceptualDiagram")
     node_count, min_gap = verify_canvas_non_overlap(
-        "CDM", diag, id_map, ["EntitySymbol", "AssociationSymbol"]
+        "CDM", diag, id_map, ["EntitySymbol", "AssociationSymbol"], min_safe_margin=10000
     )
-    assert_true(node_count == 24, f"CDM: 画布节点符号数应为 24，实际为 {node_count}")
+    assert_true(node_count == 26, f"CDM: 画布节点符号数应为 26，实际为 {node_count}")
 
     return {
         "objects": len(id_map),
@@ -379,12 +392,12 @@ def verify_ldm(ldm_path: Path) -> Dict[str, int]:
     model = root.find("o:RootObject/c:Children/o:Model", NS)
     assert_true(model is not None, "LDM: 缺少 o:Model 节点")
 
-    expected_24 = EXPECTED_22_ENTITIES | set(EXPECTED_2_ASSOCIATIONS.keys())
+    expected_26 = EXPECTED_24_ENTITIES | set(EXPECTED_2_ASSOCIATIONS.keys())
     entities = model.findall("c:Entities/o:Entity", NS)
     ent_codes = {e.findtext("a:Code", default="", namespaces=NS) for e in entities}
     assert_true(
-        ent_codes == expected_24,
-        f"LDM: 24 个逻辑实体集合不匹配! 差异: {ent_codes ^ expected_24}",
+        ent_codes == expected_26,
+        f"LDM: 26 个逻辑实体集合不匹配! 差异: {ent_codes ^ expected_26}",
     )
 
     ldm_entity_attrs: Dict[str, Set[str]] = {}
@@ -423,9 +436,35 @@ def verify_ldm(ldm_path: Path) -> Dict[str, int]:
         "milestone_count" in ldm_entity_attrs.get("award_candidate", set()),
         "LDM: award_candidate 实体缺少 milestone_count 属性",
     )
+    assert_true(
+        {"return_confirm_by", "return_channel", "return_note", "leave_hours"}.issubset(
+            ldm_entity_attrs.get("leave_request", set())
+        ),
+        "LDM: leave_request 实体缺少返校销假核验或 leave_hours 生成列属性",
+    )
+    assert_true(
+        "trans_ym" in ldm_entity_attrs.get("fund_transaction", set()),
+        "LDM: fund_transaction 实体缺少 trans_ym 生成列属性",
+    )
+    assert_true(
+        "remaining_slots" in ldm_entity_attrs.get("activity", set()),
+        "LDM: activity 实体缺少 remaining_slots 生成列属性",
+    )
+    assert_true(
+        "remaining_amount" in ldm_entity_attrs.get("fund_budget", set()),
+        "LDM: fund_budget 实体缺少 remaining_amount 生成列属性",
+    )
+    assert_true(
+        len(ldm_entity_attrs.get("activity_waitlist", set())) == 8,
+        f"LDM: activity_waitlist 应有 8 个属性，实际为 {len(ldm_entity_attrs.get('activity_waitlist', set()))}",
+    )
+    assert_true(
+        len(ldm_entity_attrs.get("mentor_consultation", set())) == 18,
+        f"LDM: mentor_consultation 应有 18 个属性，实际为 {len(ldm_entity_attrs.get('mentor_consultation', set()))}",
+    )
 
     rels = model.findall("c:Relationships/o:Relationship", NS)
-    assert_true(len(rels) == 46, f"LDM: 预期 46 条逻辑联系，实际为 {len(rels)}")
+    assert_true(len(rels) == 51, f"LDM: 预期 51 条逻辑联系，实际为 {len(rels)}")
     rel_codes: Set[str] = set()
     for r in rels:
         rcode = r.findtext("a:Code", default="", namespaces=NS)
@@ -433,12 +472,25 @@ def verify_ldm(ldm_path: Path) -> Dict[str, int]:
         rel_codes.add(rcode)
         joins = r.findall("c:Joins/o:RelationshipJoin", NS)
         assert_true(len(joins) == 1, f"LDM: 联系 {rcode} 缺少 RelationshipJoin")
-    assert_true("fk_student_mentor" in rel_codes, "LDM: 缺少逻辑联系 fk_student_mentor")
+    expected_ldm_rels = {
+        "fk_student_mentor",
+        "fk_leave_return_confirm",
+        "fk_waitlist_activity",
+        "fk_waitlist_student",
+        "fk_consult_student",
+        "fk_consult_mentor",
+    }
+    assert_true(
+        expected_ldm_rels.issubset(rel_codes),
+        f"LDM: 缺少预期逻辑联系: {expected_ldm_rels - rel_codes}",
+    )
 
     diag = model.find("c:LogicalDiagrams/o:LogicalDiagram", NS)
     assert_true(diag is not None, "LDM: 缺少 o:LogicalDiagram")
-    node_count, min_gap = verify_canvas_non_overlap("LDM", diag, id_map, ["EntitySymbol"])
-    assert_true(node_count == 24, f"LDM: 画布节点符号数应为 24，实际为 {node_count}")
+    node_count, min_gap = verify_canvas_non_overlap(
+        "LDM", diag, id_map, ["EntitySymbol"], min_safe_margin=10000
+    )
+    assert_true(node_count == 26, f"LDM: 画布节点符号数应为 26，实际为 {node_count}")
 
     return {
         "objects": len(id_map),
@@ -460,16 +512,18 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
     dbms_code = model.findtext("c:DBMS/o:Shortcut/a:Code", default="", namespaces=NS)
     assert_true(dbms_code == "MYSQL50", f"PDM: DBMS Shortcut Code 应为 MYSQL50，实际为 {dbms_code!r}")
 
-    expected_24 = EXPECTED_22_ENTITIES | set(EXPECTED_2_ASSOCIATIONS.keys())
+    expected_26 = EXPECTED_24_ENTITIES | set(EXPECTED_2_ASSOCIATIONS.keys())
     tables = model.findall("c:Tables/o:Table", NS)
     tbl_codes = {t.findtext("a:Code", default="", namespaces=NS) for t in tables}
     assert_true(
-        tbl_codes == expected_24,
-        f"PDM: 24 张物理表集合不匹配! 差异: {tbl_codes ^ expected_24}",
+        tbl_codes == expected_26,
+        f"PDM: 26 张物理表集合不匹配! 差异: {tbl_codes ^ expected_26}",
     )
 
     total_cols = 0
     index_codes: Set[str] = set()
+    composite_index_codes: Set[str] = set()
+    fulltext_index_codes: Set[str] = set()
     pdm_table_cols: Dict[str, Set[str]] = {}
     pdm_col_types: Dict[Tuple[str, str], str] = {}
 
@@ -488,10 +542,19 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
             icode = idx.findtext("a:Code", default="", namespaces=NS)
             assert_true(icode and icode not in index_codes, f"PDM: 重复索引名 {icode!r}")
             index_codes.add(icode)
+            itype = idx.findtext("a:Type", default="", namespaces=NS).upper()
+            if itype == "FULLTEXT" or icode.startswith("ft_"):
+                assert_true(
+                    itype == "FULLTEXT",
+                    f"PDM: 全文索引 {icode} 缺少 <a:Type>FULLTEXT</a:Type>",
+                )
+                fulltext_index_codes.add(icode)
+            else:
+                composite_index_codes.add(icode)
             icols = idx.findall("c:IndexColumns/o:IndexColumn", NS)
-            assert_true(len(icols) >= 2, f"PDM: 复合索引 {icode} 至少应包含 2 列")
+            assert_true(len(icols) >= 2, f"PDM: 索引 {icode} 至少应包含 2 列")
 
-    assert_true(total_cols == 257, f"PDM: 预期 257 列，实际为 {total_cols}")
+    assert_true(total_cols == 290, f"PDM: 预期 290 列，实际为 {total_cols}")
     for auth_tbl in ("teacher", "student"):
         assert_true(
             pdm_col_types.get((auth_tbl, "password_hash")) == "varchar(255)",
@@ -505,22 +568,78 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
         "milestone_count" in pdm_table_cols.get("award_candidate", set()),
         "PDM: award_candidate 表缺少 milestone_count 列",
     )
+    assert_true(
+        {"return_confirm_by", "return_channel", "return_note", "leave_hours"}.issubset(
+            pdm_table_cols.get("leave_request", set())
+        ),
+        "PDM: leave_request 表缺少返校销假核验列或 leave_hours 生成列",
+    )
+    assert_true(
+        "trans_ym" in pdm_table_cols.get("fund_transaction", set()),
+        "PDM: fund_transaction 表缺少 trans_ym 生成列",
+    )
+    assert_true(
+        "remaining_slots" in pdm_table_cols.get("activity", set()),
+        "PDM: activity 表缺少 remaining_slots 生成列",
+    )
+    assert_true(
+        "remaining_amount" in pdm_table_cols.get("fund_budget", set()),
+        "PDM: fund_budget 表缺少 remaining_amount 生成列",
+    )
+    assert_true(
+        len(pdm_table_cols.get("activity_waitlist", set())) == 8,
+        f"PDM: activity_waitlist 应为 8 列，实际为 {len(pdm_table_cols.get('activity_waitlist', set()))}",
+    )
+    assert_true(
+        len(pdm_table_cols.get("mentor_consultation", set())) == 18,
+        f"PDM: mentor_consultation 应为 18 列，实际为 {len(pdm_table_cols.get('mentor_consultation', set()))}",
+    )
     expected_new_indexes = {
         "idx_activity_status_endtime",
         "idx_student_mentor_status_class_pts",
         "idx_fee_payment_batch_status",
         "idx_expense_claim_status_created",
         "idx_award_vote_voter_cand",
+        "idx_fund_trans_acc_ym_type_amt",
+        "idx_waitlist_act_status_join",
+        "idx_waitlist_stu_status",
+        "idx_consult_mentor_status_time",
+        "idx_consult_stu_time",
+        "idx_act_reg_act_status_stu",
+        "idx_act_reg_stu_status_act",
+        "idx_chkrec_sess_status_stu",
+        "idx_chkrec_stu_status_sess",
+        "idx_feepay_stu_status_batch",
+        "idx_session_act_status_until",
+        "idx_award_poll_status_endtime",
+        "idx_award_poll_class_status",
+        "idx_announce_class_feat_pub",
+        "idx_leave_status_created",
     }
-    assert_true(len(index_codes) == 12, f"PDM: 预期 12 个复合索引，实际为 {len(index_codes)}")
+    expected_fulltext_indexes = {
+        "ft_activity_search",
+        "ft_claim_search",
+        "ft_notice_search",
+        "ft_leave_search",
+        "ft_announce_search",
+    }
     assert_true(
-        expected_new_indexes.issubset(index_codes),
-        f"PDM: 缺少预期复合索引: {expected_new_indexes - index_codes}",
+        len(composite_index_codes) == 27,
+        f"PDM: 预期 27 个复合索引，实际为 {len(composite_index_codes)}",
+    )
+    assert_true(
+        fulltext_index_codes == expected_fulltext_indexes,
+        f"PDM: 5 个 FULLTEXT 索引不匹配: {fulltext_index_codes ^ expected_fulltext_indexes}",
+    )
+    assert_true(len(index_codes) == 32, f"PDM: 预期 32 个索引(27复合+5全文)，实际为 {len(index_codes)}")
+    assert_true(
+        expected_new_indexes.issubset(composite_index_codes),
+        f"PDM: 缺少预期复合索引: {expected_new_indexes - composite_index_codes}",
     )
 
-    # 校验 46 条外键引用
+    # 校验 51 条外键引用
     refs = model.findall("c:References/o:Reference", NS)
-    assert_true(len(refs) == 46, f"PDM: 预期 46 条外键引用，实际为 {len(refs)}")
+    assert_true(len(refs) == 51, f"PDM: 预期 51 条外键引用，实际为 {len(refs)}")
     fk_names: Set[str] = set()
     for r in refs:
         fk_c = r.findtext("a:ForeignKeyConstraintName", default="", namespaces=NS)
@@ -528,9 +647,20 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
         fk_names.add(fk_c)
         joins = r.findall("c:Joins/o:ReferenceJoin", NS)
         assert_true(len(joins) == 1, f"PDM: 外键 {fk_c} 缺少 ReferenceJoin")
-    assert_true("fk_student_mentor" in fk_names, "PDM: 缺少第 46 条外键引用 fk_student_mentor")
+    expected_pdm_fks = {
+        "fk_student_mentor",
+        "fk_leave_return_confirm",
+        "fk_waitlist_activity",
+        "fk_waitlist_student",
+        "fk_consult_student",
+        "fk_consult_mentor",
+    }
+    assert_true(
+        expected_pdm_fks.issubset(fk_names),
+        f"PDM: 缺少预期外键引用: {expected_pdm_fks - fk_names}",
+    )
 
-    # 校验 5 个显式列名视图（共 120 个视图列）
+    # 校验 5 个显式列名视图（共 122 个视图列）
     views = model.findall("c:Views/o:View", NS)
     view_codes = {v.findtext("a:Code", default="", namespaces=NS) for v in views}
     assert_true(
@@ -549,7 +679,26 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
         vcols = v.findall("c:Columns/o:ViewColumn", NS)
         assert_true(len(vcols) >= 10, f"PDM: 视图 {vcode} 显式列数异常 ({len(vcols)})")
         total_view_cols += len(vcols)
-        if vcode == "v_award_poll_leaderboard":
+        if vcode == "v_activity_overview":
+            vcol_codes = [vc.findtext("a:Code", default="", namespaces=NS) for vc in vcols]
+            assert_true(
+                len(vcols) == 34,
+                f"PDM: v_activity_overview 应包含 34 个显式视图列，实际为 {len(vcols)}",
+            )
+            assert_true(
+                {"budget_planned_amount", "waitlist_count"}.issubset(set(vcol_codes)),
+                "PDM: v_activity_overview 缺少 budget_planned_amount 或 waitlist_count 视图列",
+            )
+            assert_true(
+                "GROUP BY aw.activity_id" in vsql and "wl_stat" in vsql,
+                "PDM: v_activity_overview 未同步最新预聚合衍生表 (wl_stat / GROUP BY aw.activity_id) 定义",
+            )
+        elif vcode == "v_class_fund_transparency":
+            assert_true(
+                "GROUP BY ec.budget_id" in vsql and "ec_stat" in vsql,
+                "PDM: v_class_fund_transparency 未同步最新预聚合衍生表 (ec_stat / GROUP BY ec.budget_id) 定义",
+            )
+        elif vcode == "v_award_poll_leaderboard":
             vcol_codes = [vc.findtext("a:Code", default="", namespaces=NS) for vc in vcols]
             assert_true(
                 "milestone_count" in vcol_codes,
@@ -565,7 +714,7 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
                 f"PDM: v_mentor_mentee_overview 应包含 21 个显式视图列，实际为 {len(vcols)}",
             )
 
-    assert_true(total_view_cols == 120, f"PDM: 预期 120 个视图列，实际为 {total_view_cols}")
+    assert_true(total_view_cols == 122, f"PDM: 预期 122 个视图列，实际为 {total_view_cols}")
 
     # 与 database/01_schema_tables.sql (+ Day 1 CDC 迁移脚本) 及 02_views_triggers_procs.sql 逐表逐列对账
     if not skip_sql_check and SQL_SCHEMA_PATH.exists():
@@ -579,16 +728,23 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
         sql_fks = set(
             re.findall(r"CONSTRAINT\s+`?(fk_[a-zA-Z0-9_]+)`?\s+FOREIGN\s+KEY", sql_text, re.IGNORECASE)
         )
-        sql_idxs = set(
-            re.findall(r"(?:CREATE\s+INDEX|INDEX|KEY)\s+`?(idx_[a-zA-Z0-9_]+)`?", sql_text, re.IGNORECASE)
+        sql_composite_idxs = set(
+            re.findall(r"(?:CREATE\s+INDEX|(?<!FULLTEXT\s)(?:INDEX|KEY))\s+`?(idx_[a-zA-Z0-9_]+)`?", sql_text, re.IGNORECASE)
+        )
+        sql_fulltext_idxs = set(
+            re.findall(r"FULLTEXT\s+(?:INDEX|KEY)\s+`?(ft_[a-zA-Z0-9_]+)`?", sql_text, re.IGNORECASE)
         )
         assert_true(
             fk_names == sql_fks,
             f"PDM 与 SQL 外键约束集合不一致: {fk_names ^ sql_fks}",
         )
         assert_true(
-            index_codes == sql_idxs,
-            f"PDM 与 SQL 复合索引集合不一致: {index_codes ^ sql_idxs}",
+            composite_index_codes == sql_composite_idxs,
+            f"PDM 与 SQL 复合索引集合不一致: {composite_index_codes ^ sql_composite_idxs}",
+        )
+        assert_true(
+            fulltext_index_codes == sql_fulltext_idxs,
+            f"PDM 与 SQL FULLTEXT 全文索引集合不一致: {fulltext_index_codes ^ sql_fulltext_idxs}",
         )
         sql_tables_checked: Set[str] = set()
         for m in re.finditer(
@@ -603,7 +759,7 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
                 for line in m.group(2).splitlines()
                 if line.strip()
                 and not line.strip().upper().startswith(
-                    ("PRIMARY ", "PRIMARY(", "UNIQUE ", "CONSTRAINT ", "KEY ", "INDEX ", "--", "REFERENCES ", "ON DELETE", "ON UPDATE", "CHECK ", "CHECK(", ")")
+                    ("PRIMARY ", "PRIMARY(", "UNIQUE ", "CONSTRAINT ", "KEY ", "INDEX ", "FULLTEXT ", "--", "REFERENCES ", "ON DELETE", "ON UPDATE", "CHECK ", "CHECK(", ")")
                 )
             }
             assert_true(
@@ -623,8 +779,8 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
                     f"{pdm_col_types.get((tname, 'password_hash'))} != {pwd_match.group(1).lower()}",
                 )
         assert_true(
-            sql_tables_checked == expected_24,
-            f"SQL 建表集合与 PDM 24 表不一致: {sql_tables_checked ^ expected_24}",
+            sql_tables_checked == expected_26,
+            f"SQL 建表集合与 PDM 26 表不一致: {sql_tables_checked ^ expected_26}",
         )
 
     if not skip_sql_check and SQL_VIEWS_PATH.exists():
@@ -661,9 +817,9 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
     diag = model.find("c:PhysicalDiagrams/o:PhysicalDiagram", NS)
     assert_true(diag is not None, "PDM: 缺少 o:PhysicalDiagram")
     node_count, min_gap = verify_canvas_non_overlap(
-        "PDM", diag, id_map, ["TableSymbol", "ViewSymbol"]
+        "PDM", diag, id_map, ["TableSymbol", "ViewSymbol"], min_safe_margin=10000
     )
-    assert_true(node_count == 29, f"PDM: 画布节点符号数应为 29 (24表+5视图)，实际为 {node_count}")
+    assert_true(node_count == 31, f"PDM: 画布节点符号数应为 31 (26表+5视图)，实际为 {node_count}")
 
     return {
         "objects": len(id_map),
@@ -671,6 +827,8 @@ def verify_pdm(pdm_path: Path, skip_sql_check: bool = False) -> Dict[str, int]:
         "tables": len(tables),
         "columns": total_cols,
         "references": len(refs),
+        "composite_indexes": len(composite_index_codes),
+        "fulltext_indexes": len(fulltext_index_codes),
         "indexes": len(index_codes),
         "views": len(views),
         "view_columns": total_view_cols,
@@ -692,7 +850,7 @@ def main() -> None:
     pdm_res = verify_pdm(MODELS_DIR / "IEEE_Class_Affairs_Platform.pdm", skip_sql_check=xml_only)
 
     print("========================================================================")
-    print("  SAP PowerDesigner 16.7 三层模型全量严苛校验通过 (100% PASS)")
+    print("  SAP PowerDesigner 16.7 三层模型全量严苛校验通过 (v12.0 · 100% PASS)")
     print("========================================================================")
     print(f"  [1] CDM 校验结果: {cdm_res}")
     print(f"  [2] LDM 校验结果: {ldm_res}")
@@ -700,9 +858,9 @@ def main() -> None:
     if xml_only:
         print("  [4] SQL 跨层一致性对账: 已按 --xml-only 跳过外部 SQL 文件对账")
     else:
-        print("  [4] SQL 跨层一致性对账: 24 表(257列)、46 条 fk_* 外键、12 个 idx_* 复合索引、5 视图(120列) 100% 对齐!")
+        print("  [4] SQL 跨层一致性对账: 26 表(290列)、51 条 fk_* 外键、27 个 idx_* 复合索引 + 5 个 ft_* 全文索引、5 视图(122列) 100% 对齐!")
     print("  [5] 敏感指标与遗留地名零残留断言: generate/verify/.cdm/.ldm/.pdm 五文件零残留 100% 通过!")
-    print("  [6] 画布碰撞检测: CDM(24框) / LDM(24框) / PDM(29框) 两两重叠数 = 0!")
+    print("  [6] 画布碰撞检测: CDM(26框) / LDM(26框) / PDM(31框) 两两重叠数 = 0 且最小间距 >= 10000!")
     print("========================================================================")
 
 

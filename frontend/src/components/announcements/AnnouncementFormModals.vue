@@ -34,6 +34,7 @@ const emit = defineEmits([
 const editorMode = ref('write')
 const pubSubmitted = ref(false)
 const touchedPub = ref({})
+const pubInitialSnapshot = ref('')
 const pubForm = reactive({
   announcement_type: 'HONOR',
   title: '',
@@ -45,6 +46,7 @@ const pubForm = reactive({
 const summaryEditorMode = ref('write')
 const summarySubmitted = ref(false)
 const touchedSummary = ref({})
+const summaryInitialSnapshot = ref('')
 const summaryForm = reactive({
   activity_id: null,
   actual_participants: '',
@@ -54,6 +56,38 @@ const summaryForm = reactive({
   highlights: '',
   summary_content: '',
   attachment_name: '',
+})
+
+function snapshotPubForm(f) {
+  return JSON.stringify({
+    announcement_type: String(f.announcement_type ?? 'HONOR'),
+    title: String(f.title ?? '').trim(),
+    summary_excerpt: String(f.summary_excerpt ?? '').trim(),
+    content: String(f.content ?? '').trim(),
+    is_featured: Boolean(f.is_featured),
+  })
+}
+
+function snapshotSummaryForm(f) {
+  return JSON.stringify({
+    actual_participants: String(f.actual_participants ?? '').trim(),
+    attendance_rate: String(f.attendance_rate ?? '').trim(),
+    actual_expense: String(f.actual_expense ?? '').trim(),
+    satisfaction_score: String(f.satisfaction_score ?? '').trim(),
+    highlights: String(f.highlights ?? '').trim(),
+    summary_content: String(f.summary_content ?? '').trim(),
+    attachment_name: String(f.attachment_name ?? '').trim(),
+  })
+}
+
+const isPublishDirty = computed(() => {
+  if (!props.publishOpen || props.submittingPub || !pubInitialSnapshot.value) return false
+  return snapshotPubForm(pubForm) !== pubInitialSnapshot.value
+})
+
+const isSummaryDirty = computed(() => {
+  if (!props.summaryModalOpen || props.submittingSummary || !summaryInitialSnapshot.value) return false
+  return snapshotSummaryForm(summaryForm) !== summaryInitialSnapshot.value
 })
 
 const touchPub = (field) => { touchedPub.value = { ...touchedPub.value, [field]: true } }
@@ -176,13 +210,22 @@ function clampParticipants(raw) {
 }
 
 watch(
-  () => props.publishOpen,
-  (open) => {
+  () => [props.publishOpen, props.editingAnnouncement],
+  ([open, item]) => {
     pubSubmitted.value = false
     touchedPub.value = {}
-    if (!open) return
+    if (!open) {
+      pubInitialSnapshot.value = ''
+      Object.assign(pubForm, {
+        announcement_type: 'HONOR',
+        title: '',
+        summary_excerpt: '',
+        content: '',
+        is_featured: false,
+      })
+      return
+    }
     editorMode.value = 'write'
-    const item = props.editingAnnouncement
     if (item) {
       Object.assign(pubForm, {
         announcement_type: String(item.announcement_type || 'HONOR').toUpperCase(),
@@ -200,19 +243,33 @@ watch(
         is_featured: false,
       })
     }
+    pubInitialSnapshot.value = snapshotPubForm(pubForm)
   },
+  { immediate: true },
 )
 
 watch(
-  () => props.summaryModalOpen,
-  (open) => {
+  () => [props.summaryModalOpen, props.summaryTarget, props.summaryModalMode],
+  ([open, item, mode]) => {
     summarySubmitted.value = false
     touchedSummary.value = {}
-    if (!open || !props.summaryTarget) return
+    if (!open || !item) {
+      summaryInitialSnapshot.value = ''
+      Object.assign(summaryForm, {
+        activity_id: null,
+        actual_participants: '',
+        attendance_rate: '',
+        actual_expense: 0,
+        satisfaction_score: 4.9,
+        highlights: '',
+        summary_content: '',
+        attachment_name: '',
+      })
+      return
+    }
     summaryEditorMode.value = 'write'
-    const item = props.summaryTarget
     const title = item.activity_title || item.title || '班级活动'
-    if (props.summaryModalMode === 'edit') {
+    if (mode === 'edit') {
       Object.assign(summaryForm, {
         activity_id: item.activity_id,
         actual_participants: item.actual_participants ?? '',
@@ -235,7 +292,9 @@ watch(
         attachment_name: '',
       })
     }
+    summaryInitialSnapshot.value = snapshotSummaryForm(summaryForm)
   },
+  { immediate: true },
 )
 
 function closePublishModal() {
@@ -316,6 +375,8 @@ function onSubmitSummary() {
     :subtitle="`操作人：${myDisplayName} · ${activeGradeLabel}`"
     max-width="680px"
     :close-on-overlay="!submittingPub"
+    :dirty="isPublishDirty"
+    :discard-message="isEditingAnnouncement ? '班级公告修改尚未保存，关闭后修改内容将丢失，确认放弃吗？' : '班级公告草稿尚未发布，关闭后编写内容将丢失，确认放弃吗？'"
     @update:model-value="(v) => { if (!submittingPub) emit('update:publishOpen', v) }"
     @close="closePublishModal"
   >
@@ -490,6 +551,8 @@ function onSubmitSummary() {
     :subtitle="`关联活动：${summaryTargetTitle} · 撰稿人：${myDisplayName}`"
     max-width="700px"
     :close-on-overlay="!submittingSummary"
+    :dirty="isSummaryDirty"
+    :discard-message="summaryModalMode === 'edit' ? '活动总结修改尚未保存，关闭后修改内容将丢失，确认放弃吗？' : '活动复盘总结尚未归档，关闭后撰写内容将丢失，确认放弃吗？'"
     @update:model-value="(v) => { if (!submittingSummary) emit('update:summaryModalOpen', v) }"
     @close="closeSummaryModal"
   >
@@ -697,8 +760,8 @@ function onSubmitSummary() {
 
 .field-error {
   margin: 2px 0 0;
-  padding: 4px 8px;
-  border-left: 2px solid var(--accent);
+  padding: 5px 10px;
+  border: 1px solid var(--accent-border);
   background-color: var(--accent-soft);
   color: var(--accent);
   font-size: 12px;
@@ -814,7 +877,7 @@ function onSubmitSummary() {
   padding: 12px 14px;
   background-color: var(--danger-soft);
   border: 1px solid var(--danger-border);
-  border-left: 3px solid var(--accent);
+  border-top: 2px solid var(--accent);
   display: flex;
   flex-direction: column;
   gap: 4px;

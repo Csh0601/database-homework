@@ -65,11 +65,29 @@ const toDatetimeLocal = (raw) => {
 const publishForm = reactive({ ...DEFAULT_FORM, confirm_deadline: buildDefaultConfirmDeadline() })
 const publishSubmitted = ref(false)
 const touchedPublish = ref({})
+const publishInitialSnapshot = ref('')
 const isEditingNotice = computed(() => Boolean(props.editingNotice?.notice_id))
 const activeReaderHtml = computed(() => renderEditorialMarkdown(props.readerNotice?.content || ''))
 const isConfirmingReader = computed(
   () => Boolean(props.readerNotice?.notice_id) && props.confirmingId === props.readerNotice.notice_id,
 )
+
+function snapshotPublishForm(f) {
+  return JSON.stringify({
+    title: String(f.title ?? '').trim(),
+    notice_level: String(f.notice_level ?? ''),
+    category_tag: String(f.category_tag ?? ''),
+    content: String(f.content ?? '').trim(),
+    require_confirm: Boolean(f.require_confirm),
+    confirm_deadline: String(f.confirm_deadline ?? '').trim(),
+    is_pinned: Boolean(f.is_pinned),
+  })
+}
+
+const isPublishDirty = computed(() => {
+  if (!props.publishOpen || props.submittingNotice || !publishInitialSnapshot.value) return false
+  return snapshotPublishForm(publishForm) !== publishInitialSnapshot.value
+})
 
 function touchPublish(field) {
   touchedPublish.value = { ...touchedPublish.value, [field]: true }
@@ -110,7 +128,14 @@ watch(
   ([open, target]) => {
     publishSubmitted.value = false
     touchedPublish.value = {}
-    if (!open) return
+    if (!open) {
+      publishInitialSnapshot.value = ''
+      Object.assign(publishForm, DEFAULT_FORM, {
+        notice_level: props.isTeacher ? 'URGENT' : 'IMPORTANT',
+        confirm_deadline: buildDefaultConfirmDeadline(3),
+      })
+      return
+    }
     if (target?.notice_id) {
       Object.assign(publishForm, {
         title: target.title || '',
@@ -127,6 +152,7 @@ watch(
         confirm_deadline: buildDefaultConfirmDeadline(3),
       })
     }
+    publishInitialSnapshot.value = snapshotPublishForm(publishForm)
   },
   { immediate: true },
 )
@@ -210,7 +236,7 @@ function handleDeleteConfirm() {
             :label="levelLabelMap[readerNotice.notice_level] || '常规通知'"
             size="sm"
           />
-          <span class="reader-cat-tag">{{ readerNotice.category_tag }}</span>
+          <span class="ed-tag is-muted">{{ readerNotice.category_tag }}</span>
           <span v-if="readerNotice.require_confirm && readerNotice.confirm_deadline" class="reader-deadline-tag">
             截止时间：{{ formatDateTime(readerNotice.confirm_deadline) }}
           </span>
@@ -296,6 +322,8 @@ function handleDeleteConfirm() {
     :subtitle="isEditingNotice ? '修改后将立即同步更新至全班同学' : '发布后全班同学可立即看到'"
     max-width="560px"
     :close-on-overlay="!submittingNotice"
+    :dirty="isPublishDirty"
+    :discard-message="isEditingNotice ? '班级通知修改尚未保存，关闭后修改内容将丢失，确认放弃吗？' : '班级通知草稿尚未发布，关闭后编写内容将丢失，确认放弃吗？'"
     @update:model-value="(v) => { if (!submittingNotice) emit('update:publishOpen', v) }"
     @close="closePublishModal"
   >
@@ -491,12 +519,6 @@ function handleDeleteConfirm() {
   min-width: 0;
 }
 
-.reader-cat-tag {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-}
-
 .reader-deadline-tag {
   font-size: 13px;
   color: var(--brass);
@@ -528,6 +550,7 @@ function handleDeleteConfirm() {
   padding: 10px 14px;
   background-color: var(--jade-soft);
   border: 1px solid var(--jade-border);
+  border-top: 2px solid var(--jade);
   color: var(--jade);
   font-size: 14px;
   font-weight: 600;
@@ -569,7 +592,7 @@ function handleDeleteConfirm() {
   padding: 11px 14px;
   background-color: var(--danger-soft);
   border: 1px solid var(--danger-border);
-  border-left: 3px solid var(--accent);
+  border-top: 2px solid var(--accent);
   min-width: 0;
 }
 
@@ -622,8 +645,8 @@ function handleDeleteConfirm() {
 
 .field-error {
   margin: 2px 0 0;
-  padding: 4px 8px;
-  border-left: 2px solid var(--accent);
+  padding: 5px 10px;
+  border: 1px solid var(--accent-border);
   background-color: var(--accent-soft);
   color: var(--accent);
   font-size: 12px;

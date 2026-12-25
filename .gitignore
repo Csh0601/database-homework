@@ -89,3 +89,11 @@ Desktop.ini
 **/.pytest_cache/
 **/.mypy_cache/
 **/.ruff_cache/
+
+# --- Heavy Local Video Builds, Report Builders, Release ZIPs & Personal Reports ---
+demo_video_v12/
+demo_video_practical/
+report_lab04/
+2024140014*.docx
+2024140014*.pdf
+*.zip

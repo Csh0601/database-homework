@@ -1,8 +1,21 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ArrowUpRight, CheckCircle2, FileText, MapPin, Pencil, Ticket, Timer } from 'lucide-vue-next'
+import {
+  AlertCircle,
+  ArrowUpRight,
+  CheckCircle2,
+  FileText,
+  MapPin,
+  Monitor,
+  Pencil,
+  Ticket,
+  Timer,
+  UserMinus,
+  UserPlus,
+} from 'lucide-vue-next'
 import StatusBadge from '../ui/StatusBadge.vue'
 import { clampNumber, formatCountdown } from '../../utils/format'
+import { getCappedStaggerMs } from '../../composables/useMotion'
 
 const props = defineProps({
   activity: { type: Object, required: true },
@@ -25,7 +38,10 @@ const emit = defineEmits([
   'settle',
   'register',
   'cancel',
+  'join-waitlist',
+  'leave-waitlist',
   'open-session',
+  'open-projector',
   'open-detail',
   'open-summary',
   'open-pass',
@@ -33,7 +49,12 @@ const emit = defineEmits([
 ])
 
 const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
-const ATT_MAP = { PRESENT: '已核验入场', LATE: '已核验入场 · 迟到', LEAVE: '公假免签' }
+const ATT_MAP = {
+  PRESENT: '已核验入场',
+  LATE: '已核验入场 · 迟到',
+  LEAVE: '公假免签',
+  ABSENT: '缺勤未签',
+}
 const CAT_LABELS = ['学术科创', '名企参访', '党团思政', '文体联谊', '志愿公益']
 
 function parseLocalTime(raw) {
@@ -193,10 +214,16 @@ const seatProgressRatio = computed(() => {
   return `${cur} / ${max}`
 })
 
+const waitlistCount = computed(() =>
+  clampNumber(props.activity?.waitlist_count, 0, Number.MAX_SAFE_INTEGER, 0),
+)
+
 const seatProgressHint = computed(() => {
   if (isCancelled.value) return '已取消'
   if (isEnded.value) return '已结束'
-  if (isFullCapacity.value) return '已满员'
+  if (isFullCapacity.value) {
+    return waitlistCount.value > 0 ? `已满员 · ${waitlistCount.value} 人候补` : '已满员'
+  }
   return `余 ${remainingSlots.value} 席`
 })
 
@@ -211,6 +238,9 @@ const fillPercent = computed(() => {
   return clampNumber(raw, 0, 100, 0)
 })
 
+const fillScaleX = computed(() => (fillPercent.value / 100).toFixed(4))
+const cardStaggerDelay = computed(() => `${getCappedStaggerMs(props.index, 32, 224)}ms`)
+
 const barToneClass = computed(() => {
   if (isClosed.value) return 'is-ended'
   if (hasActiveCheckin.value) return 'is-live'
@@ -218,25 +248,61 @@ const barToneClass = computed(() => {
   return 'is-tech'
 })
 
-const attendanceLabel = computed(
-  () => ATT_MAP[String(activeSession.value?.my_attendance_status || '').toUpperCase()] || '已核验入场',
+const myCheckinStatus = computed(() =>
+  String(
+    props.activity?.my_checkin_status ||
+      activeSession.value?.my_attendance_status ||
+      props.activity?.latest_session?.my_attendance_status ||
+      '',
+  ).toUpperCase(),
 )
+
+const myCheckinNote = computed(() =>
+  String(
+    props.activity?.my_checkin_note ||
+      activeSession.value?.my_checkin_note ||
+      props.activity?.latest_session?.my_checkin_note ||
+      '',
+  ).trim(),
+)
+
+const isAbsentStatus = computed(() => myCheckinStatus.value === 'ABSENT')
+const isLeaveStatus = computed(() => myCheckinStatus.value === 'LEAVE')
+
+const attendanceLabel = computed(() => ATT_MAP[myCheckinStatus.value] || '已核验入场')
 
 const myCheckedIn = computed(() => {
   if (props.activity?.my_checked_in) return true
   const reg = String(props.activity?.my_reg_status || '').toUpperCase()
-  const activeAtt = String(activeSession.value?.my_attendance_status || '').toUpperCase()
-  const latestAtt = String(props.activity?.latest_session?.my_attendance_status || '').toUpperCase()
-  return (
-    reg === 'CHECKED_IN' ||
-    activeAtt === 'PRESENT' ||
-    activeAtt === 'LATE' ||
-    latestAtt === 'PRESENT' ||
-    latestAtt === 'LATE'
-  )
+  return reg === 'CHECKED_IN' || myCheckinStatus.value === 'PRESENT' || myCheckinStatus.value === 'LATE'
 })
 
 const isRegistered = computed(() => String(props.activity?.my_reg_status || '').toUpperCase() === 'REGISTERED')
+
+const myWaitlistStatus = computed(() => String(props.activity?.my_waitlist_status || '').toUpperCase())
+const myWaitlistPosition = computed(() => {
+  const n = Number(props.activity?.my_waitlist_position)
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null
+})
+const isWaitlistWaiting = computed(() => myWaitlistStatus.value === 'WAITING')
+const isWaitlistPromoted = computed(
+  () => myWaitlistStatus.value === 'PROMOTED' && (isRegistered.value || myCheckedIn.value),
+)
+const canJoinWaitlist = computed(
+  () =>
+    props.canParticipate &&
+    activityStatus.value === 'FULL' &&
+    !isClosed.value &&
+    !isRegistered.value &&
+    !myCheckedIn.value &&
+    !isWaitlistWaiting.value,
+)
+const waitlistBadgeText = computed(() =>
+  myWaitlistPosition.value ? `候补第 ${myWaitlistPosition.value} 位` : '候补排队中',
+)
+const joinWaitlistLabel = computed(() =>
+  waitlistCount.value > 0 ? `加入候补（当前 ${waitlistCount.value} 人排队）` : '加入候补',
+)
 
 const showStudentCheckinTray = computed(
   () => isStudentRole.value && hasActiveCheckin.value && isRegistered.value && !myCheckedIn.value,
@@ -246,6 +312,8 @@ const showTeacherCheckinTray = computed(() => isTeacherRole.value && hasActiveCh
 
 const regBusy = computed(() => Boolean(props.busyMap[`reg_${props.activity.activity_id}`]))
 const cancelBusy = computed(() => Boolean(props.busyMap[`cancel_${props.activity.activity_id}`]))
+const joinWaitlistBusy = computed(() => Boolean(props.busyMap[`wl_join_${props.activity.activity_id}`]))
+const leaveWaitlistBusy = computed(() => Boolean(props.busyMap[`wl_leave_${props.activity.activity_id}`]))
 const checkinBusy = computed(() => Boolean(activeSession.value && props.busyMap[`chk_${activeSession.value.session_id}`]))
 const settleBusy = computed(() => Boolean(activeSession.value && props.busyMap[`settle_${activeSession.value.session_id}`]))
 
@@ -270,7 +338,7 @@ function handleCommitteeSelfCheckin() {
       cardToneClass,
       { 'is-highlighted': highlighted, 'has-live': hasActiveCheckin },
     ]"
-    :style="{ '--card-index': index }"
+    :style="{ '--card-index': index, '--card-stagger-delay': cardStaggerDelay }"
   >
     <header class="card-header-strip">
       <div class="card-date-group">
@@ -285,6 +353,7 @@ function handleCommitteeSelfCheckin() {
           class="card-badge-chip"
           :tone="statusBadgeMeta.tone"
           :dot="statusBadgeMeta.dot"
+          :pulse="false"
           size="sm"
           :label="statusBadgeMeta.label"
         />
@@ -322,7 +391,41 @@ function handleCommitteeSelfCheckin() {
             <CheckCircle2 :size="12" aria-hidden="true" />
             <span>{{ attendanceLabel }}</span>
           </StatusBadge>
+          <StatusBadge
+            v-else-if="canParticipate && isLeaveStatus"
+            class="card-badge-chip"
+            tone="brass"
+            size="sm"
+            label="公假免签"
+            :title="myCheckinNote || '已关联已批请假单，自动免签'"
+          />
+          <StatusBadge
+            v-else-if="canParticipate && isAbsentStatus"
+            class="card-badge-chip"
+            tone="accent"
+            size="sm"
+            :title="myCheckinNote || '考勤结算未到/缺勤'"
+          >
+            <AlertCircle :size="12" aria-hidden="true" />
+            <span>缺勤未签</span>
+          </StatusBadge>
           <StatusBadge v-else-if="canParticipate && isRegistered" class="card-badge-chip" tone="tech" size="sm" label="已报名" />
+          <StatusBadge
+            v-else-if="canParticipate && isWaitlistWaiting"
+            class="card-badge-chip waitlist-rank-chip"
+            tone="brass"
+            dot
+            :pulse="false"
+            size="sm"
+            :label="waitlistBadgeText"
+          />
+          <StatusBadge
+            v-if="canParticipate && isWaitlistPromoted"
+            class="card-badge-chip waitlist-promoted-chip"
+            tone="jade"
+            size="sm"
+            label="候补已转正"
+          />
         </div>
       </div>
 
@@ -336,13 +439,22 @@ function handleCommitteeSelfCheckin() {
         </span>
       </p>
 
+      <p
+        v-if="canParticipate && (isAbsentStatus || isLeaveStatus) && myCheckinNote"
+        class="checkin-feedback-note"
+        :class="isAbsentStatus ? 'is-absent' : 'is-leave'"
+        :title="myCheckinNote"
+      >
+        <span class="truncate">{{ myCheckinNote }}</span>
+      </p>
+
       <div class="seat-meter">
         <div class="seat-meter-head mono-meta tabular-nums">
           <span class="seat-meter-ratio" :class="barToneClass">{{ seatProgressRatio }} 人</span>
           <span class="seat-meter-hint" :class="barToneClass">{{ seatProgressHint }} · {{ Math.round(fillPercent) }}%</span>
         </div>
         <div class="seat-track" aria-hidden="true">
-          <div class="seat-fill" :class="barToneClass" :style="{ width: `${fillPercent}%` }" />
+          <div class="seat-fill" :class="barToneClass" :style="{ '--seat-scale': fillScaleX }" />
         </div>
       </div>
     </div>
@@ -380,6 +492,14 @@ function handleCommitteeSelfCheckin() {
         </span>
         <div class="checkin-tray-actions">
           <button
+            type="button"
+            class="ed-btn ed-btn--tech ed-btn--sm"
+            @click="emit('open-projector')"
+          >
+            <Monitor :size="13" aria-hidden="true" />
+            <span>投屏大屏</span>
+          </button>
+          <button
             v-if="canParticipate && isRegistered && !myCheckedIn"
             type="button"
             class="ed-btn ed-btn--accent ed-btn--sm"
@@ -408,7 +528,17 @@ function handleCommitteeSelfCheckin() {
           </template>
           已签 {{ activeSession?.checked_in_count ?? 0 }} 人
         </span>
-        <StatusBadge tone="tech" size="sm" label="督导只读" />
+        <div class="checkin-tray-actions">
+          <button
+            type="button"
+            class="ed-btn ed-btn--tech ed-btn--sm"
+            @click="emit('open-projector')"
+          >
+            <Monitor :size="13" aria-hidden="true" />
+            <span>投屏大屏</span>
+          </button>
+          <StatusBadge tone="tech" size="sm" label="督导只读" />
+        </div>
       </div>
     </div>
 
@@ -447,6 +577,28 @@ function handleCommitteeSelfCheckin() {
           </template>
 
           <button
+            v-else-if="isWaitlistWaiting && !isClosed"
+            type="button"
+            class="ed-btn ed-btn--outline ed-btn--sm"
+            :disabled="leaveWaitlistBusy"
+            @click="emit('leave-waitlist')"
+          >
+            <UserMinus :size="13" aria-hidden="true" />
+            <span>{{ leaveWaitlistBusy ? '退出中…' : '退出候补' }}</span>
+          </button>
+
+          <button
+            v-else-if="canJoinWaitlist"
+            type="button"
+            class="ed-btn ed-btn--accent ed-btn--sm card-cta-btn"
+            :disabled="joinWaitlistBusy"
+            @click="emit('join-waitlist')"
+          >
+            <UserPlus :size="13" aria-hidden="true" />
+            <span>{{ joinWaitlistBusy ? '入队中…' : joinWaitlistLabel }}</span>
+          </button>
+
+          <button
             v-else-if="isFullCapacity && !isClosed"
             type="button"
             class="ed-btn ed-btn--outline ed-btn--sm btn-full-disabled"
@@ -472,6 +624,26 @@ function handleCommitteeSelfCheckin() {
               @click="emit('open-session')"
             >
               开启签到
+            </button>
+            <button
+              v-if="canJoinWaitlist"
+              type="button"
+              class="ed-btn ed-btn--accent ed-btn--sm"
+              :disabled="joinWaitlistBusy"
+              @click="emit('join-waitlist')"
+            >
+              <UserPlus :size="13" aria-hidden="true" />
+              <span>{{ joinWaitlistBusy ? '入队中…' : joinWaitlistLabel }}</span>
+            </button>
+            <button
+              v-else-if="canParticipate && isWaitlistWaiting"
+              type="button"
+              class="ed-btn ed-btn--outline ed-btn--sm"
+              :disabled="leaveWaitlistBusy"
+              @click="emit('leave-waitlist')"
+            >
+              <UserMinus :size="13" aria-hidden="true" />
+              <span>{{ leaveWaitlistBusy ? '退出中…' : '退出候补' }}</span>
             </button>
             <button
               type="button"
@@ -514,55 +686,98 @@ function handleCommitteeSelfCheckin() {
 <style scoped>
 .activity-poster-card {
   --card-accent: var(--tech-blue);
+  --card-accent-bright: var(--tech-blue-bright);
+  --card-accent-rest: var(--tech-blue-border);
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   background-color: var(--surface-card);
   border: 1px solid var(--border-default);
-  border-top: 3px solid var(--card-accent);
-  box-shadow: var(--shadow-xs);
+  border-top: 2px solid var(--card-accent-rest);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-rest);
   transition:
-    transform 220ms var(--ease-out-quart),
-    border-color 200ms var(--ease-out-quart),
-    box-shadow 220ms var(--ease-out-quart);
+    transform 240ms var(--ease-out-expo),
+    border-color 200ms var(--ease-editorial),
+    box-shadow 240ms var(--ease-editorial);
+}
+
+.activity-poster-card::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  left: -1px;
+  right: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, var(--card-accent) 0%, var(--card-accent-bright) 100%);
+  transform: scaleX(0.26);
+  transform-origin: left center;
+  pointer-events: none;
+  z-index: 2;
+  transition: transform 280ms var(--ease-out-expo);
 }
 
 .activity-poster-card.tone-live {
   --card-accent: var(--jade);
+  --card-accent-bright: var(--jade-bright);
+  --card-accent-rest: var(--jade-border);
+}
+
+.activity-poster-card.tone-live::before {
+  transform: scaleX(0.54);
 }
 
 .activity-poster-card.tone-accent {
   --card-accent: var(--accent);
+  --card-accent-bright: var(--accent-bright);
+  --card-accent-rest: var(--accent-border);
 }
 
 .activity-poster-card.tone-tech {
   --card-accent: var(--tech-blue);
+  --card-accent-bright: var(--tech-blue-bright);
+  --card-accent-rest: var(--tech-blue-border);
 }
 
 .activity-poster-card.tone-ended {
   --card-accent: var(--border-strong);
+  --card-accent-bright: var(--ink-muted);
+  --card-accent-rest: var(--border-default);
   background-color: var(--bg-canvas);
 }
 
-.activity-poster-card:hover {
-  transform: translateY(-3px);
+.activity-poster-card:hover,
+.activity-poster-card:focus-within {
+  transform: translate3d(0, -2px, 0);
   border-color: var(--border-strong);
-  border-top-color: var(--card-accent);
-  box-shadow:
-    0 12px 24px -12px rgba(15, 27, 45, 0.16),
-    0 3px 8px -2px rgba(15, 27, 45, 0.08);
+  box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
 }
 
-.activity-poster-card.tone-live:hover {
+.activity-poster-card:hover::before,
+.activity-poster-card:focus-within::before,
+.activity-poster-card.is-highlighted::before {
+  transform: scaleX(1);
+}
+
+.activity-poster-card.tone-live:hover,
+.activity-poster-card.tone-live:focus-within {
   border-color: var(--jade-border);
-  border-top-color: var(--jade);
+}
+
+.activity-poster-card.tone-accent:hover,
+.activity-poster-card.tone-accent:focus-within {
+  border-color: var(--border-shimmer-wine);
+}
+
+.activity-poster-card.tone-tech:hover,
+.activity-poster-card.tone-tech:focus-within {
+  border-color: var(--border-shimmer-navy);
 }
 
 .activity-poster-card.is-highlighted {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-inset-top), var(--shadow-md);
 }
 
 .card-header-strip {
@@ -572,7 +787,7 @@ function handleCommitteeSelfCheckin() {
   gap: 10px;
   flex-wrap: wrap;
   padding: 10px 18px;
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-canvas);
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -613,6 +828,30 @@ function handleCommitteeSelfCheckin() {
 .card-badge-chip {
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.waitlist-rank-chip {
+  border-top: 2px solid var(--brass);
+  box-shadow:
+    var(--shadow-inset-top),
+    0 2px 6px -3px rgba(138, 106, 47, 0.24);
+  font-variant-numeric: tabular-nums;
+  transition:
+    transform 160ms var(--ease-editorial),
+    border-color 160ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial);
+}
+
+.activity-poster-card:hover .waitlist-rank-chip {
+  transform: translate3d(0, -1px, 0);
+  border-color: var(--brass);
+}
+
+.waitlist-promoted-chip {
+  border-top: 2px solid var(--jade);
+  box-shadow:
+    var(--shadow-inset-top),
+    0 2px 6px -3px rgba(31, 106, 88, 0.22);
 }
 
 .card-cat-label {
@@ -734,7 +973,6 @@ function handleCommitteeSelfCheckin() {
   border-radius: 50%;
   background-color: var(--jade-bright);
   flex-shrink: 0;
-  animation: countdownCorePulse 1.8s var(--ease-out-quart) infinite;
 }
 
 .countdown-pulse-dot::after {
@@ -743,28 +981,19 @@ function handleCommitteeSelfCheckin() {
   inset: 0;
   border-radius: 50%;
   background-color: var(--jade-bright);
+  opacity: 0;
   pointer-events: none;
-  animation: countdownSonarRing 1.8s var(--ease-out-quart) infinite;
-}
-
-@keyframes countdownCorePulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.52;
-  }
+  animation: countdownSonarRing 2.6s var(--ease-editorial) infinite;
 }
 
 @keyframes countdownSonarRing {
   0% {
     transform: scale(1);
-    opacity: 0.72;
+    opacity: 0.38;
   }
-  75%,
+  65%,
   100% {
-    transform: scale(2.8);
+    transform: scale(1.9);
     opacity: 0;
   }
 }
@@ -793,6 +1022,30 @@ function handleCommitteeSelfCheckin() {
 .loc-label {
   min-width: 0;
   flex: 1 1 auto;
+}
+
+.checkin-feedback-note {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 5px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.checkin-feedback-note.is-absent {
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-top: 2px solid var(--accent);
+  color: var(--accent-ink);
+}
+
+.checkin-feedback-note.is-leave {
+  background-color: var(--brass-soft);
+  border: 1px solid var(--brass-border);
+  border-top: 2px solid var(--brass);
+  color: var(--brass);
 }
 
 .seat-meter {
@@ -852,14 +1105,16 @@ function handleCommitteeSelfCheckin() {
 }
 
 .seat-fill {
+  width: 100%;
   height: 100%;
   background-color: var(--tech-blue);
   background-image: linear-gradient(90deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0.24) 100%);
   transform-origin: left center;
+  transform: scaleX(var(--seat-scale, 0));
   animation: seatFillReveal 480ms var(--ease-out-expo) both;
-  animation-delay: min(calc(var(--card-index, 0) * 35ms), 175ms);
+  animation-delay: var(--card-stagger-delay, 0ms);
   transition:
-    width 460ms var(--ease-out-expo),
+    transform 460ms var(--ease-out-expo),
     background-color 200ms var(--ease-out-quart);
 }
 
@@ -868,7 +1123,7 @@ function handleCommitteeSelfCheckin() {
     transform: scaleX(0);
   }
   to {
-    transform: scaleX(1);
+    transform: scaleX(var(--seat-scale, 0));
   }
 }
 
@@ -979,9 +1234,29 @@ function handleCommitteeSelfCheckin() {
   min-width: 0;
 }
 
-.footer-primary-ops > .ed-btn {
+.footer-primary-ops > .ed-btn,
+.checkin-row > .ed-btn,
+.checkin-tray-actions > .ed-btn {
   white-space: nowrap;
   flex-shrink: 0;
+  transition:
+    transform 150ms var(--ease-editorial),
+    background-color 160ms var(--ease-editorial),
+    border-color 160ms var(--ease-editorial),
+    color 160ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial);
+}
+
+.footer-primary-ops > .ed-btn:hover:not(:disabled),
+.checkin-row > .ed-btn:hover:not(:disabled),
+.checkin-tray-actions > .ed-btn:hover:not(:disabled) {
+  transform: translate3d(0, -1px, 0);
+}
+
+.footer-primary-ops > .ed-btn:active:not(:disabled),
+.checkin-row > .ed-btn:active:not(:disabled),
+.checkin-tray-actions > .ed-btn:active:not(:disabled) {
+  transform: translate3d(0, 0, 0) scale(0.975);
 }
 
 .card-cta-btn {
@@ -991,7 +1266,7 @@ function handleCommitteeSelfCheckin() {
 .btn-full-disabled {
   color: var(--ink-muted);
   border-color: var(--border-default);
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-canvas);
   cursor: not-allowed;
 }
 
@@ -1016,7 +1291,13 @@ function handleCommitteeSelfCheckin() {
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: color 160ms var(--ease-out-quart);
+  transition:
+    color 160ms var(--ease-out-quart),
+    transform 150ms var(--ease-editorial);
+}
+
+.detail-link-btn:active {
+  transform: scale(0.975);
 }
 
 .activity-poster-card.tone-accent .detail-link-btn {
@@ -1037,15 +1318,15 @@ function handleCommitteeSelfCheckin() {
 }
 
 .detail-arrow {
-  transition: transform 180ms var(--ease-out-quart);
+  transition: transform 180ms var(--ease-out-expo);
 }
 
 .activity-poster-card:hover .detail-arrow {
-  transform: translate(1px, -1px);
+  transform: translate3d(1px, -1px, 0);
 }
 
 .detail-link-btn:hover .detail-arrow {
-  transform: translate(2px, -2px);
+  transform: translate3d(2px, -2px, 0);
 }
 
 @media (max-width: 560px) {
@@ -1063,14 +1344,18 @@ function handleCommitteeSelfCheckin() {
 
 @media (prefers-reduced-motion: reduce) {
   .activity-poster-card,
+  .activity-poster-card::before,
   .card-title-btn,
+  .waitlist-rank-chip,
   .seat-fill,
+  .footer-primary-ops > .ed-btn,
+  .checkin-row > .ed-btn,
+  .checkin-tray-actions > .ed-btn,
   .detail-link-btn,
   .detail-arrow {
     transition: none;
   }
   .seat-fill,
-  .countdown-pulse-dot,
   .countdown-pulse-dot::after {
     animation: none;
   }
@@ -1078,6 +1363,15 @@ function handleCommitteeSelfCheckin() {
     display: none;
   }
   .activity-poster-card:hover,
+  .activity-poster-card:focus-within,
+  .activity-poster-card:hover .waitlist-rank-chip,
+  .footer-primary-ops > .ed-btn:hover:not(:disabled),
+  .footer-primary-ops > .ed-btn:active:not(:disabled),
+  .checkin-row > .ed-btn:hover:not(:disabled),
+  .checkin-row > .ed-btn:active:not(:disabled),
+  .checkin-tray-actions > .ed-btn:hover:not(:disabled),
+  .checkin-tray-actions > .ed-btn:active:not(:disabled),
+  .detail-link-btn:active,
   .activity-poster-card:hover .detail-arrow,
   .detail-link-btn:hover .detail-arrow {
     transform: none;

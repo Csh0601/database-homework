@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
+import threading
 import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
@@ -14,7 +16,58 @@ import pymysql.cursors
 from fastapi import HTTPException, status
 
 from backend.db import get_db_config, query_all, query_one, record_sql_trace
-from backend.utils import escape_like_pattern, mask_real_name, parse_json_maybe, to_int
+from backend.utils import parse_json_maybe, to_int
+
+logger = logging.getLogger(__name__)
+
+_SCHEMA_DDL_CACHE_TTL_SECONDS = 180.0
+_SCHEMA_DDL_CACHE_LOCK = threading.Lock()
+_SCHEMA_DDL_CACHE: Dict[str, Any] = {
+    "db_name": None,
+    "expires_at": 0.0,
+    "base_topology": None,
+    "safe_table_names": (),
+}
+
+_CDC_TABLE_EXISTS_TTL_SECONDS = 180.0
+_CDC_CACHE_LOCK = threading.Lock()
+_CDC_TABLE_EXISTS_CACHE: Dict[str, Any] = {
+    "db_name": None,
+    "exists": None,
+    "expires_at": 0.0,
+}
+_CDC_AUDIT_CACHE: Dict[str, Any] = {
+    "db_name": None,
+    "fingerprint": None,
+    "report": None,
+}
+
+
+def _deep_clone_payload(obj: Any) -> Any:
+    """深拷贝 JSON 友好嵌套结构（dict/list/tuple），防止调用方修改污染内存缓存。"""
+    obj_type = type(obj)
+    if obj_type is dict:
+        return {k: _deep_clone_payload(v) for k, v in obj.items()}
+    if obj_type is list:
+        return [_deep_clone_payload(v) for v in obj]
+    if obj_type is tuple:
+        return tuple(_deep_clone_payload(v) for v in obj)
+    return obj
+
+
+def _current_db_name() -> str:
+    return str(get_db_config().get("database") or "")
+
+
+def invalidate_kernel_audit_caches() -> None:
+    """清空拓扑 DDL 元数据缓存与 CDC 验真缓存（供测试或主动刷新使用）。"""
+    with _SCHEMA_DDL_CACHE_LOCK:
+        _SCHEMA_DDL_CACHE.update(
+            {"db_name": None, "expires_at": 0.0, "base_topology": None, "safe_table_names": ()}
+        )
+    with _CDC_CACHE_LOCK:
+        _CDC_TABLE_EXISTS_CACHE.update({"db_name": None, "exists": None, "expires_at": 0.0})
+        _CDC_AUDIT_CACHE.update({"db_name": None, "fingerprint": None, "report": None})
 
 
 def open_db_connection(
@@ -47,8 +100,8 @@ VIEWBOX_WIDTH = 1440
 VIEWBOX_HEIGHT = 860
 
 _DOMAIN_SPECS: Tuple[Tuple[str, str, str, str, str, int, int, int, int], ...] = (
-    ("org_core", "组织与学籍核心脊梁", "核心组织域", "班级组织、学籍档案、班委分工、指导教师与 CDC 防篡改审计链中枢", "#D8A243", 40, 377, 1360, 116),
-    ("activity_ops", "活动与考勤域", "活动考勤域", "活动分类、名额防超卖报名、口令签到与复盘归档", "#2DD4BF", 40, 56, 650, 272),
+    ("org_core", "组织与学籍核心脊梁", "核心组织域", "班级组织、学籍档案、班委分工、导师约谈、指导教师与 CDC 防篡改审计链中枢", "#D8A243", 40, 377, 1360, 116),
+    ("activity_ops", "活动与考勤域", "活动考勤域", "活动分类、名额防超卖报名、满员候补递补、口令签到与复盘归档", "#2DD4BF", 40, 56, 650, 272),
     ("finance_ledger", "阳光财务账本域", "财务账本域", "总账恒等、班费收缴、专项预算红线与不可篡改审计流水", "#E54865", 750, 56, 650, 272),
     ("governance_flow", "班务治理与通知域", "治理通知域", "请假销假流转、必读通知督办回执与班级公示专栏", "#60A5FA", 40, 546, 650, 268),
     ("award_democracy", "民主评优投票域", "民主评优域", "评优项目、候选人资格审查、限额匿名投票与窗口排名", "#A78BFA", 750, 546, 650, 268),
@@ -70,19 +123,21 @@ DOMAIN_BLUEPRINTS: Tuple[Dict[str, Any], ...] = tuple(
 )
 DOMAIN_BY_KEY: Dict[str, Dict[str, Any]] = {d["key"]: d for d in DOMAIN_BLUEPRINTS}
 
-# (domain_key, center_x, center_y)；节点 176×64，全 24 张表零重叠
+# (domain_key, center_x, center_y)；节点 176×64，全 26 张表零重叠
 TABLE_LAYOUT_MAP: Dict[str, Tuple[str, int, int]] = {
-    "class_info": ("org_core", 170, 435),
-    "committee_member": ("org_core", 445, 435),
-    "student": ("org_core", 720, 435),
-    "teacher": ("org_core", 995, 435),
-    "sys_audit_change_log": ("org_core", 1270, 435),
-    "activity_category": ("activity_ops", 145, 125),
-    "checkin_session": ("activity_ops", 365, 125),
-    "checkin_record": ("activity_ops", 585, 125),
-    "activity_summary": ("activity_ops", 145, 255),
-    "activity": ("activity_ops", 365, 255),
-    "activity_registration": ("activity_ops", 585, 255),
+    "class_info": ("org_core", 152, 435),
+    "committee_member": ("org_core", 379, 435),
+    "student": ("org_core", 606, 435),
+    "mentor_consultation": ("org_core", 833, 435),
+    "teacher": ("org_core", 1060, 435),
+    "sys_audit_change_log": ("org_core", 1287, 435),
+    "activity_category": ("activity_ops", 145, 124),
+    "checkin_session": ("activity_ops", 365, 124),
+    "checkin_record": ("activity_ops", 585, 124),
+    "activity_summary": ("activity_ops", 145, 204),
+    "activity": ("activity_ops", 365, 204),
+    "activity_registration": ("activity_ops", 585, 204),
+    "activity_waitlist": ("activity_ops", 365, 284),
     "expense_claim": ("finance_ledger", 855, 125),
     "fund_transaction": ("finance_ledger", 1075, 125),
     "fee_payment": ("finance_ledger", 1295, 125),
@@ -120,24 +175,35 @@ TRIGGER_SUMMARIES: Dict[str, str] = {
     "trg_after_activity_reg_insert": "报名后联动：递增活动当前报名人数并在满员时自动切换状态为 FULL",
     "trg_before_activity_reg_update": "退报重报拦截：FOR UPDATE 锁行校验，禁止重报超员、冻结账号或已关闭活动（SIGNAL 45000）",
     "trg_after_activity_reg_update": "状态变更联动：随报名取消/恢复动态维护 current_participants 与满员状态",
+    "trg_after_activity_reg_delete": "报名删除联动：物理删除有效报名记录时同步扣减 current_participants，释出名额后将 FULL 活动恢复为 OPEN",
+    "trg_before_activity_waitlist_insert": "候补入队拦截：校验活动满员状态、截止时间、同班在籍身份与未重复报名/排队规则，非法入队即阻断（SIGNAL 45000）",
+    "trg_before_activity_waitlist_update": "候补状态机守卫：约束排队记录合法流转（仅存储过程授权可转 PROMOTED），校验重入队/取消时间戳与活动状态（SIGNAL 45000）",
     "trg_before_expense_claim_approve": "财务红线拦截：报销终审前强校验预算余额与账户余额，超支即阻断（SIGNAL 45000）",
     "trg_after_expense_claim_approve": "报销终审入账：自动累加预算已用额、扣减总账余额并写入审计流水",
+    "trg_before_fund_budget_update": "预算终审守卫：禁止回退或覆盖已完成终审（APPROVED/REJECTED）的专项预算状态，首次终审自动回填 approved_at（SIGNAL 45000）",
     "trg_before_award_vote_insert": "民主投票拦截：校验评优窗口、候选人资格、严禁候选人自投及单人限额防刷票（SIGNAL 45000）",
     "trg_after_award_vote_insert": "投票回写：实时原子递增 award_candidate.vote_count",
     "trg_before_fund_trans_update": "不可篡改审计锁：绝对禁止 UPDATE 历史班费流水（SIGNAL 45000）",
     "trg_before_fund_trans_delete": "不可篡改审计锁：绝对禁止 DELETE 历史班费流水（SIGNAL 45000）",
+    "trg_before_leave_request_update": "请假状态机守卫：禁止篡改申请人归属及终态非法回退，规范审批与返校销假合法流转（SIGNAL 45000）",
+    "trg_before_mentor_consult_insert": "导师约谈冲突拦截：校验师生归属、在籍状态与时段合法性，行锁阻断同导师/同学生时间窗重叠预约（SIGNAL 45000）",
+    "trg_before_mentor_consult_update": "导师约谈状态机守卫：禁止篡改师生归属与非法状态跃迁，排期微调时复核冲突并自动补齐确认/结项时间戳（SIGNAL 45000）",
     "trg_cdc_after_claim_update": "CDC 审计捕获：报销单状态/金额变更后实时生成前后 JSON 快照并追加 SHA-256 哈希链",
     "trg_cdc_after_budget_update": "CDC 审计捕获：专项预算审批/执行变更后实时追加 JSON CDC 哈希链记录",
     "trg_cdc_after_leave_update": "CDC 审计捕获：请假单审批/销假变更后实时写入防篡改 JSON 审计链",
     "trg_cdc_after_candidate_update": "CDC 审计捕获：评优候选人资格审查变更后实时落盘 JSON CDC 哈希链",
+    "trg_cdc_after_consult_update": "CDC 审计捕获：导师约谈排期确认、结项纪要或取消变更后实时写入防篡改 JSON SHA-256 哈希链",
 }
 
 PROC_PURPOSES: Dict[str, str] = {
     "sp_confirm_fee_payment": "班费收缴确认：事务内校验状态、更新缴费回执并原子写入收入审计流水",
     "sp_register_activity_safe": "高并发防超卖报名：FOR UPDATE 行锁锁定活动记录，支持首次报名与退报恢复",
+    "sp_promote_waitlist_safe": "满员候补原子递补：按 activity → activity_waitlist → activity_registration 全局锁序，将第 1 顺位 WAITING 候补学生原子转正为 REGISTERED",
     "sp_settle_activity_attendance": "考勤一键结算：结合已批准请假单自动判定出勤/请假/缺勤并批量发放积分",
     "sp_student_engagement_ranking": "第二课堂综合活跃度排行：结合 DENSE_RANK() OVER 窗口函数计算全班积分榜",
     "sp_auto_close_expired_activities": "过期自动关停：利用复合索引批量归档已超过截止时间的开放活动与评优投票项目",
+    "sp_cancel_consultation_safe": "导师约谈安全取消：事务内行锁核验操作者身份与约谈状态（REQUESTED/CONFIRMED），原子流转至 CANCELLED 并触发 CDC 审计",
+    "sp_report_back_leave_safe": "请假双通道返校销假：事务内行锁校验学生自销或导师/辅导员核验权限，原子推进已准假单至 REPORTED_BACK 并留痕销假渠道",
 }
 
 FUNCTION_PURPOSES: Dict[str, str] = {
@@ -148,10 +214,13 @@ FUNCTION_PURPOSES: Dict[str, str] = {
 
 INDEX_TO_PRESET: Dict[str, str] = {
     "idx_activity_class_status_time": "activity_hall_desc_idx",
+    "idx_chkrec_sess_status_stu": "checkin_record_covering_rollup",
     "idx_fund_trans_acc_time_type": "fund_ledger_covering_idx",
+    "idx_fund_trans_acc_ym_type_amt": "fund_monthly_trans_ym_covering",
     "idx_leave_stu_status_act": "leave_attendance_covering",
     "idx_student_class_points_status": "student_points_rank_idx",
     "idx_student_mentor_status_class_pts": "view_mentor_lateral_idx",
+    "ft_activity_search": "fulltext_ngram_activity_search",
 }
 
 VIEW_TO_PRESET: Dict[str, str] = {
@@ -299,7 +368,7 @@ EXPLAIN_PRESETS: Tuple[Dict[str, Any], ...] = (
         "idx_student_mentor_status_class_pts",
         "v_mentor_mentee_overview",
         "org_core",
-        "解析第 5 视图 `v_mentor_mentee_overview`：通过复合索引 `idx_student_mentor_status_class_pts(mentor_teacher_id, account_status, class_id, activity_points DESC)` 精准定位导师名下在籍学生后，对 5 路 MySQL 8.0 `LEFT JOIN LATERAL` 相关派生表仅按命中导生局部物化聚合，彻底消除全库 17,769 行明细物化开销。",
+        "解析第 5 视图 `v_mentor_mentee_overview`：通过复合索引 `idx_student_mentor_status_class_pts(mentor_teacher_id, account_status, class_id, activity_points DESC)` 精准定位导师名下在籍学生后，对 5 路 MySQL 8.0 `LEFT JOIN LATERAL` 相关派生表仅按命中导生局部物化聚合，彻底消除全库 23,000+ 行明细物化开销。",
         "ref 命中 idx_student_mentor_status_class_pts · 5 路 LATERAL 局部物化",
         "SELECT student_id, student_no, student_name, class_code, grade_year, activity_points, registered_activity_cnt, attended_session_cnt, pending_leave_cnt, unread_required_notice_cnt, unpaid_fee_cnt\n"
         "FROM v_mentor_mentee_overview\n"
@@ -315,7 +384,7 @@ EXPLAIN_PRESETS: Tuple[Dict[str, Any], ...] = (
         "uk_cand_voter",
         "award_vote",
         "award_democracy",
-        "针对 17,769 行规模下 `award_vote(2,660 行) ⋈ award_candidate` 统计基数估偏退化风险，显式以 `award_candidate ac STRAIGHT_JOIN award_vote av` 锁定小表驱动顺序：先经 `uk_poll_stu` 精确过滤单场候选人，再经 `uk_cand_voter` 覆盖索引局部聚合，彻底消除全表 2,660 行选票索引扫描。",
+        "针对 23,000+ 行规模下 `award_vote(3,550 行) ⋈ award_candidate` 统计基数估偏退化风险，显式以 `award_candidate ac STRAIGHT_JOIN award_vote av` 锁定小表驱动顺序：先经 `uk_poll_stu` 精确过滤单场候选人，再经 `uk_cand_voter` 覆盖索引局部聚合，彻底消除全表 3,550 行选票索引扫描。",
         "STRAIGHT_JOIN 锁定小表驱动 · uk_cand_voter 覆盖索引零回表",
         "SELECT ac.candidate_id, ac.student_id, ac.vote_count, COUNT(av.vote_id) AS verified_votes\n"
         "FROM award_candidate ac\n"
@@ -377,7 +446,7 @@ def _build_explain_ab_specs() -> Dict[str, Dict[str, Any]]:
     out["poll_vote_straight_join"] = {
         "target_index": "STRAIGHT_JOIN (uk_poll_stu -> uk_cand_voter)",
         "ignore_indexes": ("STRAIGHT_JOIN_SMALL_DRIVING",),
-        "baseline_label": "A 组 · 基线态（大表 award_vote 驱动全扫 2,660 票）",
+        "baseline_label": "A 组 · 基线态（大表 award_vote 驱动全扫 3,550 票）",
         "optimized_label": "B 组 · 优化态（STRAIGHT_JOIN 小表驱动 + uk_cand_voter 覆盖索引）",
         "baseline_sql": re.sub(r"\s+", " ", vote_baseline_tpl).strip(),
         "baseline_sql_preview": "EXPLAIN ANALYZE\n" + _render_sql_preview(vote_baseline_tpl, vote_preset["params"]),
@@ -454,8 +523,6 @@ def parse_explain_json(
     flags: Dict[str, Any] = {
         "root_query_cost": None,
         "any_filesort": False,
-        "outer_filesort": False,
-        "any_temp_table": False,
         "uses_windowing": False,
     }
 
@@ -481,10 +548,6 @@ def parse_explain_json(
             if isinstance(sub, dict):
                 if sub.get("using_filesort"):
                     flags["any_filesort"] = True
-                    if depth == 0:
-                        flags["outer_filesort"] = True
-                if sub.get("using_temporary_table"):
-                    flags["any_temp_table"] = True
                 walk(
                     sub,
                     depth,
@@ -501,7 +564,6 @@ def parse_explain_json(
                 w_filesort = bool(w.get("using_filesort"))
                 w_temp = bool(w.get("using_temporary_table"))
                 flags["any_filesort"] = flags["any_filesort"] or w_filesort
-                flags["any_temp_table"] = flags["any_temp_table"] or w_temp
                 window_specs.append(
                     {
                         "name": str(w.get("name") or "<unnamed window>"),
@@ -568,8 +630,6 @@ def parse_explain_json(
             )
 
             if is_materialized and isinstance(mat_subq.get("query_block"), dict):
-                if mat_subq.get("using_temporary_table"):
-                    flags["any_temp_table"] = True
                 walk(mat_subq, depth + 1, False, bool(mat_subq.get("using_temporary_table")))
             walk_subqueries(table_obj, depth + 1)
 
@@ -713,12 +773,24 @@ def _build_fk_edges(
 def _group_columns_by_table(
     column_rows: List[Dict[str, Any]],
     fk_col_lookup: Dict[Tuple[str, str], Dict[str, str]],
-) -> Dict[str, List[Dict[str, Any]]]:
+) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
     columns_by_table: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    generated_columns: List[Dict[str, Any]] = []
     for col in column_rows:
         tname, cname = str(col["table_name"]), str(col["column_name"])
         fk_ref = fk_col_lookup.get((tname, cname))
         col_key = str(col.get("column_key") or "")
+        extra_str = str(col.get("extra") or "")
+        extra_upper = extra_str.upper()
+        gen_expr = str(col.get("generation_expression") or "").strip()
+        is_generated = bool(
+            gen_expr or "VIRTUAL GENERATED" in extra_upper or "STORED GENERATED" in extra_upper
+        )
+        storage_type = (
+            "STORED"
+            if "STORED GENERATED" in extra_upper
+            else ("VIRTUAL" if "VIRTUAL GENERATED" in extra_upper else None)
+        )
         columns_by_table[tname].append(
             {
                 "column_name": cname,
@@ -732,27 +804,65 @@ def _group_columns_by_table(
                 "is_fk": fk_ref is not None,
                 "fk_target": f"{fk_ref['target_table']}.{fk_ref['target_column']}" if fk_ref else None,
                 "column_default": col.get("column_default"),
-                "extra": str(col.get("extra") or ""),
+                "extra": extra_str,
+                "is_generated": is_generated,
+                "generation_expression": gen_expr or None,
                 "comment": str(col.get("column_comment") or ""),
             }
         )
-    return columns_by_table
+        if is_generated:
+            generated_columns.append(
+                {
+                    "table_name": tname,
+                    "column_name": cname,
+                    "domain": _domain_of(tname),
+                    "column_type": str(col.get("column_type") or ""),
+                    "storage_type": storage_type or "VIRTUAL",
+                    "extra": extra_str,
+                    "generation_expression": gen_expr,
+                    "comment": str(col.get("column_comment") or ""),
+                }
+            )
+    return columns_by_table, generated_columns
 
 
 def _build_composite_indexes(
     stat_rows: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
     idx_grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    ft_grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for row in stat_rows:
         tname, iname = str(row["table_name"]), str(row["index_name"])
+        itype = str(row.get("index_type") or "BTREE").upper()
         gkey = (tname, iname)
+        if itype == "FULLTEXT":
+            if gkey not in ft_grouped:
+                ft_grouped[gkey] = {
+                    "index_name": iname,
+                    "table_name": tname,
+                    "domain": _domain_of(tname),
+                    "index_type": "FULLTEXT",
+                    "parser": "ngram",
+                    "index_comment": str(row.get("index_comment") or ""),
+                    "preset_id": INDEX_TO_PRESET.get(iname),
+                    "columns": [],
+                }
+            ft_grouped[gkey]["columns"].append(
+                {
+                    "seq": to_int(row.get("seq_in_index")),
+                    "column_name": str(row["column_name"]),
+                    "nullable": str(row.get("nullable") or ""),
+                }
+            )
+            continue
+
         if gkey not in idx_grouped:
             non_unique = int(row["non_unique"]) if row.get("non_unique") is not None else 1
             idx_grouped[gkey] = {
                 "index_name": iname,
                 "table_name": tname,
                 "domain": _domain_of(tname),
-                "index_type": str(row.get("index_type") or "BTREE"),
+                "index_type": itype,
                 "non_unique": non_unique,
                 "is_unique": non_unique == 0,
                 "index_comment": str(row.get("index_comment") or ""),
@@ -782,7 +892,17 @@ def _build_composite_indexes(
         item["key_expression"] = "(" + ", ".join(f"{c['column_name']} {c['direction']}" for c in cols) + ")"
         composite_indexes.append(item)
         indexes_by_table[item["table_name"]].append(item)
-    return composite_indexes, indexes_by_table
+
+    fulltext_indexes: List[Dict[str, Any]] = []
+    for item in ft_grouped.values():
+        cols = sorted(item["columns"], key=lambda c: c["seq"])
+        item["columns"] = cols
+        item["column_count"] = len(cols)
+        item["key_expression"] = (
+            "(" + ", ".join(c["column_name"] for c in cols) + ") WITH PARSER ngram"
+        )
+        fulltext_indexes.append(item)
+    return composite_indexes, indexes_by_table, fulltext_indexes
 
 
 def _build_triggers_and_checks(
@@ -916,11 +1036,6 @@ def _build_routines(
     return procedures, functions
 
 
-def _build_procedures(routine_param_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    procedures, _ = _build_routines(routine_param_rows)
-    return procedures
-
-
 def _build_events(event_rows: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     for ev in event_rows or []:
@@ -956,8 +1071,8 @@ def assemble_schema_topology(
 ) -> Dict[str, Any]:
     """将 information_schema 元数据与精确行数组装为 SVG 拓扑载荷。"""
     edges, fk_col_lookup, outgoing_fk, incoming_fk = _build_fk_edges(fk_rows)
-    columns_by_table = _group_columns_by_table(column_rows, fk_col_lookup)
-    composite_indexes, indexes_by_table = _build_composite_indexes(stat_rows)
+    columns_by_table, generated_columns = _group_columns_by_table(column_rows, fk_col_lookup)
+    composite_indexes, indexes_by_table, fulltext_indexes = _build_composite_indexes(stat_rows)
     triggers, triggers_by_table, checks_by_table = _build_triggers_and_checks(trigger_rows, check_rows)
     views = _build_views(view_rows, base_table_names)
     procedures, functions = _build_routines(routine_param_rows)
@@ -1029,7 +1144,7 @@ def assemble_schema_topology(
     return {
         "summary": {
             "database": "class_affairs_db",
-            "schema_version": "v11.0.0",
+            "schema_version": "v12.0.0",
             "engine": "MySQL 8.0 InnoDB",
             "viewbox": {"width": VIEWBOX_WIDTH, "height": VIEWBOX_HEIGHT},
             "table_count": len(tables),
@@ -1039,6 +1154,8 @@ def assemble_schema_topology(
             "intra_domain_fk_count": intra_fk_count,
             "cross_domain_fk_count": len(edges) - intra_fk_count,
             "composite_index_count": len(composite_indexes),
+            "fulltext_index_count": len(fulltext_indexes),
+            "generated_column_count": len(generated_columns),
             "view_count": len(views),
             "trigger_count": len(triggers),
             "procedure_count": len(procedures),
@@ -1052,6 +1169,8 @@ def assemble_schema_topology(
         "tables": tables,
         "edges": edges,
         "composite_indexes": composite_indexes,
+        "fulltext_indexes": fulltext_indexes,
+        "generated_columns": generated_columns,
         "views": views,
         "triggers": triggers,
         "procedures": procedures,
@@ -1059,6 +1178,252 @@ def assemble_schema_topology(
         "events": events,
         "explain_presets": get_public_preset_catalog(),
     }
+
+
+def _fetch_schema_ddl_metadata() -> Tuple[Dict[str, Any], Tuple[str, ...]]:
+    """查询 9 项静态 information_schema DDL 元数据并预组装静态拓扑骨架。"""
+    table_rows = query_all(
+        """
+        SELECT
+            TABLE_NAME AS table_name, ENGINE AS engine, TABLE_ROWS AS approx_rows,
+            DATA_LENGTH AS data_length, INDEX_LENGTH AS index_length,
+            AUTO_INCREMENT AS auto_increment, TABLE_COLLATION AS table_collation,
+            TABLE_COMMENT AS table_comment
+        FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_TYPE = 'BASE TABLE'
+          AND LEFT(TABLE_NAME, 5) <> '_tmp_'
+        ORDER BY TABLE_NAME ASC
+        """,
+        tag="Q1: 读取基表元数据 (information_schema.TABLES)",
+    )
+
+    base_table_names = [str(r["table_name"]) for r in table_rows]
+    safe_table_names = [t for t in base_table_names if SAFE_IDENT_RE.fullmatch(t) and t in TABLE_LAYOUT_MAP]
+    for t in base_table_names:
+        if t not in safe_table_names and SAFE_IDENT_RE.fullmatch(t):
+            safe_table_names.append(t)
+
+    column_rows = query_all(
+        """
+        SELECT
+            c.TABLE_NAME AS table_name, c.COLUMN_NAME AS column_name,
+            c.ORDINAL_POSITION AS ordinal_position, c.COLUMN_TYPE AS column_type,
+            c.DATA_TYPE AS data_type, c.IS_NULLABLE AS is_nullable,
+            c.COLUMN_KEY AS column_key, c.COLUMN_DEFAULT AS column_default,
+            c.EXTRA AS extra, c.GENERATION_EXPRESSION AS generation_expression,
+            c.COLUMN_COMMENT AS column_comment
+        FROM information_schema.COLUMNS c
+        JOIN information_schema.TABLES t
+          ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+        WHERE c.TABLE_SCHEMA = DATABASE()
+          AND t.TABLE_TYPE = 'BASE TABLE'
+          AND LEFT(t.TABLE_NAME, 5) <> '_tmp_'
+        ORDER BY c.TABLE_NAME ASC, c.ORDINAL_POSITION ASC
+        """,
+        tag="Q2: 读取字段结构与生成列定义 (information_schema.COLUMNS)",
+    )
+
+    fk_rows = query_all(
+        """
+        SELECT
+            kcu.CONSTRAINT_NAME AS constraint_name, kcu.TABLE_NAME AS source_table,
+            kcu.COLUMN_NAME AS source_column, kcu.REFERENCED_TABLE_NAME AS target_table,
+            kcu.REFERENCED_COLUMN_NAME AS target_column,
+            rc.UPDATE_RULE AS update_rule, rc.DELETE_RULE AS delete_rule
+        FROM information_schema.KEY_COLUMN_USAGE kcu
+        JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+          ON kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA
+         AND kcu.TABLE_NAME = rc.TABLE_NAME
+         AND kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME
+        WHERE kcu.TABLE_SCHEMA = DATABASE() AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+        ORDER BY kcu.TABLE_NAME ASC, kcu.CONSTRAINT_NAME ASC, kcu.ORDINAL_POSITION ASC
+        """,
+        tag="Q3: 读取外键拓扑与级联策略 (KEY_COLUMN_USAGE ⋈ REFERENTIAL_CONSTRAINTS)",
+    )
+
+    stat_rows = query_all(
+        """
+        SELECT
+            TABLE_NAME AS table_name, INDEX_NAME AS index_name, NON_UNIQUE AS non_unique,
+            INDEX_TYPE AS index_type, SEQ_IN_INDEX AS seq_in_index, COLUMN_NAME AS column_name,
+            COLLATION AS collation, CARDINALITY AS cardinality, NULLABLE AS nullable,
+            INDEX_COMMENT AS index_comment
+        FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND (INDEX_NAME LIKE %s OR INDEX_TYPE = 'FULLTEXT')
+        ORDER BY TABLE_NAME ASC, INDEX_NAME ASC, SEQ_IN_INDEX ASC
+        """,
+        ("idx_%",),
+        tag="Q4: 读取 27 复合索引与 5 FULLTEXT ngram 全文索引 (information_schema.STATISTICS)",
+    )
+
+    view_rows = query_all(
+        """
+        SELECT
+            TABLE_NAME AS view_name, VIEW_DEFINITION AS view_definition,
+            CHECK_OPTION AS check_option, IS_UPDATABLE AS is_updatable,
+            SECURITY_TYPE AS security_type
+        FROM information_schema.VIEWS
+        WHERE TABLE_SCHEMA = DATABASE()
+        ORDER BY TABLE_NAME ASC
+        """,
+        tag="Q5: 读取业务视图定义 (information_schema.VIEWS)",
+    )
+
+    trigger_rows = query_all(
+        """
+        SELECT
+            TRIGGER_NAME AS trigger_name, EVENT_MANIPULATION AS event_manipulation,
+            EVENT_OBJECT_TABLE AS event_object_table, ACTION_TIMING AS action_timing,
+            ACTION_ORDER AS action_order, ACTION_STATEMENT AS action_statement
+        FROM information_schema.TRIGGERS
+        WHERE TRIGGER_SCHEMA = DATABASE()
+        ORDER BY EVENT_OBJECT_TABLE ASC, ACTION_TIMING ASC, ACTION_ORDER ASC, TRIGGER_NAME ASC
+        """,
+        tag="Q6: 读取业务约束与审计触发器 (information_schema.TRIGGERS)",
+    )
+
+    routine_param_rows = query_all(
+        """
+        SELECT
+            r.ROUTINE_NAME AS routine_name, r.ROUTINE_TYPE AS routine_type,
+            r.DTD_IDENTIFIER AS return_type, r.IS_DETERMINISTIC AS is_deterministic,
+            r.ROUTINE_DEFINITION AS routine_definition, r.SQL_DATA_ACCESS AS sql_data_access,
+            r.SECURITY_TYPE AS security_type, r.ROUTINE_COMMENT AS routine_comment,
+            p.ORDINAL_POSITION AS ordinal_position, p.PARAMETER_MODE AS parameter_mode,
+            p.PARAMETER_NAME AS parameter_name, p.DTD_IDENTIFIER AS param_type
+        FROM information_schema.ROUTINES r
+        LEFT JOIN information_schema.PARAMETERS p
+          ON p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA
+         AND p.SPECIFIC_NAME = r.ROUTINE_NAME
+         AND p.ROUTINE_TYPE = r.ROUTINE_TYPE
+         AND p.ORDINAL_POSITION > 0
+        WHERE r.ROUTINE_SCHEMA = DATABASE() AND r.ROUTINE_TYPE IN ('PROCEDURE', 'FUNCTION')
+        ORDER BY FIELD(r.ROUTINE_TYPE, 'PROCEDURE', 'FUNCTION'), r.ROUTINE_NAME ASC, p.ORDINAL_POSITION ASC
+        """,
+        tag="Q7: 读取存储过程与存储函数及参数签名 (ROUTINES ⋈ PARAMETERS)",
+    )
+
+    check_rows = query_all(
+        """
+        SELECT
+            tc.TABLE_NAME AS table_name, tc.CONSTRAINT_NAME AS constraint_name,
+            cc.CHECK_CLAUSE AS check_clause
+        FROM information_schema.TABLE_CONSTRAINTS tc
+        JOIN information_schema.CHECK_CONSTRAINTS cc
+          ON tc.CONSTRAINT_SCHEMA = cc.CONSTRAINT_SCHEMA
+         AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
+        WHERE tc.TABLE_SCHEMA = DATABASE() AND tc.CONSTRAINT_TYPE = 'CHECK'
+        ORDER BY tc.TABLE_NAME ASC, tc.CONSTRAINT_NAME ASC
+        """,
+        tag="Q8: 读取 CHECK 约束规则 (TABLE_CONSTRAINTS ⋈ CHECK_CONSTRAINTS)",
+    )
+
+    event_rows = query_all(
+        """
+        SELECT
+            EVENT_NAME AS event_name, EVENT_TYPE AS event_type,
+            INTERVAL_VALUE AS interval_value, INTERVAL_FIELD AS interval_field,
+            STATUS AS status, EVENT_COMMENT AS event_comment,
+            EVENT_DEFINITION AS event_definition
+        FROM information_schema.EVENTS
+        WHERE EVENT_SCHEMA = DATABASE()
+        ORDER BY EVENT_NAME ASC
+        """,
+        tag="Q9: 读取定时调度事件 (information_schema.EVENTS)",
+    )
+
+    base_topology = assemble_schema_topology(
+        table_rows=table_rows,
+        base_table_names=base_table_names,
+        exact_row_map={},
+        column_rows=column_rows,
+        fk_rows=fk_rows,
+        stat_rows=stat_rows,
+        view_rows=view_rows,
+        trigger_rows=trigger_rows,
+        routine_param_rows=routine_param_rows,
+        check_rows=check_rows,
+        event_rows=event_rows,
+    )
+    return base_topology, tuple(safe_table_names)
+
+
+def _query_exact_table_row_counts(safe_table_names: Tuple[str, ...]) -> Dict[str, int]:
+    """实时执行单条 UNION ALL COUNT(*) 统计全部基表精确行数。"""
+    if not safe_table_names:
+        return {}
+    union_sql = " UNION ALL ".join(
+        f"SELECT '{t}' AS table_name, COUNT(*) AS exact_rows FROM `{t}`" for t in safe_table_names
+    )
+    count_rows = query_all(union_sql, tag="Q1b: 精确实时统计基表行数 (UNION ALL COUNT)")
+    return {str(r["table_name"]): to_int(r.get("exact_rows")) for r in count_rows}
+
+
+def get_schema_topology_payload(*, force_refresh: bool = False) -> Dict[str, Any]:
+    """获取数据库内核拓扑载荷：9 项静态 DDL 元数据 180s 线程安全缓存 + 基表行数实时查询。"""
+    db_name = _current_db_name()
+    now = time.monotonic()
+
+    cached_base: Optional[Dict[str, Any]] = None
+    safe_table_names: Tuple[str, ...] = ()
+    used_cached_ddl = False
+
+    if not force_refresh:
+        with _SCHEMA_DDL_CACHE_LOCK:
+            if (
+                _SCHEMA_DDL_CACHE["base_topology"] is not None
+                and _SCHEMA_DDL_CACHE["db_name"] == db_name
+                and now < float(_SCHEMA_DDL_CACHE["expires_at"])
+            ):
+                cached_base = _SCHEMA_DDL_CACHE["base_topology"]
+                safe_table_names = _SCHEMA_DDL_CACHE["safe_table_names"]
+                used_cached_ddl = True
+
+    if cached_base is None:
+        cached_base, safe_table_names = _fetch_schema_ddl_metadata()
+        with _SCHEMA_DDL_CACHE_LOCK:
+            _SCHEMA_DDL_CACHE.update(
+                {
+                    "db_name": db_name,
+                    "expires_at": time.monotonic() + _SCHEMA_DDL_CACHE_TTL_SECONDS,
+                    "base_topology": cached_base,
+                    "safe_table_names": safe_table_names,
+                }
+            )
+
+    try:
+        exact_row_map = _query_exact_table_row_counts(safe_table_names)
+    except pymysql.MySQLError as exc:
+        if not used_cached_ddl:
+            raise
+        logger.debug("Cached schema-topology table list stale during Q1b (%s); refreshing DDL cache", exc)
+        cached_base, safe_table_names = _fetch_schema_ddl_metadata()
+        with _SCHEMA_DDL_CACHE_LOCK:
+            _SCHEMA_DDL_CACHE.update(
+                {
+                    "db_name": db_name,
+                    "expires_at": time.monotonic() + _SCHEMA_DDL_CACHE_TTL_SECONDS,
+                    "base_topology": cached_base,
+                    "safe_table_names": safe_table_names,
+                }
+            )
+        exact_row_map = _query_exact_table_row_counts(safe_table_names)
+
+    topology: Dict[str, Any] = _deep_clone_payload(cached_base)
+    domain_rows_map: Dict[str, int] = defaultdict(int)
+    total_rows = 0
+    for tbl in topology["tables"]:
+        tname = tbl["table_name"]
+        exact_rows = exact_row_map.get(tname, to_int(tbl.get("approx_rows")))
+        tbl["exact_rows"] = exact_rows
+        domain_rows_map[tbl["domain"]] += exact_rows
+        total_rows += exact_rows
+    for dom in topology["domains"]:
+        dom["total_rows"] = domain_rows_map.get(dom["key"], 0)
+    topology["summary"]["total_rows"] = total_rows
+    return topology
 
 
 PHONE_MASK_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
@@ -1172,13 +1537,57 @@ CDC_CANDIDATE_SPECS: List[CdcHashSpec] = build_cdc_candidate_specs()
 CDC_DEFAULT_SPEC: CdcHashSpec = CDC_CANDIDATE_SPECS[0]
 
 
-def cdc_table_exists() -> bool:
+def cdc_table_exists(*, force_refresh: bool = False) -> bool:
+    db_name = _current_db_name()
+    now = time.monotonic()
+    if not force_refresh:
+        with _CDC_CACHE_LOCK:
+            if (
+                _CDC_TABLE_EXISTS_CACHE["db_name"] == db_name
+                and _CDC_TABLE_EXISTS_CACHE["exists"] is True
+                and now < float(_CDC_TABLE_EXISTS_CACHE["expires_at"])
+            ):
+                return True
+
     row = query_one(
         "SELECT COUNT(*) AS cnt FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s",
         (CDC_TABLE_NAME,),
         tag="CDC: 检测 sys_audit_change_log 物理表是否存在",
     )
-    return bool(row and to_int(row.get("cnt")) > 0)
+    exists = bool(row and to_int(row.get("cnt")) > 0)
+    with _CDC_CACHE_LOCK:
+        if exists:
+            _CDC_TABLE_EXISTS_CACHE.update(
+                {
+                    "db_name": db_name,
+                    "exists": True,
+                    "expires_at": time.monotonic() + _CDC_TABLE_EXISTS_TTL_SECONDS,
+                }
+            )
+        else:
+            _CDC_TABLE_EXISTS_CACHE.update({"db_name": None, "exists": None, "expires_at": 0.0})
+    return exists
+
+
+def _fetch_cdc_tail_fingerprint() -> Tuple[int, int, str]:
+    """O(1) 主键倒序读取 CDC 链尾指纹 (total_count, max_audit_id, latest_hash)。"""
+    row = query_one(
+        """
+        SELECT
+            COUNT(*) AS total_count,
+            COALESCE(MAX(audit_id), 0) AS max_audit_id,
+            (SELECT entry_hash FROM sys_audit_change_log ORDER BY audit_id DESC LIMIT 1) AS latest_hash
+        FROM sys_audit_change_log
+        """,
+        tag="CDC: O(1) 读取哈希链尾指纹 (COUNT/MAX/LATEST_HASH)",
+    )
+    if not row:
+        return (0, 0, "")
+    return (
+        to_int(row.get("total_count")),
+        to_int(row.get("max_audit_id")),
+        str(row.get("latest_hash") or "").strip(),
+    )
 
 
 def fetch_cdc_rows() -> List[Dict[str, Any]]:
@@ -1357,26 +1766,62 @@ def tamper_json_amount(raw_json: Any, delta_amount: float) -> Tuple[str, str, An
     )
 
 
-def get_cdc_audit_report() -> Dict[str, Any]:
+def _build_missing_cdc_report(t0: float) -> Dict[str, Any]:
+    return {
+        "table_exists": False,
+        "table_name": CDC_TABLE_NAME,
+        "total_entries": 0,
+        "is_chain_intact": True,
+        "broken_audit_ids": [],
+        "hash_algorithm": "SHA-256",
+        "hash_formula": CDC_DEFAULT_SPEC.sql_description,
+        "genesis_hash": "0" * 64,
+        "latest_hash": None,
+        "verify_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "entries": [],
+        "message": "CDC 防篡改审计链表 sys_audit_change_log 暂未初始化，已安全降级返回空链。",
+    }
+
+
+def get_cdc_audit_report(*, force_refresh: bool = False) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    if not cdc_table_exists():
-        return {
-            "table_exists": False,
-            "table_name": CDC_TABLE_NAME,
-            "total_entries": 0,
-            "is_chain_intact": True,
-            "broken_audit_ids": [],
-            "hash_algorithm": "SHA-256",
-            "hash_formula": CDC_DEFAULT_SPEC.sql_description,
-            "genesis_hash": "0" * 64,
-            "latest_hash": None,
-            "verify_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-            "entries": [],
-            "message": "CDC 防篡改审计链表 sys_audit_change_log 暂未初始化，已安全降级返回空链。",
-        }
+    if not cdc_table_exists(force_refresh=force_refresh):
+        return _build_missing_cdc_report(t0)
+
+    db_name = _current_db_name()
+    try:
+        current_fp = _fetch_cdc_tail_fingerprint()
+    except pymysql.MySQLError as exc:
+        if exc.args and exc.args[0] == 1146:
+            logger.debug("CDC table disappeared during fingerprint probe (%s); invalidating cache", exc)
+            with _CDC_CACHE_LOCK:
+                _CDC_TABLE_EXISTS_CACHE.update({"db_name": None, "exists": None, "expires_at": 0.0})
+                _CDC_AUDIT_CACHE.update({"db_name": None, "fingerprint": None, "report": None})
+            if not cdc_table_exists(force_refresh=True):
+                return _build_missing_cdc_report(t0)
+        raise
+
+    if not force_refresh:
+        cached_report: Optional[Dict[str, Any]] = None
+        with _CDC_CACHE_LOCK:
+            if (
+                _CDC_AUDIT_CACHE["report"] is not None
+                and _CDC_AUDIT_CACHE["db_name"] == db_name
+                and _CDC_AUDIT_CACHE["fingerprint"] == current_fp
+            ):
+                cached_report = _CDC_AUDIT_CACHE["report"]
+        if cached_report is not None:
+            cloned: Dict[str, Any] = _deep_clone_payload(cached_report)
+            cloned["verify_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+            return cloned
 
     entries, broken_ids, matched_spec = verify_cdc_chain(fetch_cdc_rows())
-    return {
+    verified_fp: Tuple[int, int, str] = (
+        len(entries),
+        to_int(entries[-1]["audit_id"]) if entries else 0,
+        str(entries[-1]["entry_hash"] or "").strip() if entries else "",
+    )
+    report: Dict[str, Any] = {
         "table_exists": True,
         "table_name": CDC_TABLE_NAME,
         "total_entries": len(entries),
@@ -1389,6 +1834,15 @@ def get_cdc_audit_report() -> Dict[str, Any]:
         "verify_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         "entries": entries,
     }
+    with _CDC_CACHE_LOCK:
+        _CDC_AUDIT_CACHE.update(
+            {
+                "db_name": db_name,
+                "fingerprint": verified_fp,
+                "report": _deep_clone_payload(report),
+            }
+        )
+    return report
 
 
 def execute_cdc_tamper_demo(

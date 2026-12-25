@@ -9,6 +9,9 @@ import {
   Calendar,
   Receipt,
   Bell,
+  BellRing,
+  AlertTriangle,
+  BarChart3,
   Megaphone,
   FileText,
   BookOpen,
@@ -23,7 +26,8 @@ import {
 import api, { authState, setActiveClassContext, pushToast } from '../api/client'
 import { debounce } from '../utils/format'
 import { useCurrentUser } from '../composables/useCurrentUser'
-import { prefersReducedMotion } from '../composables/useMotion'
+import { useFocusTrap } from '../composables/useFocusTrap'
+import { prefersReducedMotion, getCappedStaggerMs } from '../composables/useMotion'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -78,9 +82,6 @@ const activeClassId = computed(() => {
   return Number.isFinite(raw) && raw > 0 ? raw : 1
 })
 
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-
 const query = ref('')
 const activeIndex = ref(0)
 const dialogRef = ref(null)
@@ -92,11 +93,15 @@ const remoteTotalHits = ref(0)
 const remoteLoading = ref(false)
 const remoteQueriedText = ref('')
 
-let previousActiveElement = null
-let skipFocusRestore = false
 let activeAbort = null
 let requestSeq = 0
 let isUnmounted = false
+
+useFocusTrap({
+  activeRef: () => props.open,
+  containerRef: dialogRef,
+  onEscape: () => emit('close'),
+})
 
 const trySearchChips = computed(() =>
   isStudent.value
@@ -211,6 +216,17 @@ function switchTeacherGrade(classId, gradeLabel) {
   })
 }
 
+function triggerInboxDrawer() {
+  if (typeof document !== 'undefined') {
+    const inboxBtn = document.querySelector('.masthead-inbox-btn')
+    if (inboxBtn instanceof HTMLElement) {
+      nextTick(() => inboxBtn.click())
+      return
+    }
+  }
+  emit('navigate', 'dashboard')
+}
+
 const navCmd = (id, group, key, title, desc, tone, icon, keywords, extra = {}) => ({
   id,
   group,
@@ -224,8 +240,56 @@ const navCmd = (id, group, key, title, desc, tone, icon, keywords, extra = {}) =
 })
 
 const commonTaskCommands = computed(() => {
+  const personalInboxCmd = navCmd(
+    'act-personal-inbox',
+    'common',
+    '',
+    '查看我的个人待办与提醒',
+    '打开站内待办与提醒中心，集中查看必读回执、待办审批与预警消息',
+    'accent',
+    BellRing,
+    'daiban tixing tongzhi inbox notification todo 查看我的个人待办与提醒 个人待办 待办 提醒 通知中心 消息',
+    {
+      customBadge: '站内提醒',
+      customBadgeTone: 'accent',
+      run: () => triggerInboxDrawer(),
+    },
+  )
+
+  const mentorMentoringCmd = navCmd(
+    'nav-mentor-mentoring',
+    'common',
+    'dashboard',
+    '预约学业导师约谈 / 科研指导记录',
+    '前往工作台，预约学业导师一对一约谈或查阅个人科研指导记录',
+    'ink',
+    GraduationCap,
+    'daoshi yuetan keyan zhidao mentor mentoring office hour 预约学业导师约谈 科研指导记录 学业导师 导师约谈 科研 指导 工作台',
+    {
+      customBadge: '学业指导',
+      customBadgeTone: 'role',
+      navContext: { section: 'mentor' },
+    },
+  )
+
+  const financeOlapCmd = navCmd(
+    'nav-finance-olap',
+    'common',
+    'finance',
+    '月度财务决算汇总 (OLAP ROLLUP)',
+    '直达班费月度决算汇总视图，按月与预算科目多维上卷核查收支数据',
+    'brass',
+    BarChart3,
+    'caiwu juesuan huizong olap rollup finance banfei yuedu 月度财务决算汇总 财务 决算 汇总 班费 统计 报表',
+    {
+      customBadge: '多维汇总',
+      customBadgeTone: 'role',
+      navContext: { tab: 'olap' },
+    },
+  )
+
   if (isTeacher.value) {
-    const items = []
+    const items = [personalInboxCmd]
     if (isAdvisorOrHeadTeacher.value) {
       items.push(
         navCmd(
@@ -246,6 +310,23 @@ const commonTaskCommands = computed(() => {
       )
     }
     items.push(
+      navCmd(
+        'nav-leaves-overdue',
+        'common',
+        'leaves',
+        '查看逾期未销假预警',
+        '直达请假审批台并筛选已超期尚未办理销假手续的预警记录',
+        'accent',
+        AlertTriangle,
+        'yuqi weixiaojia yujing overdue leave qingjia xiaojia 查看逾期未销假预警 逾期 未销假 销假 预警 请假审批',
+        {
+          featured: true,
+          customBadge: '预警直达',
+          customBadgeTone: 'accent',
+          navContext: { overdueOnly: true },
+        },
+      ),
+      financeOlapCmd,
       navCmd('nav-leaves', 'common', 'leaves', '请假审批台', '审阅并批复班级学生提交的病假、事假与竞赛公假申请', 'ink', FileText, 'qj qingjia leaves approval shenpi 请假 请假审批台 审批 销假'),
       navCmd('nav-finance', 'common', 'finance', '经费预算与报销审批', '审批班级专项预算草案与报销单据，核查班费账户收支与余额', 'accent', Receipt, 'bf banfei finance budget claim approval yusuan baoxiao shenpi 经费预算与报销审批 预算 报销 审批'),
       navCmd('nav-voting', 'common', 'voting', '评优资格审查与投票监控', '审查候选人参评资格、管理评优项目与实时监控投票进度', 'brass', Award, 'py pingyou voting award qualification 评优资格审查与投票监控 评优 资格审查 投票监控'),
@@ -257,6 +338,8 @@ const commonTaskCommands = computed(() => {
 
   if (isStudent.value) {
     return [
+      personalInboxCmd,
+      mentorMentoringCmd,
       navCmd('nav-dashboard', 'common', 'dashboard', '个人工作台', '查看个人待办事项、必读提醒与近期课程日程表', 'ink', LayoutDashboard, 'gz gr gzt dashboard workbench home shouye 个人工作台 工作台 首页 待办 日程'),
       navCmd('nav-activities', 'common', 'activities', '班级活动', '在线报名近期班级活动、参与现场签到与导出个人日程', 'brass', Calendar, 'hd huodong activities signup checkin baoming qiandao rili 班级活动 活动 报名 签到 日历'),
       navCmd('nav-finance', 'common', 'finance', '班费申请', '缴纳本人学期班费，或提交个人参与班级活动的报销申请', 'accent', Receipt, 'bf banfei finance fee baoxiao shenqing jiaofei 班费 班费申请 缴费 报销 申请'),
@@ -266,6 +349,9 @@ const commonTaskCommands = computed(() => {
   }
 
   return [
+    personalInboxCmd,
+    mentorMentoringCmd,
+    financeOlapCmd,
     navCmd('nav-activities', 'common', 'activities', '活动组织', '统筹班级活动发布、开启现场签到、结算活动出勤与导出日程', 'brass', Calendar, 'hd huodong zuzhi activities signup checkin baoming qiandao rili 活动组织 活动 报名 签到 日历'),
     navCmd('nav-finance', 'common', 'finance', '班费管理与收缴确认', '核对学期班费收缴确认进度，查阅收支明细、专项预算编制与报销单据', 'accent', Receipt, 'bf banfei finance budget expense fee shoujiao queren yusuan baoxiao piaoju 班费 班费管理与收缴确认 班费管理 收缴 确认 预算 报销 票据'),
     navCmd('nav-notices', 'common', 'notices', '通知督办', '发布班级通知并督办必读回执确认，及时跟进未读同学名单', 'accent', Bell, 'tz tongzhi duban notices mandatory read bidu huizhi queren 通知督办 通知 必读 回执 确认 已读'),
@@ -371,13 +457,19 @@ const moreViewCommands = computed(() => {
 })
 
 const allCommands = computed(() => {
-  const bindNav = (item, fallbackBadge = '', fallbackTone = 'current') => ({
-    ...item,
-    badge: item.customBadge ?? (item.key === props.activeModuleKey ? '当前页面' : fallbackBadge),
-    badgeTone: item.customBadgeTone ?? (item.key === props.activeModuleKey ? 'current' : fallbackTone),
-    badgeCheck: Boolean(item.badgeCheck),
-    run: () => emit('navigate', item.key),
-  })
+  const bindNav = (item, fallbackBadge = '', fallbackTone = 'current') => {
+    const isCurrentPage = Boolean(item.key && !item.navContext && item.key === props.activeModuleKey)
+    return {
+      ...item,
+      badge: item.customBadge ?? (isCurrentPage ? '当前页面' : fallbackBadge),
+      badgeTone: item.customBadgeTone ?? (isCurrentPage ? 'current' : fallbackTone),
+      badgeCheck: Boolean(item.badgeCheck),
+      run:
+        typeof item.run === 'function'
+          ? item.run
+          : () => (item.navContext ? emit('navigate', item.key, item.navContext) : emit('navigate', item.key)),
+    }
+  }
   return [
     ...commonTaskCommands.value.map((item) => bindNav(item)),
     ...committeeQuickCommands.value.map((item) =>
@@ -600,6 +692,10 @@ function scheduleRemoteSearch(raw) {
 
 const isZeroQuery = computed(() => query.value.trim().length === 0)
 
+function getCmdStaggerStyle(index) {
+  return { '--stagger-delay': `${getCappedStaggerMs(index, 24, 200)}ms` }
+}
+
 const groupedResults = computed(() => {
   const trimmed = query.value.trim()
   const matchedStatic = allCommands.value.filter((item) => matchesQuery(item, query.value))
@@ -681,7 +777,6 @@ function executeItem(item) {
     applySampleQuery(item.sampleQuery)
     return
   }
-  skipFocusRestore = true
   const activeEl = typeof document !== 'undefined' ? document.activeElement : null
   if (activeEl instanceof HTMLElement && dialogRef.value?.contains(activeEl)) {
     activeEl.blur()
@@ -692,67 +787,6 @@ function executeItem(item) {
   item.run()
 }
 
-function isElementVisible(el) {
-  if (!(el instanceof HTMLElement)) return false
-  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true' || el.matches(':disabled')) {
-    return false
-  }
-  if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false
-  const style = window.getComputedStyle(el)
-  return (
-    style.display !== 'none' &&
-    style.visibility !== 'hidden' &&
-    style.visibility !== 'collapse' &&
-    el.getClientRects().length > 0
-  )
-}
-
-function trapTabKey(event, container) {
-  if (!container || typeof document === 'undefined') return
-  const focusables = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isElementVisible)
-  if (focusables.length === 0) {
-    event.preventDefault()
-    container.focus({ preventScroll: true })
-    return
-  }
-  const first = focusables[0]
-  const last = focusables[focusables.length - 1]
-  const active = document.activeElement
-  const isInside = active instanceof Node && container.contains(active)
-
-  if (event.shiftKey) {
-    const isBeforeFirst =
-      isInside &&
-      active !== container &&
-      !focusables.includes(active) &&
-      Boolean(first.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING)
-    if (!isInside || active === container || active === first || isBeforeFirst) {
-      event.preventDefault()
-      last.focus({ preventScroll: true })
-    }
-    return
-  }
-
-  const isAfterLast =
-    isInside &&
-    active !== container &&
-    !focusables.includes(active) &&
-    Boolean(last.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING)
-  if (!isInside || active === container || active === last || isAfterLast) {
-    event.preventDefault()
-    first.focus({ preventScroll: true })
-  }
-}
-
-function restoreFocus() {
-  const target = previousActiveElement
-  previousActiveElement = null
-  if (!skipFocusRestore && target?.isConnected && typeof target.focus === 'function') {
-    target.focus({ preventScroll: true })
-  }
-  skipFocusRestore = false
-}
-
 function onDialogKeydown(e) {
   if (!props.open) return
   const container = dialogRef.value
@@ -760,10 +794,6 @@ function onDialogKeydown(e) {
   const activeModal = active instanceof Element ? active.closest('[aria-modal="true"]') : null
   if (activeModal && container && activeModal !== container) return
 
-  if (e.key === 'Tab') {
-    trapTabKey(e, container)
-    return
-  }
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     moveHighlight(1, { instant: Boolean(e.repeat) })
@@ -780,10 +810,6 @@ function onDialogKeydown(e) {
   ) {
     e.preventDefault()
     executeItem(flatResults.value[activeIndex.value])
-  } else if (e.key === 'Escape') {
-    e.preventDefault()
-    e.stopPropagation()
-    emit('close')
   }
 }
 
@@ -791,8 +817,6 @@ watch(
   () => props.open,
   async (val) => {
     if (val) {
-      skipFocusRestore = false
-      previousActiveElement = typeof document !== 'undefined' ? document.activeElement : null
       if (typeof window !== 'undefined') window.addEventListener('keydown', onDialogKeydown)
       clearRemoteSearch({ resetResults: true })
       query.value = ''
@@ -805,7 +829,6 @@ watch(
     } else {
       clearRemoteSearch({ resetResults: true })
       if (typeof window !== 'undefined') window.removeEventListener('keydown', onDialogKeydown)
-      restoreFocus()
     }
   },
   { immediate: true },
@@ -815,8 +838,6 @@ onBeforeUnmount(() => {
   isUnmounted = true
   clearRemoteSearch({ resetResults: false })
   if (typeof window !== 'undefined') window.removeEventListener('keydown', onDialogKeydown)
-  previousActiveElement = null
-  skipFocusRestore = false
 })
 </script>
 
@@ -942,11 +963,12 @@ onBeforeUnmount(() => {
                   :key="item.id"
                   type="button"
                   role="option"
-                  class="cmd-item"
+                  class="cmd-item cmd-item-stagger"
                   :class="{
                     'is-active': item.flatIndex === activeIndex,
                     'is-featured': item.featured,
                   }"
+                  :style="getCmdStaggerStyle(item.flatIndex)"
                   :data-cmd-active="item.flatIndex === activeIndex ? 'true' : 'false'"
                   :aria-selected="item.flatIndex === activeIndex"
                   @mouseenter="activeIndex = item.flatIndex"
@@ -1111,7 +1133,6 @@ onBeforeUnmount(() => {
   flex-direction: column;
   overflow: hidden;
   overscroll-behavior: contain;
-  will-change: transform, opacity;
 }
 
 .cmd-dialog:focus {
@@ -1166,7 +1187,6 @@ onBeforeUnmount(() => {
   );
   opacity: 0;
   transform: translate3d(-100%, 0, 0);
-  will-change: transform, opacity;
   transition: opacity 150ms var(--ease-snap);
 }
 
@@ -1261,8 +1281,8 @@ onBeforeUnmount(() => {
 }
 
 .cmd-esc-kbd {
-  height: 17px;
-  padding: 0 4px;
+  height: 18px;
+  padding: 0 5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1276,10 +1296,10 @@ onBeforeUnmount(() => {
   );
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 11.5px;
   font-weight: 700;
   line-height: 1;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.02em;
   color: #F4F7FB;
 }
 
@@ -1333,7 +1353,7 @@ onBeforeUnmount(() => {
   padding: 2px 7px;
   background-color: var(--tech-blue);
   color: var(--ink-on-brand);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.02em;
   white-space: nowrap;
@@ -1472,12 +1492,29 @@ onBeforeUnmount(() => {
 }
 
 .cmd-group-hint {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   white-space: nowrap;
 }
 
+@keyframes cmdItemReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.cmd-item-stagger {
+  animation: cmdItemReveal 220ms var(--ease-out-expo) backwards;
+  animation-delay: var(--stagger-delay, 0ms);
+}
+
 .cmd-item {
+  position: relative;
   width: 100%;
   padding: 10px 16px;
   display: flex;
@@ -1487,8 +1524,25 @@ onBeforeUnmount(() => {
   cursor: pointer;
   background-color: var(--surface-card);
   transition:
-    background-color 130ms var(--ease-snap),
-    box-shadow 130ms var(--ease-snap);
+    background-color 140ms var(--ease-snap),
+    box-shadow 160ms var(--ease-out-expo);
+}
+
+.cmd-item::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: linear-gradient(180deg, var(--accent) 0%, var(--accent-bright) 58%, var(--brass-bright) 100%);
+  transform: scaleY(0);
+  transform-origin: center;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 190ms var(--ease-out-expo),
+    opacity 140ms var(--ease-snap);
 }
 
 .cmd-item + .cmd-item {
@@ -1503,14 +1557,23 @@ onBeforeUnmount(() => {
   background-color: var(--surface-selected);
   background-image: linear-gradient(
     90deg,
-    rgba(122, 12, 53, 0.075) 0%,
-    rgba(122, 12, 53, 0.025) 68%,
-    rgba(207, 175, 112, 0.05) 100%
+    rgba(122, 12, 53, 0.09) 0%,
+    rgba(122, 12, 53, 0.03) 64%,
+    rgba(207, 175, 112, 0.06) 100%
   );
   box-shadow:
-    inset 0 1px 0 rgba(122, 12, 53, 0.24),
+    inset 0 1px 0 rgba(122, 12, 53, 0.28),
     inset 0 -1px 0 rgba(122, 12, 53, 0.24),
-    0 1px 4px rgba(122, 12, 53, 0.06);
+    0 2px 8px -2px rgba(122, 12, 53, 0.10);
+}
+
+.cmd-item.is-active::before {
+  transform: scaleY(1);
+  opacity: 1;
+}
+
+.cmd-item.is-active:active {
+  background-color: var(--accent-soft-hover);
 }
 
 .cmd-item:focus-visible {
@@ -1588,6 +1651,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  transition: transform 180ms var(--ease-out-expo);
+}
+
+.cmd-item.is-active .cmd-item-main {
+  transform: translate3d(3px, 0, 0);
 }
 
 .cmd-item-top {
@@ -1623,7 +1691,7 @@ onBeforeUnmount(() => {
 
 .cmd-meta-tag {
   padding: 1px 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.45;
   border: 1px solid var(--border-default);
@@ -1663,7 +1731,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 4px;
   padding: 2px 7px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.4;
   white-space: nowrap;
@@ -1786,7 +1854,7 @@ onBeforeUnmount(() => {
 }
 
 .cmd-empty-suggest-label {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.04em;
   color: var(--ink-secondary);
@@ -1866,7 +1934,7 @@ onBeforeUnmount(() => {
 }
 
 .cmd-kbd {
-  min-width: 20px;
+  min-width: 22px;
   height: 20px;
   padding: 0 5px;
   display: inline-flex;
@@ -1880,7 +1948,7 @@ onBeforeUnmount(() => {
     inset 0 1px 0 rgba(255, 255, 255, 0.96),
     0 1px 1px rgba(20, 28, 38, 0.07);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 700;
   line-height: 1;
   color: var(--ink-primary);
@@ -1949,6 +2017,10 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .cmd-item-stagger {
+    animation: none;
+  }
+
   .cmd-header,
   .cmd-search-icon,
   .cmd-scan-beam,
@@ -1956,7 +2028,9 @@ onBeforeUnmount(() => {
   .cmd-esc-btn,
   .cmd-try-chip,
   .cmd-item,
+  .cmd-item::before,
   .cmd-item-icon,
+  .cmd-item-main,
   .cmd-item-title,
   .cmd-item-desc,
   .cmd-enter-cap,
@@ -1977,6 +2051,7 @@ onBeforeUnmount(() => {
   .cmd-search-icon.has-query,
   .cmd-try-chip:hover,
   .cmd-item.is-active .cmd-item-icon,
+  .cmd-item.is-active .cmd-item-main,
   .cmd-enter-cap,
   .cmd-item.is-active .cmd-enter-cap,
   .cmd-item.is-active:active .cmd-enter-cap,

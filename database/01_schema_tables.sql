@@ -16,6 +16,8 @@ DROP VIEW IF EXISTS v_notice_unread_tracker;
 DROP VIEW IF EXISTS v_class_fund_transparency;
 DROP VIEW IF EXISTS v_activity_overview;
 
+DROP TABLE IF EXISTS mentor_consultation;
+DROP TABLE IF EXISTS activity_waitlist;
 DROP TABLE IF EXISTS sys_audit_change_log;
 DROP TABLE IF EXISTS class_announcement;
 DROP TABLE IF EXISTS award_vote;
@@ -158,7 +160,8 @@ CREATE TABLE class_fund_account (
     CONSTRAINT chk_fund_curr_balance CHECK (current_balance >= 0.00),
     CONSTRAINT chk_fund_total_income CHECK (total_income >= 0.00),
     CONSTRAINT chk_fund_total_expense CHECK (total_expense >= 0.00),
-    CONSTRAINT chk_fund_warn_threshold CHECK (warning_threshold >= 0.00)
+    CONSTRAINT chk_fund_warn_threshold CHECK (warning_threshold >= 0.00),
+    CONSTRAINT chk_fund_balance_identity CHECK (current_balance = total_income - total_expense)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='班级阳光账本总账户表';
 
 CREATE TABLE fund_budget (
@@ -176,6 +179,7 @@ CREATE TABLE fund_budget (
     approval_comment VARCHAR(255)  DEFAULT NULL COMMENT '审批意见',
     approved_at      DATETIME      DEFAULT NULL COMMENT '审批时间',
     created_at       DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '申报时间',
+    remaining_amount DECIMAL(10,2) GENERATED ALWAYS AS (planned_amount - used_amount) VIRTUAL COMMENT '预算实时余额',
     PRIMARY KEY (budget_id),
     CONSTRAINT fk_budget_account FOREIGN KEY (account_id)
         REFERENCES class_fund_account (account_id) ON DELETE RESTRICT ON UPDATE CASCADE,
@@ -209,7 +213,9 @@ CREATE TABLE activity (
     cover_tag            VARCHAR(40)  DEFAULT NULL COMMENT '前端展示角标',
     description          TEXT         NOT NULL COMMENT '策划方案与议程',
     created_at           DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '发布时间',
+    remaining_slots      INT          GENERATED ALWAYS AS (max_participants - current_participants) VIRTUAL COMMENT '实时剩余名额',
     PRIMARY KEY (activity_id),
+    FULLTEXT KEY ft_activity_search (title, subtitle, location, description) WITH PARSER ngram,
     CONSTRAINT fk_activity_class FOREIGN KEY (class_id)
         REFERENCES class_info (class_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT fk_activity_category FOREIGN KEY (category_id)
@@ -222,7 +228,8 @@ CREATE TABLE activity (
     CONSTRAINT chk_act_curr_participants CHECK (current_participants >= 0 AND current_participants <= max_participants),
     CONSTRAINT chk_act_reward_points CHECK (reward_points >= 0),
     CONSTRAINT chk_act_mandatory_flag CHECK (is_mandatory IN (0, 1)),
-    CONSTRAINT chk_act_time_order CHECK (end_time > start_time)
+    CONSTRAINT chk_act_time_order CHECK (end_time > start_time),
+    CONSTRAINT chk_act_deadline_order CHECK (reg_deadline <= end_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='班级活动主信息表';
 
 CREATE TABLE activity_registration (
@@ -235,6 +242,7 @@ CREATE TABLE activity_registration (
     cancelled_at  DATETIME     DEFAULT NULL COMMENT '退报时间',
     PRIMARY KEY (reg_id),
     UNIQUE KEY uk_act_stu (activity_id, student_id),
+    KEY idx_act_reg_act_status_stu (activity_id, reg_status, student_id),
     CONSTRAINT fk_reg_activity FOREIGN KEY (activity_id)
         REFERENCES activity (activity_id) ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT fk_reg_student FOREIGN KEY (student_id)
@@ -270,6 +278,7 @@ CREATE TABLE checkin_record (
     operator_note     VARCHAR(200) DEFAULT NULL COMMENT '考勤核验备注',
     PRIMARY KEY (checkin_id),
     UNIQUE KEY uk_sess_stu (session_id, student_id),
+    KEY idx_chkrec_sess_status_stu (session_id, attendance_status, student_id),
     CONSTRAINT fk_chkrec_session FOREIGN KEY (session_id)
         REFERENCES checkin_session (session_id) ON DELETE CASCADE ON UPDATE CASCADE,
     CONSTRAINT fk_chkrec_student FOREIGN KEY (student_id)
@@ -361,6 +370,7 @@ CREATE TABLE expense_claim (
     PRIMARY KEY (claim_id),
     UNIQUE KEY uk_expense_claim_no (claim_no),
     KEY idx_expense_claim_status_created (audit_status, created_at DESC, budget_id),
+    FULLTEXT KEY ft_claim_search (claim_title, vendor_name, claim_reason) WITH PARSER ngram,
     CONSTRAINT fk_claim_budget FOREIGN KEY (budget_id)
         REFERENCES fund_budget (budget_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT fk_claim_applicant FOREIGN KEY (applicant_id)
@@ -382,8 +392,10 @@ CREATE TABLE fund_transaction (
     counterparty  VARCHAR(100)  NOT NULL COMMENT '交易对手方',
     summary       VARCHAR(255)  NOT NULL COMMENT '审计摘要',
     trans_time    DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记账时间',
+    trans_ym      CHAR(7)       GENERATED ALWAYS AS (DATE_FORMAT(trans_time, '%Y-%m')) STORED COMMENT '交易年月（用于高速月度分组）',
     PRIMARY KEY (trans_id),
     UNIQUE KEY uk_fund_trans_no (trans_no),
+    KEY idx_fund_trans_acc_ym_type_amt (account_id, trans_ym, trans_type, amount),
     CONSTRAINT fk_trans_account FOREIGN KEY (account_id)
         REFERENCES class_fund_account (account_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT chk_trans_positive_amt CHECK (amount > 0.00),
@@ -406,6 +418,7 @@ CREATE TABLE notice (
     is_pinned              TINYINT(1)   NOT NULL DEFAULT 0 COMMENT '是否置顶：1置顶/0常规',
     published_at           DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '发布时间',
     PRIMARY KEY (notice_id),
+    FULLTEXT KEY ft_notice_search (title, content, category_tag) WITH PARSER ngram,
     CONSTRAINT fk_notice_class FOREIGN KEY (class_id)
         REFERENCES class_info (class_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     CONSTRAINT fk_notice_pub_committee FOREIGN KEY (publisher_committee_id)
@@ -414,7 +427,7 @@ CREATE TABLE notice (
         REFERENCES teacher (teacher_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     CONSTRAINT chk_notice_req_confirm CHECK (require_confirm IN (0, 1)),
     CONSTRAINT chk_notice_is_pinned CHECK (is_pinned IN (0, 1)),
-    CONSTRAINT chk_notice_has_publisher CHECK (publisher_committee_id IS NOT NULL OR publisher_teacher_id IS NOT NULL)
+    CONSTRAINT chk_notice_publisher CHECK ((publisher_committee_id IS NOT NULL) <> (publisher_teacher_id IS NOT NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='班级分级通知与必读督办主表';
 
 CREATE TABLE notice_read (
@@ -447,16 +460,25 @@ CREATE TABLE leave_request (
     review_comment      VARCHAR(255) DEFAULT NULL COMMENT '审批批注',
     reviewed_at         DATETIME     DEFAULT NULL COMMENT '审批时间',
     report_back_time    DATETIME     DEFAULT NULL COMMENT '返校销假时间',
+    return_confirm_by   INT          DEFAULT NULL COMMENT '返校销假核验确认教师ID',
+    return_channel      ENUM('STUDENT_SELF','TEACHER_CONFIRM') DEFAULT NULL COMMENT '销假核销方式',
+    return_note         VARCHAR(200) DEFAULT NULL COMMENT '返校销假定位与核验说明',
     created_at          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '申请提交时间',
+    leave_hours         DECIMAL(6,1) GENERATED ALWAYS AS (ROUND(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0, 1)) VIRTUAL COMMENT '请假时长（小时）',
     PRIMARY KEY (leave_id),
     UNIQUE KEY uk_leave_req_no (leave_no),
+    FULLTEXT KEY ft_leave_search (destination, reason) WITH PARSER ngram,
     CONSTRAINT fk_leave_student FOREIGN KEY (student_id)
         REFERENCES student (student_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT fk_leave_activity FOREIGN KEY (activity_id)
         REFERENCES activity (activity_id) ON DELETE SET NULL ON UPDATE CASCADE,
     CONSTRAINT fk_leave_reviewer FOREIGN KEY (reviewer_teacher_id)
         REFERENCES teacher (teacher_id) ON DELETE SET NULL ON UPDATE CASCADE,
-    CONSTRAINT chk_leave_time_order CHECK (end_time > start_time)
+    CONSTRAINT fk_leave_return_confirm FOREIGN KEY (return_confirm_by)
+        REFERENCES teacher (teacher_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT chk_leave_time_order CHECK (end_time > start_time),
+    CONSTRAINT chk_leave_report_back_time CHECK (approval_status <> 'REPORTED_BACK' OR (report_back_time IS NOT NULL AND return_channel IS NOT NULL)),
+    CONSTRAINT chk_leave_return_confirm_rule CHECK ((return_confirm_by IS NULL OR approval_status = 'REPORTED_BACK') AND (return_channel <> 'TEACHER_CONFIRM' OR return_confirm_by IS NOT NULL))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='学生请假审批与返校销假工作流表';
 
 CREATE TABLE award_poll (
@@ -535,6 +557,7 @@ CREATE TABLE class_announcement (
     view_count          INT          NOT NULL DEFAULT 0 COMMENT '累计浏览次数',
     published_at        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '发布时间',
     PRIMARY KEY (announcement_id),
+    FULLTEXT KEY ft_announce_search (title, summary_excerpt, content) WITH PARSER ngram,
     CONSTRAINT fk_announce_class FOREIGN KEY (class_id)
         REFERENCES class_info (class_id) ON DELETE RESTRICT ON UPDATE CASCADE,
     CONSTRAINT fk_announce_author FOREIGN KEY (author_committee_id)
@@ -561,7 +584,63 @@ CREATE TABLE sys_audit_change_log (
     UNIQUE KEY uk_cdc_entry_hash (entry_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='防篡改JSON CDC变更数据捕获审计哈希链表';
 
--- 表外高频复合索引（与表内 4 个索引合计 12 个）
+-- 活动满员候补排队与本科生导师一对一约谈闭环（表 25、表 26）
+
+CREATE TABLE activity_waitlist (
+    waitlist_id     INT          NOT NULL AUTO_INCREMENT COMMENT '候补排队记录ID',
+    activity_id     INT          NOT NULL COMMENT '关联活动ID',
+    student_id      INT          NOT NULL COMMENT '候补学生ID',
+    waitlist_status ENUM('WAITING','PROMOTED','CANCELLED','EXPIRED') NOT NULL DEFAULT 'WAITING' COMMENT '候补状态：WAITING排队中/PROMOTED已递补转正/CANCELLED主动取消/EXPIRED活动结束失效',
+    queue_note      VARCHAR(200) DEFAULT NULL COMMENT '候补意愿说明',
+    joined_at       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '进入候补队列时间',
+    promoted_at     DATETIME     DEFAULT NULL COMMENT '自动递补转正时间',
+    cancelled_at    DATETIME     DEFAULT NULL COMMENT '主动取消候补时间',
+    PRIMARY KEY (waitlist_id),
+    UNIQUE KEY uk_waitlist_act_stu (activity_id, student_id),
+    KEY idx_waitlist_act_status_join (activity_id, waitlist_status, joined_at ASC, waitlist_id ASC),
+    KEY idx_waitlist_stu_status (student_id, waitlist_status),
+    CONSTRAINT fk_waitlist_activity FOREIGN KEY (activity_id)
+        REFERENCES activity (activity_id) ON DELETE CASCADE ON UPDATE CASCADE,
+    CONSTRAINT fk_waitlist_student FOREIGN KEY (student_id)
+        REFERENCES student (student_id) ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT chk_waitlist_promoted_at CHECK (waitlist_status <> 'PROMOTED' OR promoted_at IS NOT NULL),
+    CONSTRAINT chk_waitlist_cancelled_at CHECK (waitlist_status <> 'CANCELLED' OR cancelled_at IS NOT NULL)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='班级活动满员候补排队与自动递补表';
+
+CREATE TABLE mentor_consultation (
+    consultation_id     INT              NOT NULL AUTO_INCREMENT COMMENT '导师约谈记录ID',
+    consultation_no     VARCHAR(30)      NOT NULL COMMENT '约谈工单唯一编号',
+    student_id          INT              NOT NULL COMMENT '预约学生ID',
+    mentor_teacher_id   INT              NOT NULL COMMENT '指导教师/导师ID',
+    topic_category      ENUM('ACADEMIC_PLAN','RESEARCH_LAB','COMPETITION','CAREER_GROWTH','CARE_CHECKIN') NOT NULL DEFAULT 'RESEARCH_LAB' COMMENT '约谈主题分类',
+    topic_title         VARCHAR(120)     NOT NULL COMMENT '约谈议题标题',
+    student_agenda      TEXT             NOT NULL COMMENT '学生预约提纲与待解问题',
+    scheduled_start     DATETIME         NOT NULL COMMENT '预约开始时间',
+    scheduled_end       DATETIME         NOT NULL COMMENT '预约结束时间',
+    meeting_location    VARCHAR(120)     NOT NULL COMMENT '约谈地点或线上会议室',
+    consultation_status ENUM('REQUESTED','CONFIRMED','COMPLETED','CANCELLED','NO_SHOW') NOT NULL DEFAULT 'REQUESTED' COMMENT '约谈状态：REQUESTED待确认/CONFIRMED已确认/COMPLETED已完成/CANCELLED已取消/NO_SHOW爽约',
+    mentor_minutes      TEXT             DEFAULT NULL COMMENT '导师指导纪要',
+    follow_up_action    VARCHAR(255)     DEFAULT NULL COMMENT '后续行动计划与里程碑',
+    student_rating      TINYINT UNSIGNED DEFAULT NULL COMMENT '学生满意度评分（1~5）',
+    student_feedback    VARCHAR(255)     DEFAULT NULL COMMENT '学生复盘反馈',
+    confirmed_at        DATETIME         DEFAULT NULL COMMENT '导师确认时间',
+    completed_at        DATETIME         DEFAULT NULL COMMENT '约谈完成归档时间',
+    created_at          DATETIME         NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '预约提交时间',
+    PRIMARY KEY (consultation_id),
+    UNIQUE KEY uk_consult_no (consultation_no),
+    KEY idx_consult_mentor_status_time (mentor_teacher_id, consultation_status, scheduled_start DESC),
+    KEY idx_consult_stu_time (student_id, scheduled_start DESC),
+    CONSTRAINT fk_consult_student FOREIGN KEY (student_id)
+        REFERENCES student (student_id) ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT fk_consult_mentor FOREIGN KEY (mentor_teacher_id)
+        REFERENCES teacher (teacher_id) ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT chk_consult_time_order CHECK (scheduled_end > scheduled_start),
+    CONSTRAINT chk_consult_rating_range CHECK (student_rating IS NULL OR (student_rating BETWEEN 1 AND 5)),
+    CONSTRAINT chk_consult_rating_completed CHECK (student_rating IS NULL OR consultation_status = 'COMPLETED'),
+    CONSTRAINT chk_consult_minutes_completed CHECK (consultation_status <> 'COMPLETED' OR (mentor_minutes IS NOT NULL AND completed_at IS NOT NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='本科生导师一对一约谈与指导纪要闭环表';
+
+-- 表外高频复合索引与覆盖索引（与表内普通索引合计 27 个；另有 5 个 ngram 全文索引）
 
 CREATE INDEX idx_activity_class_status_time
     ON activity (class_id, activity_status, start_time DESC);
@@ -586,3 +665,29 @@ CREATE INDEX idx_student_class_points_status
 
 CREATE INDEX idx_cdc_table_time
     ON sys_audit_change_log (table_name, created_at DESC);
+
+-- v12.0 新增高频复合覆盖索引（8 个）
+
+CREATE INDEX idx_act_reg_stu_status_act
+    ON activity_registration (student_id, reg_status, activity_id);
+
+CREATE INDEX idx_chkrec_stu_status_sess
+    ON checkin_record (student_id, attendance_status, session_id);
+
+CREATE INDEX idx_feepay_stu_status_batch
+    ON fee_payment (student_id, pay_status, batch_id);
+
+CREATE INDEX idx_session_act_status_until
+    ON checkin_session (activity_id, session_status, valid_until);
+
+CREATE INDEX idx_award_poll_status_endtime
+    ON award_poll (poll_status, end_time);
+
+CREATE INDEX idx_award_poll_class_status
+    ON award_poll (class_id, poll_status, poll_id DESC);
+
+CREATE INDEX idx_announce_class_feat_pub
+    ON class_announcement (class_id, is_featured DESC, published_at DESC);
+
+CREATE INDEX idx_leave_status_created
+    ON leave_request (approval_status, created_at DESC, student_id);

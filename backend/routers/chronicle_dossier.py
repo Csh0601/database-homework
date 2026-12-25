@@ -9,17 +9,23 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 
 from backend.auth import get_current_user, get_optional_user
-from backend.db import call_proc, query_all, query_one
+from backend.db import query_all, query_one
+from backend.services.cache_invalidator import read_cache
 from backend.services.chronicle_service import (
     FIVE_DIM_SPECS,
     compute_five_dim_radar_scores,
     fetch_class_benchmarks,
+    fetch_class_engagement_ranking_cached,
     fetch_cohort_engagement_metrics,
+    fetch_student_self_engagement_row,
     resolve_effective_benchmarks,
 )
 from backend.utils import mask_phone, parse_json_maybe, resolve_user_class_id, to_float, to_int
 
 router = APIRouter(prefix="/api/chronicle", tags=["Class Chronicle & Dossier"])
+
+_CHRONICLE_CLASS_INFO_CACHE_TTL = 120.0
+_CHRONICLE_OVERVIEW_CACHE_TTL = 15.0
 
 _EMPTY_ADJACENT: Dict[str, Any] = {
     "prev_student_id": None,
@@ -94,23 +100,231 @@ def _authorize_student_access(
     return viewer_role, raw_student
 
 
-def _build_engagement_snapshot(
+def _fetch_dossier_cohort_metrics(
     class_id: int,
     student_id: int,
+    mandatory_notice_total: int,
+) -> List[Dict[str, Any]]:
+    """单次全班 CTE 聚合 5 维雷达指标与综合活跃度得分（与 sp_student_engagement_ranking 公式严格一致）。"""
+    cid = int(class_id)
+    extra_sid = int(student_id)
+    mnc_total = max(0, int(mandatory_notice_total))
+    return query_all(
+        """
+        WITH primary_committee AS (
+            SELECT
+                cm.student_id,
+                cm.committee_id,
+                cm.position_name,
+                ROW_NUMBER() OVER (
+                    PARTITION BY cm.student_id
+                    ORDER BY CASE WHEN cm.perm_scope = 'ALL' THEN 0 ELSE 1 END, cm.committee_id ASC
+                ) AS rn
+            FROM committee_member cm
+            WHERE cm.is_active = 1
+        ),
+        att_agg AS (
+            SELECT
+                cr.student_id,
+                SUM(CASE WHEN cr.attendance_status IN ('PRESENT', 'LATE') THEN 1 ELSE 0 END) AS attended_count,
+                SUM(
+                    CASE cr.attendance_status
+                        WHEN 'PRESENT' THEN 1.0
+                        WHEN 'LATE'    THEN 0.7
+                        WHEN 'LEAVE'   THEN 0.8
+                        ELSE 0.0
+                    END
+                ) AS weighted_attendance,
+                SUM(CASE WHEN cr.attendance_status = 'PRESENT' THEN 1 ELSE 0 END) AS present_cnt,
+                SUM(CASE WHEN cr.attendance_status = 'LATE'    THEN 1 ELSE 0 END) AS late_cnt,
+                SUM(CASE WHEN cr.attendance_status = 'LEAVE'   THEN 1 ELSE 0 END) AS leave_cnt
+            FROM checkin_record cr
+            JOIN checkin_session cs ON cs.session_id = cr.session_id
+            JOIN activity a ON a.activity_id = cs.activity_id
+            WHERE a.class_id = %s
+            GROUP BY cr.student_id
+        ),
+        notice_agg AS (
+            SELECT nr.student_id, COUNT(*) AS mandatory_notice_read
+            FROM notice_read nr
+            JOIN notice n ON n.notice_id = nr.notice_id
+            WHERE n.class_id = %s AND n.require_confirm = 1
+            GROUP BY nr.student_id
+        ),
+        vote_agg AS (
+            SELECT av.voter_student_id AS student_id, COUNT(*) AS poll_votes_cast
+            FROM award_poll ap
+            STRAIGHT_JOIN award_candidate ac ON ac.poll_id = ap.poll_id
+            STRAIGHT_JOIN award_vote av ON av.candidate_id = ac.candidate_id
+            WHERE ap.class_id = %s
+            GROUP BY av.voter_student_id
+        ),
+        fee_agg AS (
+            SELECT
+                fp.student_id,
+                COUNT(*) AS fee_total_batches,
+                SUM(CASE WHEN fp.pay_status = 'PAID' THEN 1 ELSE 0 END) AS fee_paid_batches
+            FROM fee_payment fp
+            JOIN fee_collection_batch fcb ON fcb.batch_id = fp.batch_id
+            JOIN class_fund_account cfa ON cfa.account_id = fcb.account_id
+            WHERE cfa.class_id = %s
+            GROUP BY fp.student_id
+        ),
+        class_poll_leaderboard AS (
+            SELECT
+                ac.student_id,
+                ac.qualify_status,
+                IF(
+                    ac.qualify_status = 'QUALIFIED' AND RANK() OVER w_poll <= ap.award_quota,
+                    1,
+                    0
+                ) AS is_within_quota
+            FROM award_poll ap
+            JOIN award_candidate ac ON ac.poll_id = ap.poll_id
+            JOIN student s ON s.student_id = ac.student_id
+            WHERE ap.class_id = %s
+            WINDOW w_poll AS (
+                PARTITION BY ac.poll_id
+                ORDER BY ac.vote_count DESC, s.activity_points DESC, ac.milestone_count DESC
+            )
+        ),
+        honor_agg AS (
+            SELECT
+                cpl.student_id,
+                SUM(CASE WHEN cpl.is_within_quota = 1 THEN 1 ELSE 0 END) AS awards_count,
+                MAX(
+                    CASE
+                        WHEN cpl.is_within_quota = 1 THEN 35
+                        WHEN cpl.qualify_status = 'QUALIFIED' THEN 25
+                        WHEN cpl.qualify_status = 'PENDING' THEN 10
+                        ELSE 0
+                    END
+                ) AS honor_tier_score
+            FROM class_poll_leaderboard cpl
+            GROUP BY cpl.student_id
+        ),
+        reg_agg AS (
+            SELECT
+                ar.student_id,
+                COUNT(*) AS registered_activity_count,
+                SUM(CASE WHEN a.activity_status IN ('OPEN', 'FULL') THEN 1 ELSE 0 END) AS upcoming_reg_count
+            FROM activity_registration ar
+            JOIN activity a ON a.activity_id = ar.activity_id
+            WHERE a.class_id = %s
+              AND ar.reg_status = 'REGISTERED'
+            GROUP BY ar.student_id
+        ),
+        base_metrics AS (
+            SELECT
+                s.student_id,
+                s.class_id,
+                s.student_no,
+                s.real_name,
+                s.account_status,
+                s.activity_points,
+                ci.class_code,
+                ci.class_name AS class_full_name,
+                pc.committee_id,
+                pc.position_name,
+                CASE WHEN pc.committee_id IS NOT NULL THEN 1 ELSE 0 END AS is_committee,
+                COALESCE(aa.attended_count, 0) AS attended_count,
+                COALESCE(aa.weighted_attendance, 0.0) AS weighted_attendance,
+                COALESCE(aa.present_cnt, 0) AS present_cnt,
+                COALESCE(aa.late_cnt, 0) AS late_cnt,
+                COALESCE(aa.leave_cnt, 0) AS leave_cnt,
+                COALESCE(na.mandatory_notice_read, 0) AS mandatory_notice_read,
+                COALESCE(va.poll_votes_cast, 0) AS poll_votes_cast,
+                COALESCE(va.poll_votes_cast, 0) AS votes_count,
+                COALESCE(fa.fee_total_batches, 0) AS fee_total_batches,
+                COALESCE(fa.fee_paid_batches, 0) AS fee_paid_batches,
+                COALESCE(ha.awards_count, 0) AS awards_count,
+                COALESCE(ha.honor_tier_score, 0) AS honor_tier_score,
+                COALESCE(ra.registered_activity_count, 0) AS registered_activity_count,
+                COALESCE(ra.upcoming_reg_count, 0) AS upcoming_reg_count,
+                IF(
+                    %s = 0,
+                    100.00,
+                    COALESCE(na.mandatory_notice_read, 0) * 100.0 / NULLIF(%s, 0)
+                ) AS raw_confirm_rate
+            FROM student s
+            JOIN class_info ci ON ci.class_id = s.class_id
+            LEFT JOIN primary_committee pc ON pc.student_id = s.student_id AND pc.rn = 1
+            LEFT JOIN att_agg aa ON aa.student_id = s.student_id
+            LEFT JOIN notice_agg na ON na.student_id = s.student_id
+            LEFT JOIN vote_agg va ON va.student_id = s.student_id
+            LEFT JOIN fee_agg fa ON fa.student_id = s.student_id
+            LEFT JOIN honor_agg ha ON ha.student_id = s.student_id
+            LEFT JOIN reg_agg ra ON ra.student_id = s.student_id
+            WHERE s.class_id = %s
+              AND (s.account_status = 'ACTIVE' OR s.student_id = %s)
+        )
+        SELECT
+            bm.student_id,
+            bm.class_id,
+            bm.student_no,
+            bm.real_name,
+            bm.account_status,
+            bm.activity_points,
+            bm.class_code,
+            bm.class_full_name,
+            bm.committee_id,
+            bm.position_name,
+            bm.is_committee,
+            bm.attended_count,
+            bm.weighted_attendance,
+            bm.present_cnt,
+            bm.late_cnt,
+            bm.leave_cnt,
+            bm.mandatory_notice_read,
+            bm.poll_votes_cast,
+            bm.votes_count,
+            bm.fee_total_batches,
+            bm.fee_paid_batches,
+            bm.awards_count,
+            bm.honor_tier_score,
+            bm.registered_activity_count,
+            bm.upcoming_reg_count,
+            ROUND(bm.raw_confirm_rate, 2) AS notice_confirm_rate_pct,
+            ROUND(
+                bm.activity_points * 5.0
+                + bm.attended_count * 6.0
+                + bm.raw_confirm_rate * 0.25
+                + bm.poll_votes_cast * 3.0,
+                2
+            ) AS engagement_score
+        FROM base_metrics bm
+        ORDER BY bm.student_no ASC, bm.student_id ASC
+        """,
+        (cid, cid, cid, cid, cid, cid, mnc_total, mnc_total, cid, extra_sid),
+        tag="单次全班综合 CTE 同步聚合 5 维雷达指标与综合活跃度得分（消除双重扫描）",
+    )
+
+
+def _build_engagement_snapshot_from_cohort(
+    cohort_rows: List[Dict[str, Any]],
+    student_id: int,
+    mandatory_notice_total: int,
     fallback_points: int,
 ) -> Dict[str, Any]:
-    ranking_rows = call_proc(
-        "sp_student_engagement_ranking",
-        (class_id,),
-        out_count=0,
-        tag="调用存储过程 sp_student_engagement_ranking 计算个人综合活跃度排名",
-    )
-    rows: List[Dict[str, Any]] = list(ranking_rows) if isinstance(ranking_rows, list) else []
-    total_students = len(rows)
-    target_row = next((r for r in rows if to_int(r.get("student_id")) == int(student_id)), None)
+    """复用单次全班聚合结果按 sp_student_engagement_ranking 同口径计算活跃度得分与 DENSE_RANK。"""
+    active_rows = [
+        r for r in cohort_rows
+        if str(r.get("account_status") or "ACTIVE").upper() == "ACTIVE"
+    ]
+    total_students = len(active_rows)
+    target_row = next((r for r in active_rows if to_int(r.get("student_id")) == int(student_id)), None)
 
-    if target_row:
-        rank = to_int(target_row.get("engagement_rank")) or total_students or 1
+    if target_row is not None:
+        def _rank_key(r: Dict[str, Any]) -> Tuple[int, int, int, int]:
+            return (
+                -to_int(r.get("activity_points")),
+                -to_int(r.get("attended_count")),
+                -to_int(r.get("mandatory_notice_read")),
+                -to_int(r.get("poll_votes_cast")),
+            )
+
+        distinct_keys = sorted({_rank_key(r) for r in active_rows})
+        rank = distinct_keys.index(_rank_key(target_row)) + 1
         percentile = (
             round(max(0.0, min(100.0, (total_students - rank + 1) * 100.0 / total_students)), 1)
             if total_students > 0
@@ -122,9 +336,9 @@ def _build_engagement_snapshot(
             "total_students": total_students,
             "percentile_pct": percentile,
             "registered_activity_count": to_int(target_row.get("registered_activity_count")),
-            "attended_session_count": to_int(target_row.get("attended_session_count")),
+            "attended_session_count": to_int(target_row.get("attended_count")),
             "mandatory_notice_read": to_int(target_row.get("mandatory_notice_read")),
-            "mandatory_notice_total": to_int(target_row.get("mandatory_notice_total")),
+            "mandatory_notice_total": int(mandatory_notice_total),
             "notice_confirm_rate_pct": to_float(target_row.get("notice_confirm_rate_pct"), ndigits=2),
             "poll_votes_cast": to_int(target_row.get("poll_votes_cast")),
         }
@@ -143,18 +357,25 @@ def _build_engagement_snapshot(
     }
 
 
-def _compute_radar_and_adjacent(
+def _compute_engagement_radar_and_adjacent(
     class_id: int,
     student_id: int,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    fallback_points: int,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     raw_benchmarks = fetch_class_benchmarks(
         class_id,
         tag="汇总班级 5 维雷达全局基准分母（最高积分/总签到场次/必读通知/投票限额）",
     )
-    cohort_rows = fetch_cohort_engagement_metrics(
-        class_id,
-        extra_student_id=student_id,
-        tag="聚合全班 5 维雷达指标与 CTE 班内评优窗口分层",
+    cohort_rows = _fetch_dossier_cohort_metrics(
+        class_id=class_id,
+        student_id=student_id,
+        mandatory_notice_total=to_int(raw_benchmarks.get("mandatory_notice_total")),
+    )
+    engagement_snapshot = _build_engagement_snapshot_from_cohort(
+        cohort_rows=cohort_rows,
+        student_id=student_id,
+        mandatory_notice_total=to_int(raw_benchmarks.get("mandatory_notice_total")),
+        fallback_points=fallback_points,
     )
     effective_benchmarks = resolve_effective_benchmarks(raw_benchmarks, cohort_rows)
 
@@ -211,6 +432,7 @@ def _compute_radar_and_adjacent(
         class_avg_vector.append(class_avg)
 
     return (
+        engagement_snapshot,
         {
             "dimensions": dimensions,
             "student_vector": student_vector,
@@ -428,6 +650,79 @@ def _fetch_poll_participation(class_id: int, student_id: int) -> List[Dict[str, 
     return result
 
 
+def _fetch_mentor_consultations(
+    student_id: int,
+    *,
+    viewer_role: str,
+    viewer_teacher_id: Optional[int],
+    teacher_role_type: str,
+    is_self: bool,
+    student_mentor_id: Optional[int],
+) -> List[Dict[str, Any]]:
+    """查询该生最近 6 条已完成导师指导纪要摘要，严格受 RBAC 与私密正文隔离保护。"""
+    is_assigned_mentor = (
+        viewer_role == "TEACHER"
+        and viewer_teacher_id is not None
+        and student_mentor_id is not None
+        and int(viewer_teacher_id) == int(student_mentor_id)
+    )
+    is_counselor_or_head = (
+        viewer_role == "TEACHER"
+        and teacher_role_type in {"COUNSELOR", "HEAD_TEACHER"}
+    )
+    # 仅学生本人、对应导师或辅导员/班主任可见；班委看同学档案与非对应学业导师均不可见
+    if not (is_self or is_assigned_mentor or is_counselor_or_head):
+        return []
+
+    rows = query_all(
+        """
+        SELECT
+            mc.consultation_id,
+            mc.consultation_no,
+            mc.mentor_teacher_id,
+            mc.topic_category,
+            mc.topic_title,
+            t.real_name AS mentor_name,
+            mc.completed_at,
+            mc.mentor_minutes,
+            mc.follow_up_action,
+            mc.student_rating
+        FROM mentor_consultation mc
+        JOIN teacher t ON t.teacher_id = mc.mentor_teacher_id
+        WHERE mc.student_id = %s
+          AND mc.consultation_status = 'COMPLETED'
+        ORDER BY mc.completed_at DESC, mc.consultation_id DESC
+        LIMIT 6
+        """,
+        (student_id,),
+        tag="查询学生最近 6 条已完成学业导师指导纪要摘要",
+    )
+
+    result: List[Dict[str, Any]] = []
+    for r in rows:
+        row_mentor_id = to_int(r.get("mentor_teacher_id"), 0)
+        can_view_minutes = is_self or (
+            viewer_role == "TEACHER"
+            and viewer_teacher_id is not None
+            and row_mentor_id == int(viewer_teacher_id)
+        )
+        rating_raw = r.get("student_rating")
+        result.append(
+            {
+                "consultation_id": to_int(r.get("consultation_id")),
+                "consultation_no": str(r.get("consultation_no") or ""),
+                "topic_category": str(r.get("topic_category") or ""),
+                "topic_title": str(r.get("topic_title") or ""),
+                "mentor_name": str(r.get("mentor_name") or ""),
+                "completed_at": r.get("completed_at"),
+                "mentor_minutes": r.get("mentor_minutes") if can_view_minutes else None,
+                "follow_up_action": r.get("follow_up_action"),
+                "student_rating": to_int(rating_raw) if rating_raw is not None else None,
+            }
+        )
+    return result
+
+
 @router.get("/students/{student_id}")
 def get_student_chronicle_dossier(
     student_id: int = Path(..., ge=1, description="目标学生主键 ID"),
@@ -448,6 +743,7 @@ def get_student_chronicle_dossier(
     is_committee = bool(raw_student.get("committee_id") and to_int(raw_student.get("committee_is_active")) == 1)
 
     viewer_tid = int(current_user["teacher_id"]) if current_user.get("teacher_id") else None
+    teacher_role_type = str(current_user.get("role_type") or "").upper()
     mtid = raw_student.get("mentor_teacher_id")
 
     profile: Dict[str, Any] = {
@@ -476,12 +772,11 @@ def get_student_chronicle_dossier(
         "term_name": raw_student.get("term_name") if is_committee else None,
     }
 
-    engagement_snapshot = _build_engagement_snapshot(
+    engagement_snapshot, radar_comparison, adjacent_students = _compute_engagement_radar_and_adjacent(
         class_id=class_id,
         student_id=student_id,
         fallback_points=profile["activity_points"],
     )
-    radar_comparison, adjacent_students = _compute_radar_and_adjacent(class_id=class_id, student_id=student_id)
     if viewer_role == "STUDENT":
         adjacent_students = dict(_EMPTY_ADJACENT)
 
@@ -501,6 +796,15 @@ def get_student_chronicle_dossier(
             for cand in award_candidacies
         ]
 
+    mentor_consultations = _fetch_mentor_consultations(
+        student_id=student_id,
+        viewer_role=viewer_role,
+        viewer_teacher_id=viewer_tid,
+        teacher_role_type=teacher_role_type,
+        is_self=is_self,
+        student_mentor_id=int(mtid) if mtid is not None else None,
+    )
+
     hide_poll_progress = viewer_role == "COMMITTEE" and not is_self
     return {
         "can_view_private": can_view_leave_private,
@@ -511,6 +815,7 @@ def get_student_chronicle_dossier(
         "fee_payments": _fetch_fee_payments(student_id=student_id),
         "notice_records": _fetch_notice_records(class_id=class_id, student_id=student_id),
         "leave_records": _fetch_leave_records(student_id=student_id, can_view_private=True) if can_view_leave_private else [],
+        "mentor_consultations": mentor_consultations,
         "award_candidacies": award_candidacies,
         "poll_participation": [] if hide_poll_progress else _fetch_poll_participation(class_id=class_id, student_id=student_id),
         "adjacent_students": adjacent_students,
@@ -534,6 +839,11 @@ def _format_month_label(month_key: str) -> str:
 
 
 def _fetch_chronicle_class_info(class_id: int) -> Dict[str, Any]:
+    cid = int(class_id)
+    cached = read_cache.get("chronicle_class_info", cid)
+    if cached is not None:
+        return cached
+
     row = query_one(
         """
         SELECT
@@ -542,7 +852,7 @@ def _fetch_chronicle_class_info(class_id: int) -> Dict[str, Any]:
         FROM class_info
         WHERE class_id = %s
         """,
-        (class_id,),
+        (cid,),
         tag="查询班级数字年鉴基础概况 (class_info)",
     )
     if not row:
@@ -553,6 +863,13 @@ def _fetch_chronicle_class_info(class_id: int) -> Dict[str, Any]:
     row["class_id"] = int(row["class_id"])
     row["grade_year"] = int(row["grade_year"])
     row["student_count"] = int(row["student_count"])
+    read_cache.set(
+        "chronicle_class_info",
+        cid,
+        row,
+        ttl=_CHRONICLE_CLASS_INFO_CACHE_TTL,
+        class_id=cid,
+    )
     return row
 
 
@@ -740,35 +1057,90 @@ def _fetch_chronicle_timeline_events(
             [
                 """
                 SELECT
-                    CONCAT('finance:opening:', ft.trans_id) AS event_key,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN CONCAT('finance:opening:', ft.trans_id)
+                        ELSE CONCAT('finance:expense:', ft.trans_id)
+                    END AS event_key,
                     'fund_transaction' AS source_table,
                     ft.trans_id AS source_id,
                     'FINANCE' AS track,
-                    'OPENING' AS subtype,
-                    '期初结转' AS subtype_label,
-                    '#0F766E' AS badge_color,
-                    CONCAT('阳光班费专户期初结转入账 ¥', FORMAT(ft.amount, 2)) AS title,
-                    CONCAT(ft.trans_no, ' · ', ft.counterparty) AS subtitle,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN 'OPENING'
+                        ELSE 'EXPENSE_CLAIM'
+                    END AS subtype,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN '期初结转'
+                        ELSE '报销核销'
+                    END AS subtype_label,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN '#0F766E'
+                        ELSE '#B41F3A'
+                    END AS badge_color,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN CONCAT('阳光班费专户期初结转入账 ¥', FORMAT(ft.amount, 2))
+                        ELSE COALESCE(ec.claim_title, ft.summary)
+                    END AS title,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN CONCAT(ft.trans_no, ' · ', ft.counterparty)
+                        ELSE CONCAT(
+                            '支出 ¥', FORMAT(ft.amount, 2),
+                            ' · 结余 ¥', FORMAT(ft.balance_after, 2),
+                            ' · ', COALESCE(fb.budget_category, '专项支出')
+                        )
+                    END AS subtitle,
                     ft.summary AS excerpt,
                     ft.trans_time AS event_time,
                     DATE_FORMAT(ft.trans_time, '%%Y-%%m') AS month_key,
                     'ARCHIVED' AS phase,
-                    'INCOME' AS status_code,
-                    mgr_stu.real_name AS actor_name,
-                    mgr_cm.position_name AS actor_role,
-                    mgr_cm.student_id AS actor_student_id,
-                    1 AS is_milestone,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN 'INCOME'
+                        ELSE 'EXPENSE'
+                    END AS status_code,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN mgr_stu.real_name
+                        ELSE COALESCE(app_stu.real_name, ft.counterparty)
+                    END AS actor_name,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN mgr_cm.position_name
+                        ELSE COALESCE(app_cm.position_name, '报销经办人')
+                    END AS actor_role,
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN mgr_cm.student_id
+                        ELSE ec.applicant_id
+                    END AS actor_student_id,
+                    CASE
+                        WHEN ft.ref_type = 'OPENING' OR ft.amount >= 400.00 THEN 1
+                        ELSE 0
+                    END AS is_milestone,
                     'finance' AS target_module,
-                    JSON_OBJECT(
-                        'trans_no', ft.trans_no, 'trans_type', ft.trans_type,
-                        'amount', ft.amount, 'balance_after', ft.balance_after,
-                        'counterparty', ft.counterparty
-                    ) AS metrics_json
+                    CASE ft.ref_type
+                        WHEN 'OPENING' THEN JSON_OBJECT(
+                            'trans_no', ft.trans_no, 'trans_type', ft.trans_type,
+                            'amount', ft.amount, 'balance_after', ft.balance_after,
+                            'counterparty', ft.counterparty
+                        )
+                        ELSE JSON_OBJECT(
+                            'trans_no', ft.trans_no, 'trans_type', ft.trans_type,
+                            'claim_id', ec.claim_id, 'claim_no', ec.claim_no,
+                            'budget_title', fb.budget_title, 'budget_category', fb.budget_category,
+                            'vendor_name', ft.counterparty, 'auditor_name', aud_t.real_name,
+                            'amount', ft.amount, 'balance_after', ft.balance_after
+                        )
+                    END AS metrics_json
                 FROM fund_transaction ft
                 JOIN class_fund_account cfa ON cfa.account_id = ft.account_id
-                JOIN committee_member mgr_cm ON mgr_cm.committee_id = cfa.manager_id
-                JOIN student mgr_stu ON mgr_stu.student_id = mgr_cm.student_id
-                WHERE cfa.class_id = %s AND ft.ref_type = 'OPENING'
+                LEFT JOIN committee_member mgr_cm
+                    ON ft.ref_type = 'OPENING' AND mgr_cm.committee_id = cfa.manager_id
+                LEFT JOIN student mgr_stu ON mgr_stu.student_id = mgr_cm.student_id
+                LEFT JOIN expense_claim ec
+                    ON ft.ref_type = 'EXPENSE_CLAIM' AND ec.claim_id = ft.ref_id
+                LEFT JOIN fund_budget fb ON fb.budget_id = ec.budget_id
+                LEFT JOIN student app_stu ON app_stu.student_id = ec.applicant_id
+                LEFT JOIN committee_member app_cm
+                    ON app_cm.student_id = app_stu.student_id AND app_cm.is_active = 1
+                LEFT JOIN teacher aud_t ON aud_t.teacher_id = ec.auditor_teacher_id
+                WHERE cfa.class_id = %s
+                  AND ft.ref_type IN ('OPENING', 'EXPENSE_CLAIM')
                 """,
                 """
                 SELECT
@@ -826,83 +1198,19 @@ def _fetch_chronicle_timeline_events(
                 ) fp_sum ON fp_sum.batch_id = fcb.batch_id
                 WHERE cfa.class_id = %s
                 """,
-                """
-                SELECT
-                    CONCAT('finance:expense:', ft.trans_id) AS event_key,
-                    'fund_transaction' AS source_table,
-                    ft.trans_id AS source_id,
-                    'FINANCE' AS track,
-                    'EXPENSE_CLAIM' AS subtype,
-                    '报销核销' AS subtype_label,
-                    '#B41F3A' AS badge_color,
-                    COALESCE(ec.claim_title, ft.summary) AS title,
-                    CONCAT(
-                        '支出 ¥', FORMAT(ft.amount, 2),
-                        ' · 结余 ¥', FORMAT(ft.balance_after, 2),
-                        ' · ', COALESCE(fb.budget_category, '专项支出')
-                    ) AS subtitle,
-                    ft.summary AS excerpt,
-                    ft.trans_time AS event_time,
-                    DATE_FORMAT(ft.trans_time, '%%Y-%%m') AS month_key,
-                    'ARCHIVED' AS phase,
-                    'EXPENSE' AS status_code,
-                    COALESCE(app_stu.real_name, ft.counterparty) AS actor_name,
-                    COALESCE(app_cm.position_name, '报销经办人') AS actor_role,
-                    ec.applicant_id AS actor_student_id,
-                    CASE WHEN ft.amount >= 400.00 THEN 1 ELSE 0 END AS is_milestone,
-                    'finance' AS target_module,
-                    JSON_OBJECT(
-                        'trans_no', ft.trans_no, 'trans_type', ft.trans_type,
-                        'claim_id', ec.claim_id, 'claim_no', ec.claim_no,
-                        'budget_title', fb.budget_title, 'budget_category', fb.budget_category,
-                        'vendor_name', ft.counterparty, 'auditor_name', aud_t.real_name,
-                        'amount', ft.amount, 'balance_after', ft.balance_after
-                    ) AS metrics_json
-                FROM fund_transaction ft
-                JOIN class_fund_account cfa ON cfa.account_id = ft.account_id
-                LEFT JOIN expense_claim ec ON ec.claim_id = ft.ref_id
-                LEFT JOIN fund_budget fb ON fb.budget_id = ec.budget_id
-                LEFT JOIN student app_stu ON app_stu.student_id = ec.applicant_id
-                LEFT JOIN committee_member app_cm ON app_cm.student_id = app_stu.student_id AND app_cm.is_active = 1
-                LEFT JOIN teacher aud_t ON aud_t.teacher_id = ec.auditor_teacher_id
-                WHERE cfa.class_id = %s AND ft.ref_type = 'EXPENSE_CLAIM'
-                """,
             ]
         )
-        params.extend([class_id, class_id, class_id, class_id])
+        params.extend([class_id, class_id, class_id])
 
     union_body = "\nUNION ALL\n".join(branches)
+    # 省略 MySQL 外层带 TEXT/JSON 列的 filesort，由 Python 在 ~0.05ms 内对百行级结果精准排序
     rows = query_all(
-        f"""
-        SELECT
-            chronicle_union.event_key,
-            chronicle_union.source_table,
-            chronicle_union.source_id,
-            chronicle_union.track,
-            chronicle_union.subtype,
-            chronicle_union.subtype_label,
-            chronicle_union.badge_color,
-            chronicle_union.title,
-            chronicle_union.subtitle,
-            chronicle_union.excerpt,
-            chronicle_union.event_time,
-            chronicle_union.month_key,
-            chronicle_union.phase,
-            chronicle_union.status_code,
-            chronicle_union.actor_name,
-            chronicle_union.actor_role,
-            chronicle_union.actor_student_id,
-            chronicle_union.is_milestone,
-            chronicle_union.target_module,
-            chronicle_union.metrics_json
-        FROM ({union_body}) AS chronicle_union
-        ORDER BY chronicle_union.event_time {direction}, chronicle_union.event_key {direction}
-        """,
+        union_body,
         tuple(params),
         tag="多源 UNION ALL 显式列投影实时聚合班级数字年鉴学期大事记时间轴",
     )
 
-    return [
+    events = [
         {
             "event_key": str(r["event_key"]),
             "source_table": str(r["source_table"]),
@@ -927,6 +1235,11 @@ def _fetch_chronicle_timeline_events(
         }
         for r in rows
     ]
+    events.sort(
+        key=lambda e: (str(e.get("event_time") or ""), e["event_key"]),
+        reverse=(direction != "ASC"),
+    )
+    return events
 
 
 def _fetch_chronicle_milestone_kpis(
@@ -1095,24 +1408,39 @@ def _build_monthly_pulse(
         if mask_finance
         else query_all(
             """
+            WITH monthly AS (
+                SELECT
+                    ft.trans_ym AS month_key,
+                    ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE 0.00 END), 0.00), 2) AS income_amount,
+                    ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'EXPENSE' THEN ft.amount ELSE 0.00 END), 0.00), 2) AS expense_amount
+                FROM class_fund_account cfa
+                JOIN fund_transaction ft ON ft.account_id = cfa.account_id
+                WHERE cfa.class_id = %s
+                GROUP BY ft.trans_ym
+            )
             SELECT
-                DATE_FORMAT(ft.trans_time, '%%Y-%%m') AS month_key,
-                COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE 0.00 END), 0.00) AS income_amount,
-                COALESCE(SUM(CASE WHEN ft.trans_type = 'EXPENSE' THEN ft.amount ELSE 0.00 END), 0.00) AS expense_amount
-            FROM fund_transaction ft
-            JOIN class_fund_account cfa ON cfa.account_id = ft.account_id
-            WHERE cfa.class_id = %s
-            GROUP BY DATE_FORMAT(ft.trans_time, '%%Y-%%m')
+                month_key,
+                income_amount,
+                expense_amount,
+                ROUND(
+                    SUM(income_amount - expense_amount) OVER (
+                        ORDER BY month_key ASC
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    ),
+                    2
+                ) AS closing_balance
+            FROM monthly
             ORDER BY month_key ASC
             """,
             (class_id,),
-            tag="按月聚合阳光班费收支与月末结余脉冲曲线",
+            tag="利用 STORED 生成列 trans_ym 覆盖索引与窗口函数按月聚合阳光班费收支与月末结余脉冲曲线",
         )
     )
-    finance_by_month: Dict[str, Tuple[float, float]] = {
+    finance_by_month: Dict[str, Tuple[float, float, float]] = {
         str(r["month_key"]): (
             to_float(r.get("income_amount"), ndigits=2),
             to_float(r.get("expense_amount"), ndigits=2),
+            to_float(r.get("closing_balance"), ndigits=2),
         )
         for r in finance_rows
     }
@@ -1127,7 +1455,7 @@ def _build_monthly_pulse(
         if trk in bucket:
             bucket[trk] += 1
 
-    running_balance = 0.0
+    last_balance = 0.0
     pulse: List[Dict[str, Any]] = []
     for mk in sorted(set(counts_by_month) | set(finance_by_month)):
         cnt = counts_by_month.get(mk, {"ACTIVITY": 0, "ANNOUNCEMENT": 0, "POLL": 0, "FINANCE": 0})
@@ -1150,8 +1478,11 @@ def _build_monthly_pulse(
                 }
             )
         else:
-            inc, exp = finance_by_month.get(mk, (0.0, 0.0))
-            running_balance = round(running_balance + inc - exp, 2)
+            fin_entry = finance_by_month.get(mk)
+            if fin_entry is not None:
+                inc, exp, last_balance = fin_entry
+            else:
+                inc, exp = 0.0, 0.0
             fin_c = cnt["FINANCE"]
             pulse.append(
                 {
@@ -1160,7 +1491,7 @@ def _build_monthly_pulse(
                     "total_events": cnt["ACTIVITY"] + cnt["ANNOUNCEMENT"] + cnt["POLL"] + fin_c,
                     "income_amount": inc,
                     "expense_amount": exp,
-                    "closing_balance": running_balance,
+                    "closing_balance": last_balance,
                 }
             )
     return pulse
@@ -1314,33 +1645,63 @@ def _fetch_governance_roster(class_id: int, *, can_view_contact: bool) -> Dict[s
     return {"teachers": teachers, "committee": committee}
 
 
+def _apply_teacher_mentee_flags(
+    directory: List[Dict[str, Any]],
+    viewer_teacher_id: Optional[int],
+) -> None:
+    """根据当前登录教师 ID 实时刷新 student_directory 中的 is_my_mentee 标记，避免跨教师共享缓存串台。"""
+    tid = int(viewer_teacher_id) if viewer_teacher_id is not None else None
+    for item in directory:
+        mtid = item.get("mentor_teacher_id")
+        item["is_my_mentee"] = bool(tid is not None and mtid is not None and int(mtid) == tid)
+
+
 def _fetch_student_directory(
     class_id: int,
     *,
     viewer_teacher_id: Optional[int] = None,
     only_student_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    ranking_rows = call_proc(
-        "sp_student_engagement_ranking",
-        (class_id,),
-        out_count=0,
+    # 普通学生视角：使用单次综合 CTE 跳过全班 60 人存储过程扫描，绝不读取或复用管理端全班缓存
+    if only_student_id is not None:
+        self_row = fetch_student_self_engagement_row(
+            class_id=class_id,
+            student_id=int(only_student_id),
+            include_directory_meta=True,
+        )
+        if not self_row:
+            return []
+        total_b = to_int(self_row.get("total_batches"))
+        paid_b = to_int(self_row.get("paid_batches"))
+        mtid_raw = self_row.get("mentor_teacher_id")
+        mtid = int(mtid_raw) if mtid_raw is not None else None
+        return [
+            {
+                "student_id": int(self_row["student_id"]),
+                "student_no": str(self_row["student_no"]),
+                "real_name": str(self_row["real_name"]),
+                "avatar_color": self_row.get("avatar_color") or "#1E40AF",
+                "position_name": str(self_row.get("position_name") or "班级成员"),
+                "dorm_room": str(self_row.get("dorm_room") or ""),
+                "mentor_teacher_id": mtid,
+                "mentor_name": self_row.get("mentor_name"),
+                "mentor_title": self_row.get("mentor_title"),
+                "mentor_remark": self_row.get("mentor_remark"),
+                "is_my_mentee": False,
+                "activity_points": to_int(self_row.get("activity_points")),
+                "engagement_score": to_float(self_row.get("engagement_score"), ndigits=2),
+                "engagement_rank": to_int(self_row.get("engagement_rank")),
+                "fee_paid": bool(total_b == 0 or paid_b >= total_b),
+            }
+        ]
+
+    rows = fetch_class_engagement_ranking_cached(
+        class_id,
+        ttl=_CHRONICLE_OVERVIEW_CACHE_TTL,
         tag="调用存储过程 sp_student_engagement_ranking 生成全班年鉴成长名录",
     )
-    rows: List[Dict[str, Any]] = list(ranking_rows) if isinstance(ranking_rows, list) else []
-    if only_student_id is not None:
-        rows = [r for r in rows if to_int(r.get("student_id")) == int(only_student_id)]
-        if not rows:
-            return []
-
-    fp_filter = "AND fp.student_id = %s" if only_student_id is not None else ""
-    stu_filter = "AND s.student_id = %s" if only_student_id is not None else ""
-    meta_params: Tuple[Any, ...] = (
-        (class_id, int(only_student_id), class_id, int(only_student_id))
-        if only_student_id is not None
-        else (class_id, class_id)
-    )
     meta_rows = query_all(
-        f"""
+        """
         SELECT
             s.student_id, s.avatar_color, s.mentor_teacher_id, s.mentor_remark,
             mt.real_name AS mentor_name, mt.title_name AS mentor_title,
@@ -1356,12 +1717,12 @@ def _fetch_student_directory(
             FROM fee_payment fp
             JOIN fee_collection_batch fcb ON fcb.batch_id = fp.batch_id
             JOIN class_fund_account cfa ON cfa.account_id = fcb.account_id
-            WHERE cfa.class_id = %s {fp_filter}
+            WHERE cfa.class_id = %s
             GROUP BY fp.student_id
         ) fp_agg ON fp_agg.student_id = s.student_id
-        WHERE s.class_id = %s AND s.account_status = 'ACTIVE' {stu_filter}
+        WHERE s.class_id = %s AND s.account_status = 'ACTIVE'
         """,
-        meta_params,
+        (class_id, class_id),
         tag="补充查询学生学业导师、头像主题色与阳光班费缴清状态",
     )
     meta_by_sid: Dict[int, Dict[str, Any]] = {}
@@ -1425,7 +1786,7 @@ def get_class_chronicle_overview(
     timeline_offset: int = Query(default=0, ge=0, description="时间轴分页偏移量（默认 0）"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """获取班级数字年鉴全景聚合视图（按角色执行财务与评优实时票数隔离）。"""
+    """获取班级数字年鉴全景聚合视图（按角色执行财务与评优实时票数隔离，带 15s 短 TTL 隔离读缓存）。"""
     track_norm = (track or "ALL").strip().upper()
     if track_norm not in _VALID_CHRONICLE_TRACKS:
         raise HTTPException(
@@ -1459,15 +1820,79 @@ def get_class_chronicle_overview(
         target_class_id = user_class_id
 
     viewer_tid = int(current_user["teacher_id"]) if current_user.get("teacher_id") else None
+    role_scope = "TEACHER" if is_teacher else ("COMMITTEE" if viewer_role == "COMMITTEE" else "STUDENT")
+    student_scope_id = int(viewer_sid) if (is_student_viewer and viewer_sid is not None) else None
 
-    class_info = _fetch_chronicle_class_info(target_class_id)
-    all_events = _fetch_chronicle_timeline_events(
-        class_id=target_class_id,
-        order_dir="ASC" if order_norm == "asc" else "DESC",
-        include_finance=not is_student_viewer,
-        include_vote_stats=is_teacher,
+    overview_cache_key = (
+        target_class_id,
+        role_scope,
+        track_norm,
+        order_norm,
+        bool(include_upcoming),
+        bool(include_expense_items),
+        timeline_limit,
+        timeline_offset,
+        student_scope_id,
     )
+    cached_payload = read_cache.get("chronicle_overview", overview_cache_key)
+    if cached_payload is not None:
+        if is_teacher:
+            _apply_teacher_mentee_flags(cached_payload.get("student_directory") or [], viewer_tid)
+        return cached_payload
 
+    base_cache_key = (target_class_id, role_scope, student_scope_id)
+    base_bundle = read_cache.get("chronicle_overview_base", base_cache_key)
+    if base_bundle is None:
+        class_info = _fetch_chronicle_class_info(target_class_id)
+        all_events_desc = _fetch_chronicle_timeline_events(
+            class_id=target_class_id,
+            order_dir="DESC",
+            include_finance=not is_student_viewer,
+            include_vote_stats=is_teacher,
+        )
+        milestone_kpis = _fetch_chronicle_milestone_kpis(
+            class_id=target_class_id,
+            all_events=all_events_desc,
+            include_finance=not is_student_viewer,
+            include_votes=is_teacher,
+        )
+        monthly_pulse = _build_monthly_pulse(
+            class_id=target_class_id,
+            all_events=all_events_desc,
+            mask_finance=is_student_viewer,
+        )
+        honor_hall = _fetch_honor_hall(class_id=target_class_id, include_ongoing_and_votes=is_teacher)
+        governance_roster = _fetch_governance_roster(class_id=target_class_id, can_view_contact=True)
+
+        if viewer_role in {"COMMITTEE", "TEACHER"}:
+            student_directory = _fetch_student_directory(class_id=target_class_id, viewer_teacher_id=viewer_tid)
+        elif is_student_viewer and viewer_sid is not None:
+            student_directory = _fetch_student_directory(class_id=target_class_id, only_student_id=int(viewer_sid))
+        else:
+            student_directory = []
+
+        base_bundle = {
+            "class_info": class_info,
+            "all_events_desc": all_events_desc,
+            "milestone_kpis": milestone_kpis,
+            "monthly_pulse": monthly_pulse,
+            "honor_hall": honor_hall,
+            "governance_roster": governance_roster,
+            "student_directory": student_directory,
+        }
+        read_cache.set(
+            "chronicle_overview_base",
+            base_cache_key,
+            base_bundle,
+            ttl=_CHRONICLE_OVERVIEW_CACHE_TTL,
+            class_id=target_class_id,
+        )
+
+    all_events = (
+        list(reversed(base_bundle["all_events_desc"]))
+        if order_norm == "asc"
+        else base_bundle["all_events_desc"]
+    )
     scoped_events = [
         ev
         for ev in all_events
@@ -1492,39 +1917,30 @@ def get_class_chronicle_overview(
     else:
         timeline_events = filtered_timeline_events
 
-    milestone_kpis = _fetch_chronicle_milestone_kpis(
-        class_id=target_class_id,
-        all_events=all_events,
-        include_finance=not is_student_viewer,
-        include_votes=is_teacher,
-    )
-    monthly_pulse = _build_monthly_pulse(
-        class_id=target_class_id,
-        all_events=all_events,
-        mask_finance=is_student_viewer,
-    )
-    honor_hall = _fetch_honor_hall(class_id=target_class_id, include_ongoing_and_votes=is_teacher)
-    governance_roster = _fetch_governance_roster(class_id=target_class_id, can_view_contact=True)
+    student_directory_out = base_bundle["student_directory"]
+    if is_teacher:
+        _apply_teacher_mentee_flags(student_directory_out, viewer_tid)
 
-    if viewer_role in {"COMMITTEE", "TEACHER"}:
-        student_directory = _fetch_student_directory(class_id=target_class_id, viewer_teacher_id=viewer_tid)
-    elif is_student_viewer and viewer_sid is not None:
-        student_directory = _fetch_student_directory(class_id=target_class_id, only_student_id=int(viewer_sid))
-    else:
-        student_directory = []
-
-    return {
-        "class_info": class_info,
+    payload: Dict[str, Any] = {
+        "class_info": base_bundle["class_info"],
         "timeline_events": timeline_events,
         "timeline_total": timeline_total,
         "track_counts": track_counts,
-        "milestone_kpis": milestone_kpis,
-        "monthly_pulse": monthly_pulse,
-        "honor_hall": honor_hall,
-        "governance_roster": governance_roster,
-        "student_directory": student_directory,
+        "milestone_kpis": base_bundle["milestone_kpis"],
+        "monthly_pulse": base_bundle["monthly_pulse"],
+        "honor_hall": base_bundle["honor_hall"],
+        "governance_roster": base_bundle["governance_roster"],
+        "student_directory": student_directory_out,
         "can_view_full_directory": viewer_role in {"COMMITTEE", "TEACHER"},
     }
+    read_cache.set(
+        "chronicle_overview",
+        overview_cache_key,
+        payload,
+        ttl=_CHRONICLE_OVERVIEW_CACHE_TTL,
+        class_id=target_class_id,
+    )
+    return payload
 
 
 def _compute_transcript_code(

@@ -270,8 +270,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
   isolation: isolate;
   transition:
-    color 180ms var(--ease-out-quart),
-    transform 120ms var(--ease-out-quart);
+    color 180ms var(--ease-editorial),
+    transform 120ms var(--ease-editorial);
 }
 
 .ed-tab-item::before {
@@ -282,23 +282,23 @@ onBeforeUnmount(() => {
   background: linear-gradient(
     180deg,
     rgba(24, 47, 83, 0) 0%,
-    rgba(24, 47, 83, 0.045) 100%
+    rgba(24, 47, 83, 0.04) 100%
   );
   opacity: 0;
-  transform: scaleY(0.86);
+  transform: scaleY(0.88);
   transform-origin: center bottom;
   pointer-events: none;
   transition:
-    opacity 180ms var(--ease-out-quart),
-    transform 200ms var(--ease-out-quart);
+    opacity 180ms var(--ease-editorial),
+    transform 200ms var(--ease-editorial);
 }
 
 .ed-tab-item.is-active::before {
   background: linear-gradient(
     180deg,
     rgba(122, 12, 53, 0) 0%,
-    rgba(122, 12, 53, 0.042) 68%,
-    rgba(207, 175, 112, 0.065) 100%
+    rgba(122, 12, 53, 0.04) 70%,
+    rgba(138, 106, 47, 0.055) 100%
   );
 }
 
@@ -324,8 +324,8 @@ onBeforeUnmount(() => {
   display: inline-block;
   white-space: nowrap;
   transition:
-    color 200ms var(--ease-out-quart),
-    transform 180ms var(--ease-out-quart);
+    color 180ms var(--ease-editorial),
+    transform 180ms var(--ease-editorial);
 }
 
 .ed-tab-label::after {
@@ -348,7 +348,7 @@ onBeforeUnmount(() => {
 }
 
 .ed-tab-item:active {
-  transform: translate3d(0, 1px, 0);
+  transform: translate3d(0, 1px, 0) scale(0.99);
 }
 
 .ed-tab-item.is-active {
@@ -375,11 +375,11 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-subtle);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
   transition:
-    color 180ms var(--ease-out-quart),
-    background-color 180ms var(--ease-out-quart),
-    border-color 180ms var(--ease-out-quart),
-    box-shadow 180ms var(--ease-out-quart),
-    transform 220ms var(--ease-out-expo);
+    color 180ms var(--ease-editorial),
+    background-color 180ms var(--ease-editorial),
+    border-color 180ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial),
+    transform 180ms var(--ease-editorial);
 }
 
 .ed-tab-item:hover .ed-tab-count {
@@ -391,24 +391,11 @@ onBeforeUnmount(() => {
 
 .ed-tab-item.is-active .ed-tab-count {
   color: var(--accent-ink);
-  background: linear-gradient(180deg, #FCF7F9 0%, var(--accent-soft) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--accent-soft) 100%);
   border-color: var(--accent-border);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.78),
     0 1px 2px rgba(122, 12, 53, 0.08);
-  animation: tabCountPop 260ms var(--ease-out-quart) both;
-}
-
-@keyframes tabCountPop {
-  0% {
-    transform: scale(0.93);
-  }
-  55% {
-    transform: scale(1.07);
-  }
-  100% {
-    transform: scale(1);
-  }
 }
 
 .ed-tabs-indicator {
@@ -416,25 +403,24 @@ onBeforeUnmount(() => {
   left: 0;
   bottom: 0;
   width: 1px;
-  height: 2.5px;
+  height: 2px;
   background: linear-gradient(
     90deg,
     var(--accent) 0%,
-    var(--accent) 60%,
+    var(--accent) 68%,
     var(--brass-bright) 100%
   );
   box-shadow:
-    0 1px 5px rgba(122, 12, 53, 0.24),
-    0 0 1px rgba(207, 175, 112, 0.48);
+    0 1px 4px rgba(122, 12, 53, 0.2),
+    0 0 1px rgba(207, 175, 112, 0.42);
   transform-origin: 0 50%;
   pointer-events: none;
-  will-change: transform, opacity;
 }
 
 .ed-tabs-indicator.is-animated {
   transition:
-    transform 240ms var(--ease-out-expo),
-    opacity 160ms var(--ease-out-quart);
+    transform 240ms var(--ease-editorial),
+    opacity 160ms var(--ease-editorial);
 }
 
 @media (max-width: 540px) {
@@ -454,10 +440,6 @@ onBeforeUnmount(() => {
   .ed-tab-label-text,
   .ed-tab-count {
     transition-duration: 0.01ms !important;
-  }
-
-  .ed-tab-item.is-active .ed-tab-count {
-    animation: none;
   }
 
   .ed-tab-item:active,

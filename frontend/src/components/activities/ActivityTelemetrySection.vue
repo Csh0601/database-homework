@@ -93,8 +93,8 @@ const categoryStats = computed(() => {
 
 const PAPER_TOOLTIP_BASE = Object.freeze({
   confine: true,
-  backgroundColor: 'rgba(255, 255, 255, 0.92)',
-  borderColor: 'rgba(20, 28, 38, 0.14)',
+  backgroundColor: 'rgba(253, 252, 250, 0.94)',
+  borderColor: SZU_PALETTE.tooltipBorder,
   borderWidth: 1,
   padding: [11, 15],
   textStyle: {
@@ -194,7 +194,7 @@ const categoryBarOption = computed(() => {
       },
       axisLabel: {
         color: SZU_PALETTE.inkMuted,
-        fontSize: 11,
+        fontSize: 11.5,
         fontFamily: 'JetBrains Mono, monospace',
         margin: 8,
         formatter: (v) => `${v}人`,
@@ -243,7 +243,7 @@ const categoryBarOption = computed(() => {
         },
         emphasis: {
           itemStyle: {
-            color: '#E2E9F2',
+            color: 'rgba(24, 47, 83, 0.12)',
             borderColor: 'rgba(24, 47, 83, 0.56)',
           },
         },
@@ -483,7 +483,7 @@ const statusPieOption = computed(() => {
           selected: props.selectedStatus === item.statusKey,
           itemStyle: {
             color: item.color,
-            borderColor: SZU_PALETTE.elevatedBg,
+            borderColor: SZU_PALETTE.cardBg,
             borderWidth: 2,
             borderRadius: 0,
           },
@@ -517,9 +517,9 @@ const statusPieOption = computed(() => {
                   fontFamily: 'JetBrains Mono, monospace',
                 },
                 sub: {
-                  fontSize: sideLayout ? 11 : 10.5,
+                  fontSize: sideLayout ? 12 : 11.5,
                   color: SZU_PALETTE.inkSecondary,
-                  lineHeight: sideLayout ? 16 : 14,
+                  lineHeight: sideLayout ? 17 : 16,
                   fontFamily: 'JetBrains Mono, monospace',
                 },
               },
@@ -650,17 +650,17 @@ function handleStatusPieClick(params) {
 .overview-section {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
 .chart-toggle-btn {
-  min-height: 26px;
-  padding: 0 9px;
+  min-height: 28px;
+  padding: 0 10px;
   font-size: 12px;
   gap: 4px;
-  border: 1px solid var(--hairline);
-  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  background-color: var(--surface-card);
   color: var(--ink-secondary);
   white-space: nowrap;
   flex-shrink: 0;
@@ -671,8 +671,8 @@ function handleStatusPieClick(params) {
 }
 
 .chart-toggle-btn:hover {
-  border-color: var(--hairline-strong);
-  background-color: var(--bg-surface);
+  border-color: var(--border-strong);
+  background-color: var(--surface-hover);
   color: var(--ink-primary);
 }
 
@@ -687,7 +687,7 @@ function handleStatusPieClick(params) {
 .telemetry-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -816,7 +816,8 @@ function handleStatusPieClick(params) {
 }
 
 .chart-filter-reset {
-  padding: 2px 8px;
+  min-height: 26px;
+  padding: 2px 9px;
   font-size: 11.5px;
   color: var(--accent);
   background-color: var(--accent-soft);

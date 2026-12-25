@@ -1,9 +1,10 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ShieldCheck, CheckCircle2, AlertTriangle, RefreshCw, Copy, Check } from 'lucide-vue-next'
 import BaseModal from '../ui/BaseModal.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
-import { copyToClipboard, formatMoney, formatDateTime } from '../../utils/format'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
+import { formatMoney, formatDateTime } from '../../utils/format'
 
 const DEFAULT_LOG_PREVIEW = 20
 
@@ -28,20 +29,16 @@ const props = defineProps({
 
 const emit = defineEmits(['update:modelValue', 'reverify'])
 
-const copiedHash = ref(false)
+const { copied: copiedHash, copy: copyHash, reset: resetCopyHash } = useCopyFeedback({ errorToast: false })
 const showAllRecords = ref(false)
-let copyTimer = null
 
 watch(
   () => props.modelValue,
   (open) => {
     if (open) showAllRecords.value = false
+    else resetCopyHash()
   },
 )
-
-onBeforeUnmount(() => {
-  if (copyTimer) clearTimeout(copyTimer)
-})
 
 const modalVisible = computed({
   get: () => props.modelValue,
@@ -183,16 +180,10 @@ const auditVerifySummary = computed(() => {
   }
 })
 
-async function handleCopyLatestHash() {
+function handleCopyLatestHash() {
   const hash = auditVerifySummary.value.latestHash
   if (!hash) return
-  const ok = await copyToClipboard(hash)
-  if (!ok) return
-  copiedHash.value = true
-  if (copyTimer) clearTimeout(copyTimer)
-  copyTimer = setTimeout(() => {
-    copiedHash.value = false
-  }, 1800)
+  return copyHash(hash)
 }
 </script>
 
@@ -437,7 +428,7 @@ async function handleCopyLatestHash() {
   padding: 12px 14px;
   background-color: var(--surface-card);
   border: 1px solid var(--border-default);
-  border-left: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
 }
 .audit-balance-label {
   font-size: 13px;
@@ -627,7 +618,7 @@ async function handleCopyLatestHash() {
 }
 .audit-log-seq {
   padding: 1px 5px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-secondary);
   background-color: var(--bg-subtle);

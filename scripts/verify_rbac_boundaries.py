@@ -794,10 +794,304 @@ class RbacPenetrationRunner:
             )
 
     # ------------------------------------------------------------------
-    # 9. Login Brute-Force Rate Limit Verification (429 Retry-After)
+    # 9. v12 RBAC Boundaries (Inbox / Mentoring / Live-Board / Withdrawals)
+    # ------------------------------------------------------------------
+    def verify_v12_rbac_boundaries(self) -> None:
+        group = "9. v12 RBAC Boundaries"
+        stu_tok = self.tokens.get("student_c1")
+        com_tok = self.tokens.get("committee_c1")
+        coun_tok = self.tokens.get("teacher_counselor")
+        adv_tok = self.tokens.get("teacher_advisor")
+
+        # 9a. GET /api/auth/inbox unauthenticated -> 401
+        st_unauth, raw_unauth, _ = self._request("GET", "/api/auth/inbox")
+        self._record(
+            group,
+            "GET /api/auth/inbox (no token) -> 401",
+            st_unauth == 401,
+            f"HTTP {st_unauth}" + ("" if st_unauth == 401 else f" | body={raw_unauth[:160]}"),
+        )
+
+        # 9b. GET /api/auth/inbox across all 4 roles
+        if not (stu_tok and com_tok and coun_tok and adv_tok):
+            self._record(
+                group,
+                "GET /api/auth/inbox 4-role prerequisite tokens",
+                False,
+                f"stu={bool(stu_tok)}, com={bool(com_tok)}, coun={bool(coun_tok)}, adv={bool(adv_tok)}",
+            )
+        else:
+            # Student (许明川)
+            st_s, raw_s, d_s = self._request("GET", "/api/auth/inbox", token=stu_tok)
+            items_s = d_s.get("items") if isinstance(d_s, dict) else None
+            ok_s = (
+                st_s == 200
+                and isinstance(d_s, dict)
+                and d_s.get("role") == "STUDENT"
+                and isinstance(items_s, list)
+            )
+            self._record(
+                group,
+                "GET /api/auth/inbox (STUDENT 许明川) -> 200",
+                ok_s,
+                f"HTTP {st_s}, total={d_s.get('total_count') if isinstance(d_s, dict) else 'N/A'}"
+                + ("" if ok_s else f" | body={raw_s[:160]}"),
+            )
+
+            # Committee (顾景行): 200 and strictly ZERO other students' leaves or mentor consultations
+            st_c, raw_c, d_c = self._request("GET", "/api/auth/inbox", token=com_tok)
+            items_c = d_c.get("items") if isinstance(d_c, dict) else None
+            forbidden_com_cats = {
+                "PENDING_LEAVE_REVIEW",
+                "OVERDUE_LEAVE_ALERT",
+                "MENTEE_PENDING_LEAVE",
+                "MENTEE_OVERDUE_LEAVE",
+                "MENTOR_CONSULT_REQUESTED",
+                "MENTOR_CONSULT_UPCOMING",
+                "PENDING_CLAIM_AUDIT",
+                "PENDING_BUDGET_REVIEW",
+                "PENDING_AWARD_CANDIDATE",
+            }
+            leaked_com_items = [
+                {"id": it.get("id"), "category": it.get("category")}
+                for it in (items_c or [])
+                if isinstance(it, dict)
+                and (
+                    str(it.get("category") or "") in forbidden_com_cats
+                    or str(it.get("id") or "").startswith(("teacher-", "advisor-"))
+                )
+            ]
+            ok_c = (
+                st_c == 200
+                and isinstance(d_c, dict)
+                and d_c.get("role") == "COMMITTEE"
+                and isinstance(items_c, list)
+                and len(leaked_com_items) == 0
+            )
+            self._record(
+                group,
+                "GET /api/auth/inbox (COMMITTEE 顾景行) -> 200 & zero others' leaves/consultations",
+                ok_c,
+                f"HTTP {st_c}, total={d_c.get('total_count') if isinstance(d_c, dict) else 'N/A'}, "
+                f"leaked={leaked_com_items}"
+                + ("" if ok_c else f" | body={raw_c[:160]}"),
+            )
+
+            # Counselor (陆承安)
+            st_t, raw_t, d_t = self._request("GET", "/api/auth/inbox", token=coun_tok)
+            items_t = d_t.get("items") if isinstance(d_t, dict) else None
+            ok_t = (
+                st_t == 200
+                and isinstance(d_t, dict)
+                and d_t.get("role") == "TEACHER"
+                and d_t.get("teacher_role_type") == "COUNSELOR"
+                and isinstance(items_t, list)
+                and len(items_t) > 0
+            )
+            self._record(
+                group,
+                "GET /api/auth/inbox (COUNSELOR 陆承安) -> 200",
+                ok_t,
+                f"HTTP {st_t}, total={d_t.get('total_count') if isinstance(d_t, dict) else 'N/A'}, "
+                f"urgent={d_t.get('urgent_count') if isinstance(d_t, dict) else 'N/A'}"
+                + ("" if ok_t else f" | body={raw_t[:160]}"),
+            )
+
+            # Academic Advisor (程砚秋): 200, cross-grade mentee aggregation only
+            st_a, raw_a, d_a = self._request("GET", "/api/auth/inbox", token=adv_tok)
+            items_a = d_a.get("items") if isinstance(d_a, dict) else None
+            allowed_adv_cats = {
+                "MENTOR_CONSULT_REQUESTED",
+                "MENTOR_CONSULT_UPCOMING",
+                "MENTEE_PENDING_LEAVE",
+                "MENTEE_OVERDUE_LEAVE",
+            }
+            unexpected_adv_items = [
+                it.get("category")
+                for it in (items_a or [])
+                if isinstance(it, dict) and str(it.get("category") or "") not in allowed_adv_cats
+            ]
+            adv_titles_blob = " ".join(str(it.get("title") or "") for it in (items_a or []) if isinstance(it, dict))
+            adv_grades_hit = sorted(g for g in ("2024级", "2025级", "2026级") if g in adv_titles_blob)
+            ok_a = (
+                st_a == 200
+                and isinstance(d_a, dict)
+                and d_a.get("role") == "TEACHER"
+                and d_a.get("teacher_role_type") == "ACADEMIC_ADVISOR"
+                and isinstance(items_a, list)
+                and len(items_a) > 0
+                and len(unexpected_adv_items) == 0
+                and len(adv_grades_hit) >= 2
+            )
+            self._record(
+                group,
+                "GET /api/auth/inbox (ADVISOR 程砚秋) -> 200 & cross-grade mentee-only aggregation",
+                ok_a,
+                f"HTTP {st_a}, total={d_a.get('total_count') if isinstance(d_a, dict) else 'N/A'}, "
+                f"grades_hit={adv_grades_hit}, unexpected_cats={unexpected_adv_items}"
+                + ("" if ok_a else f" | body={raw_a[:160]}"),
+            )
+
+        # 9c. GET /api/mentoring/consultations isolation & cross-grade mentor visibility
+        if com_tok:
+            com_sid = int((self.users.get("committee_c1") or {}).get("student_id") or 1)
+            st_mc, raw_mc, d_mc = self._request(
+                "GET",
+                "/api/mentoring/consultations?student_id=7",
+                token=com_tok,
+            )
+            rows_mc = d_mc.get("consultations") if isinstance(d_mc, dict) else None
+            returned_sids = sorted({int(r["student_id"]) for r in (rows_mc or []) if isinstance(r, dict)})
+            ok_mc = (
+                st_mc == 200
+                and isinstance(rows_mc, list)
+                and all(sid == com_sid for sid in returned_sids)
+                and 7 not in returned_sids
+            )
+            self._record(
+                group,
+                "GET /api/mentoring/consultations?student_id=7 (COMMITTEE 顾景行) -> self-only",
+                ok_mc,
+                f"HTTP {st_mc}, count={len(rows_mc or [])}, returned_student_ids={returned_sids} (expected only {com_sid})"
+                + ("" if ok_mc else f" | body={raw_mc[:160]}"),
+            )
+
+        if adv_tok:
+            adv_tid = int((self.users.get("teacher_advisor") or {}).get("teacher_id") or 8)
+            st_ma, raw_ma, d_ma = self._request(
+                "GET",
+                "/api/mentoring/consultations",
+                token=adv_tok,
+            )
+            rows_ma = d_ma.get("consultations") if isinstance(d_ma, dict) else None
+            mentees_ma = d_ma.get("mentees") if isinstance(d_ma, dict) else None
+            c_grades = sorted({int(r["grade_year"]) for r in (rows_ma or []) if isinstance(r, dict) and r.get("grade_year")})
+            m_grades = sorted({int(m["grade_year"]) for m in (mentees_ma or []) if isinstance(m, dict) and m.get("grade_year")})
+            foreign_mentor_rows = [
+                r.get("consultation_id")
+                for r in (rows_ma or [])
+                if isinstance(r, dict) and int(r.get("mentor_teacher_id") or -1) != adv_tid
+            ]
+            ok_ma = (
+                st_ma == 200
+                and isinstance(rows_ma, list)
+                and len(rows_ma) > 0
+                and len(foreign_mentor_rows) == 0
+                and set(m_grades) == {2024, 2025, 2026}
+                and set(c_grades) == {2024, 2025, 2026}
+            )
+            self._record(
+                group,
+                "GET /api/mentoring/consultations (ADVISOR 程砚秋) -> 200 & 3-grade mentees",
+                ok_ma,
+                f"HTTP {st_ma}, consultations={len(rows_ma or [])}, consult_grades={c_grades}, "
+                f"mentee_grades={m_grades}, foreign_ids={foreign_mentor_rows}"
+                + ("" if ok_ma else f" | body={raw_ma[:160]}"),
+            )
+
+        # 9d. GET /api/mentoring/coverage-summary -> STUDENT 403 / COMMITTEE 403 / ADVISOR 403 / COUNSELOR 200 (0 mentor_minutes leak)
+        for label, tok in (
+            ("STUDENT", stu_tok),
+            ("COMMITTEE", com_tok),
+            ("ADVISOR", adv_tok),
+        ):
+            if not tok:
+                self._record(group, f"GET /api/mentoring/coverage-summary ({label}) -> 403", False, f"Missing {label} token")
+                continue
+            st_cov, raw_cov, _ = self._request("GET", "/api/mentoring/coverage-summary", token=tok)
+            self._record(
+                group,
+                f"GET /api/mentoring/coverage-summary ({label}) -> 403",
+                st_cov == 403,
+                f"HTTP {st_cov}" + ("" if st_cov == 403 else f" | body={raw_cov[:160]}"),
+            )
+
+        if coun_tok:
+            st_cc, raw_cc, d_cc = self._request("GET", "/api/mentoring/coverage-summary", token=coun_tok)
+            serialized_cc = json.dumps(d_cc, ensure_ascii=False) if d_cc is not None else raw_cc
+            leaked_minutes = "mentor_minutes" in serialized_cc or "student_agenda" in serialized_cc
+            ok_cc = (
+                st_cc == 200
+                and isinstance(d_cc, dict)
+                and d_cc.get("total_students") == 60
+                and isinstance(d_cc.get("coverage_rate"), (int, float))
+                and not leaked_minutes
+            )
+            self._record(
+                group,
+                "GET /api/mentoring/coverage-summary (COUNSELOR 陆承安) -> 200 & zero mentor_minutes leak",
+                ok_cc,
+                f"HTTP {st_cc}, total_students={d_cc.get('total_students') if isinstance(d_cc, dict) else 'N/A'}, "
+                f"coverage_rate={d_cc.get('coverage_rate') if isinstance(d_cc, dict) else 'N/A'}, "
+                f"leaked_private_fields={leaked_minutes}"
+                + ("" if ok_cc else f" | body={raw_cc[:160]}"),
+            )
+
+        # 9e. GET /api/activities/sessions/1/live-board & PATCH /api/activities/sessions/1/records/7 -> STUDENT 403
+        if stu_tok:
+            st_lb, raw_lb, _ = self._request("GET", "/api/activities/sessions/1/live-board", token=stu_tok)
+            self._record(
+                group,
+                "GET /api/activities/sessions/1/live-board (STUDENT) -> 403",
+                st_lb == 403,
+                f"HTTP {st_lb}" + ("" if st_lb == 403 else f" | body={raw_lb[:160]}"),
+            )
+
+            st_pr, raw_pr, _ = self._request(
+                "PATCH",
+                "/api/activities/sessions/1/records/7",
+                token=stu_tok,
+                body={"attendance_status": "PRESENT", "remark": "普通学生越权补录测试"},
+            )
+            self._record(
+                group,
+                "PATCH /api/activities/sessions/1/records/7 (STUDENT) -> 403",
+                st_pr == 403,
+                f"HTTP {st_pr}" + ("" if st_pr == 403 else f" | body={raw_pr[:160]}"),
+            )
+
+        # 9f. DELETE /api/governance/leaves/6 (other's pending leave) & DELETE /api/finance/claims/{other_pending} -> 403
+        other_claim_id = 9
+        if coun_tok:
+            _, _, fin_c1 = self._request(
+                "GET",
+                "/api/finance/overview",
+                token=coun_tok,
+                headers={"X-Class-Id": "1"},
+            )
+            for cl in (fin_c1.get("claims") or []) if isinstance(fin_c1, dict) else []:
+                if (
+                    isinstance(cl, dict)
+                    and cl.get("audit_status") == "PENDING"
+                    and int(cl.get("applicant_id") or 0) not in (1, 7)
+                ):
+                    other_claim_id = int(cl["claim_id"])
+                    break
+
+        for actor_label, tok in (("STUDENT 许明川", stu_tok), ("COMMITTEE 顾景行", com_tok)):
+            if not tok:
+                continue
+            st_dl, raw_dl, _ = self._request("DELETE", "/api/governance/leaves/6", token=tok)
+            self._record(
+                group,
+                f"DELETE /api/governance/leaves/6 ({actor_label} -> other's pending leave) -> 403",
+                st_dl == 403,
+                f"HTTP {st_dl}" + ("" if st_dl == 403 else f" | body={raw_dl[:160]}"),
+            )
+
+            st_dc, raw_dc, _ = self._request("DELETE", f"/api/finance/claims/{other_claim_id}", token=tok)
+            self._record(
+                group,
+                f"DELETE /api/finance/claims/{other_claim_id} ({actor_label} -> other's pending claim) -> 403",
+                st_dc == 403,
+                f"HTTP {st_dc}" + ("" if st_dc == 403 else f" | body={raw_dc[:160]}"),
+            )
+
+    # ------------------------------------------------------------------
+    # 10. Login Brute-Force Rate Limit Verification (429 Retry-After)
     # ------------------------------------------------------------------
     def verify_login_rate_limit(self) -> None:
-        group = "9. Login Brute-Force Rate Limit"
+        group = "10. Login Brute-Force Rate Limit"
         synthetic_account = "2099887766"
         bad_payload = {"account": synthetic_account, "password": "wrong-password-probe"}
 
@@ -853,6 +1147,7 @@ class RbacPenetrationRunner:
         self.verify_advisor_and_student_403s()
         self.verify_enrichment_and_digests()
         self.verify_v9_cross_class_gaps()
+        self.verify_v12_rbac_boundaries()
         self.verify_login_rate_limit()
 
         total = len(self.results)

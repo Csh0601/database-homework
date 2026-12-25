@@ -33,20 +33,28 @@ export function getMotionDuration(durationMs) {
   return prefersReducedMotion() ? 0 : Math.max(0, Number(durationMs) || 0)
 }
 
+export function getCappedStaggerMs(index, stepMs = 36, maxMs = 320) {
+  if (prefersReducedMotion()) return 0
+  const idx = Math.max(0, Math.floor(Number(index) || 0))
+  const parsedStep = Number(stepMs)
+  const step = Number.isFinite(parsedStep) ? Math.max(0, parsedStep) : 36
+  const parsedMax = Number(maxMs)
+  const cap = Number.isFinite(parsedMax) ? Math.max(0, parsedMax) : 320
+  if (cap <= 0 || step <= 0) return 0
+  return Math.min(idx * step, cap)
+}
+
 function easeOutQuint(progress) {
   if (progress >= 1) return 1
   if (progress <= 0) return 0
   return 1 - Math.pow(1 - progress, 5)
 }
 
-function getNow() {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now()
-}
-
 export function useCountUp(getterFn, options = {}) {
   const { duration = 460, decimals = 0 } = options
+  const safeDecimals = Math.max(0, Math.min(8, Math.floor(Number(decimals) || 0)))
+  const scaleFactor = safeDecimals > 0 ? Math.pow(10, safeDecimals) : 1
+  const safeDuration = Math.max(0, Number(duration) || 0)
 
   const readTarget = () => {
     const raw = typeof getterFn === 'function' ? getterFn() : unref(getterFn)
@@ -55,8 +63,22 @@ export function useCountUp(getterFn, options = {}) {
   }
 
   const formatValue = (val) => {
-    const formatted = decimals <= 0 ? Math.round(val) : Number(val.toFixed(decimals))
+    if (!Number.isFinite(val)) return 0
+    const scaled = val * scaleFactor
+    const rounded =
+      scaled >= 0
+        ? Math.round(scaled + Number.EPSILON * scaleFactor) / scaleFactor
+        : -Math.round(-scaled + Number.EPSILON * scaleFactor) / scaleFactor
+    const formatted =
+      safeDecimals <= 0 ? Math.round(rounded) : Number(rounded.toFixed(safeDecimals))
     return Object.is(formatted, -0) ? 0 : formatted
+  }
+
+  const commitDisplay = (val) => {
+    const nextFormatted = formatValue(val)
+    if (!Object.is(displayValue.value, nextFormatted)) {
+      displayValue.value = nextFormatted
+    }
   }
 
   const initial = readTarget()
@@ -81,9 +103,9 @@ export function useCountUp(getterFn, options = {}) {
     cancelAnim()
     pendingTarget = target
 
-    if (prefersReducedMotion() || typeof window === 'undefined' || duration <= 0) {
+    if (prefersReducedMotion() || typeof window === 'undefined' || safeDuration <= 0) {
       currentRaw = target
-      displayValue.value = formatValue(target)
+      commitDisplay(target)
       return
     }
 
@@ -91,31 +113,37 @@ export function useCountUp(getterFn, options = {}) {
     const delta = target - from
     if (Math.abs(delta) < 1e-6) {
       currentRaw = target
-      displayValue.value = formatValue(target)
+      commitDisplay(target)
       return
     }
 
-    const startTime = getNow()
-    const step = (now) => {
+    let startTime = null
+    const step = (timestamp) => {
       if (isUnmounted) {
         rafId = 0
         return
       }
       if (prefersReducedMotion()) {
         currentRaw = target
-        displayValue.value = formatValue(target)
+        commitDisplay(target)
         rafId = 0
         return
       }
-      const progress = Math.min(1, Math.max(0, now - startTime) / duration)
+
+      if (startTime === null) {
+        startTime = timestamp
+      }
+
+      const elapsed = Math.max(0, timestamp - startTime)
+      const progress = Math.min(1, elapsed / safeDuration)
       currentRaw = from + delta * easeOutQuint(progress)
-      displayValue.value = formatValue(currentRaw)
+      commitDisplay(currentRaw)
 
       if (progress < 1) {
         rafId = window.requestAnimationFrame(step)
       } else {
         currentRaw = target
-        displayValue.value = formatValue(target)
+        commitDisplay(target)
         rafId = 0
       }
     }
@@ -136,12 +164,12 @@ export function useCountUp(getterFn, options = {}) {
       const target = readTarget()
       if (!prefersReducedMotion() && target !== 0) {
         currentRaw = 0
-        displayValue.value = formatValue(0)
+        commitDisplay(0)
         animateTo(target, true)
       } else {
         currentRaw = target
         pendingTarget = target
-        displayValue.value = formatValue(target)
+        commitDisplay(target)
       }
     })
     onBeforeUnmount(cleanup)
@@ -210,8 +238,25 @@ export function useSlidingThumb(containerRef, activeKeyRef, options = {}) {
   let observedEl = null
   let settleRafId = 0
   let resizeRafId = 0
+  let revealRafId1 = 0
+  let revealRafId2 = 0
+  let revealTimerId = null
+  let lastContainerW = 0
   let hasMeasuredOnce = false
   let isUnmounted = false
+
+  const clearRevealSchedule = () => {
+    if (typeof window !== 'undefined') {
+      if (revealRafId1) window.cancelAnimationFrame(revealRafId1)
+      if (revealRafId2) window.cancelAnimationFrame(revealRafId2)
+    }
+    revealRafId1 = 0
+    revealRafId2 = 0
+    if (revealTimerId !== null) {
+      clearTimeout(revealTimerId)
+      revealTimerId = null
+    }
+  }
 
   const findActiveElement = (container) => {
     if (options.selector) return container.querySelector(options.selector)
@@ -222,16 +267,32 @@ export function useSlidingThumb(containerRef, activeKeyRef, options = {}) {
     return null
   }
 
-  const measure = async () => {
+  const measure = async (measureOptions = {}) => {
+    const snap = measureOptions?.snap === true
     await nextTick()
     if (isUnmounted) return
 
     const container = containerRef?.value
     if (!container) return
 
+    if (settleRafId && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(settleRafId)
+      settleRafId = 0
+    }
+
+    const containerW = container.getBoundingClientRect().width
+    if (containerW <= 0) {
+      lastContainerW = 0
+      hasMeasuredOnce = false
+      thumbStyle.value = { transform: 'translateX(0px)', width: '0px', opacity: 0, transition: 'none' }
+      return
+    }
+    lastContainerW = containerW
+
     const activeEl = findActiveElement(container)
     if (!activeEl) {
-      thumbStyle.value = { transform: 'translateX(0px)', width: '0px', opacity: 0 }
+      hasMeasuredOnce = false
+      thumbStyle.value = { transform: 'translateX(0px)', width: '0px', opacity: 0, transition: 'none' }
       return
     }
 
@@ -246,17 +307,24 @@ export function useSlidingThumb(containerRef, activeKeyRef, options = {}) {
     const roundedWidth = Math.round(activeEl.offsetWidth * 100) / 100
     const reduce = prefersReducedMotion()
 
+    if (roundedWidth <= 0) {
+      hasMeasuredOnce = false
+      thumbStyle.value = { transform: 'translateX(0px)', width: '0px', opacity: 0, transition: 'none' }
+      return
+    }
+
+    const shouldSnap = reduce || !hasMeasuredOnce || snap
+
     thumbStyle.value = {
       transform: `translateX(${roundedLeft}px)`,
       width: `${roundedWidth}px`,
-      opacity: roundedWidth > 0 ? 1 : 0,
-      ...(reduce || !hasMeasuredOnce ? { transition: 'none' } : {}),
+      opacity: 1,
+      ...(shouldSnap ? { transition: 'none' } : {}),
     }
 
-    if (!hasMeasuredOnce && roundedWidth > 0) {
+    if (shouldSnap) {
       hasMeasuredOnce = true
       if (!reduce && typeof window !== 'undefined') {
-        if (settleRafId) window.cancelAnimationFrame(settleRafId)
         settleRafId = window.requestAnimationFrame(() => {
           settleRafId = 0
           if (!isUnmounted) {
@@ -271,14 +339,51 @@ export function useSlidingThumb(containerRef, activeKeyRef, options = {}) {
     }
   }
 
+  const scheduleRevealRemeasure = () => {
+    clearRevealSchedule()
+    if (isUnmounted) return
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      revealRafId1 = window.requestAnimationFrame(() => {
+        revealRafId1 = 0
+        if (isUnmounted) return
+        measure({ snap: true })
+        revealRafId2 = window.requestAnimationFrame(() => {
+          revealRafId2 = 0
+          if (!isUnmounted) measure({ snap: true })
+        })
+      })
+    }
+    revealTimerId = setTimeout(() => {
+      revealTimerId = null
+      if (!isUnmounted) measure({ snap: true })
+    }, 60)
+  }
+
   const bindResizeObserver = (el) => {
     if (observedEl === el) return
     resizeObserver?.disconnect()
     resizeObserver = null
     observedEl = el || null
+    lastContainerW = el ? el.getBoundingClientRect().width : 0
 
     if (el && typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => measure())
+      resizeObserver = new ResizeObserver((entries) => {
+        if (isUnmounted) return
+        const entry = entries[entries.length - 1]
+        const nextW =
+          entry && entry.contentRect
+            ? entry.contentRect.width
+            : el.getBoundingClientRect().width
+        const recoveredFromHidden = lastContainerW <= 0 && nextW > 0
+        lastContainerW = nextW
+        if (recoveredFromHidden) {
+          hasMeasuredOnce = false
+          measure({ snap: true })
+          scheduleRevealRemeasure()
+        } else {
+          measure()
+        }
+      })
       resizeObserver.observe(el)
     }
   }
@@ -288,11 +393,25 @@ export function useSlidingThumb(containerRef, activeKeyRef, options = {}) {
     if (resizeRafId) window.cancelAnimationFrame(resizeRafId)
     resizeRafId = window.requestAnimationFrame(() => {
       resizeRafId = 0
-      if (!isUnmounted) measure()
+      if (isUnmounted) return
+      const container = containerRef?.value
+      const nextW = container ? container.getBoundingClientRect().width : 0
+      const recoveredFromHidden = lastContainerW <= 0 && nextW > 0
+      lastContainerW = nextW
+      if (recoveredFromHidden) {
+        hasMeasuredOnce = false
+        measure({ snap: true })
+        scheduleRevealRemeasure()
+      } else {
+        measure()
+      }
     })
   }
 
-  watch(activeKeyRef, () => measure())
+  watch(activeKeyRef, () => {
+    clearRevealSchedule()
+    measure()
+  })
   watch(containerRef, (nextEl) => {
     bindResizeObserver(nextEl)
     if (nextEl) measure()
@@ -311,6 +430,7 @@ export function useSlidingThumb(containerRef, activeKeyRef, options = {}) {
 
   onBeforeUnmount(() => {
     isUnmounted = true
+    clearRevealSchedule()
     resizeObserver?.disconnect()
     resizeObserver = null
     observedEl = null

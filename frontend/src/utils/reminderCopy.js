@@ -1,7 +1,5 @@
 // 班级群提醒文案生成工具（严格脱敏，绝不暴露同学个人手机号）
-import { cleanBookTitle, copyToClipboard, formatDate, formatDateTime, formatMoney } from './format.js'
-
-export { copyToClipboard as copyTextWithFallback }
+import { cleanBookTitle, formatDate, formatDateTime, formatMoney } from './format.js'
 
 const UNREGISTERED_DORM = '未登记宿舍'
 const CANGHAI_DORM_ORDER = new Map([

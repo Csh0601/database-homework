@@ -17,6 +17,8 @@ import BaseDrawer from '../ui/BaseDrawer.vue'
 import EditorialTabs from '../ui/EditorialTabs.vue'
 import StatusBadge from '../ui/StatusBadge.vue'
 import EmptyState from '../ui/EmptyState.vue'
+import SkeletonLoader from '../ui/SkeletonLoader.vue'
+import ActivityAttendanceTab from './ActivityAttendanceTab.vue'
 import { clampNumber, formatDateRange, formatDateTime, formatMoney } from '../../utils/format'
 
 const VALID_TABS = new Set(['overview', 'attendance', 'registrations', 'summary'])
@@ -57,6 +59,8 @@ const emit = defineEmits([
   'edit-activity',
   'cancel-activity',
   'delete-activity',
+  'attendance-adjusted',
+  'open-projector',
 ])
 
 const normalizedRole = computed(() => String(props.userRole || '').trim().toUpperCase())
@@ -136,6 +140,22 @@ const activity = computed(() => props.detail?.activity || null)
 const sessions = computed(() => props.detail?.sessions || [])
 const attendanceList = computed(() => props.detail?.checkin_records || props.detail?.attendance_records || [])
 const registrations = computed(() => props.detail?.registrations || [])
+const waitlistRoster = computed(() => (effectiveIsStudent.value ? [] : props.detail?.waitlist_roster || []))
+const waitlistCount = computed(() =>
+  clampNumber(
+    props.detail?.waitlist_count ?? activity.value?.waitlist_count,
+    0,
+    Number.MAX_SAFE_INTEGER,
+    waitlistRoster.value.length,
+  ),
+)
+const myWaitlistStatus = computed(() =>
+  String(props.detail?.my_waitlist_status || activity.value?.my_waitlist_status || '').toUpperCase(),
+)
+const myWaitlistPosition = computed(() => {
+  const n = Number(props.detail?.my_waitlist_position ?? activity.value?.my_waitlist_position)
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null
+})
 const summary = computed(() => props.detail?.summary || null)
 
 const showBudget = computed(
@@ -242,16 +262,6 @@ const ACT_MAP = {
   CANCELLED: { label: '已取消', tone: 'muted' },
   ENDED: { label: '已结束', tone: 'muted' },
 }
-const ATT_MAP = {
-  PRESENT: { label: '正常出席', tone: 'jade' },
-  LATE: { label: '迟到', tone: 'tech' },
-  LEAVE: { label: '公假自动免签', tone: 'brass' },
-  ABSENT: { label: '未到/缺勤', tone: 'accent' },
-}
-const SESS_MAP = {
-  ACTIVE: { label: '签到中', tone: 'jade' },
-  SETTLED: { label: '已结算', tone: 'tech' },
-}
 const REG_MAP = {
   REGISTERED: { label: '已报名', tone: 'tech' },
   CHECKED_IN: { label: '已核验入场', tone: 'jade' },
@@ -259,11 +269,7 @@ const REG_MAP = {
 }
 
 const actMeta = (s) => ACT_MAP[String(s || '').toUpperCase()] || { label: '已结束', tone: 'muted' }
-const attMeta = (s) => ATT_MAP[String(s || '').toUpperCase()] || { label: '未到/缺勤', tone: 'accent' }
-const sessMeta = (s) => SESS_MAP[String(s || '').toUpperCase()] || { label: '已关闭', tone: 'muted' }
 const regMeta = (s) => REG_MAP[String(s || '').toUpperCase()] || { label: '已取消', tone: 'muted' }
-const isLeave = (s) => String(s || '').toUpperCase() === 'LEAVE'
-const isAbsent = (s) => String(s || '').toUpperCase() === 'ABSENT'
 
 const activeRegCount = computed(
   () =>
@@ -281,24 +287,8 @@ const canCancelActivity = computed(() => {
   return st !== 'ENDED' && st !== 'CANCELLED'
 })
 
-function formatLeaveNote(row) {
-  if (!row) return '已关联已批请假单，自动免除缺勤'
-  if (row.operator_note) return row.operator_note
-  if (row.remark) return row.remark
-  if (row.leave_id) return `关联已批请假单 #${row.leave_id} · 自动免签`
-  return '已关联已批请假单 · 自动免签'
-}
-
-function formatSessionWindowMeta(s) {
-  if (!s) return ''
-  const win = `有效窗口：${formatDateRange(s.valid_from, s.valid_until)}`
-  if (!s.creator_name) return win
-  const creator = `${s.creator_position ? `${s.creator_position} ` : ''}${s.creator_name}`
-  return `${win} · 发起：${creator}`
-}
-
 function handleSaveSummarySubmit() {
-  if (!effectiveCanManage.value) return
+  if (!effectiveCanManage.value || props.savingSummary) return
   emit('save-summary', { ...props.summaryForm })
 }
 </script>
@@ -325,14 +315,14 @@ function handleSaveSummarySubmit() {
         :tone="actMeta(activity.activity_status).tone"
         :label="actMeta(activity.activity_status).label"
         dot
+        :pulse="false"
         size="sm"
       />
     </template>
 
-    <div v-if="loading" class="drawer-stack" role="status" aria-busy="true" aria-label="正在加载活动详情…">
-      <div class="skeleton sk-band" />
-      <div class="skeleton sk-line" />
-      <div class="skeleton sk-table" />
+    <div v-if="loading" class="drawer-stack">
+      <SkeletonLoader variant="kpi-row" :count="2" label="正在加载活动详情…" />
+      <SkeletonLoader variant="table" :count="4" label="正在加载活动明细…" />
     </div>
 
     <div v-else-if="detail && activity" class="drawer-stack">
@@ -427,6 +417,7 @@ function handleSaveSummarySubmit() {
       <EditorialTabs
         :items="tabItems"
         :model-value="resolvedActiveTab"
+        aria-label="活动详情板块切换"
         @update:model-value="handleTabChange"
       />
 
@@ -447,7 +438,14 @@ function handleSaveSummarySubmit() {
               <span class="text-muted">{{ fillRatePct }}%</span>
             </div>
           </div>
-          <div class="capacity-track" role="progressbar" :aria-valuenow="fillRatePct" aria-valuemin="0" aria-valuemax="100">
+          <div
+            class="capacity-track"
+            role="progressbar"
+            :aria-valuenow="fillRatePct"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-label="活动报名名额占满率"
+          >
             <div
               class="capacity-fill"
               :class="{ 'is-full': remainingSlots === 0 }"
@@ -522,6 +520,7 @@ function handleSaveSummarySubmit() {
             <button
               type="button"
               class="ed-btn ed-btn--ghost ed-btn--sm card-head-btn"
+              aria-label="切换到我的考勤与签到窗口标签页"
               @click="handleTabChange('attendance')"
             >
               查看考勤与签到窗口
@@ -532,6 +531,22 @@ function handleSaveSummarySubmit() {
               <span class="mono-meta text-muted">报名状态</span>
               <div class="student-status-val">
                 <StatusBadge class="drawer-status-badge" :tone="myRegStatusMeta.tone" :label="myRegStatusMeta.label" size="sm" />
+                <StatusBadge
+                  v-if="myWaitlistStatus === 'WAITING'"
+                  class="drawer-status-badge"
+                  tone="brass"
+                  dot
+                  :pulse="false"
+                  :label="myWaitlistPosition ? `候补第 ${myWaitlistPosition} 位` : '候补排队中'"
+                  size="sm"
+                />
+                <StatusBadge
+                  v-else-if="myWaitlistStatus === 'PROMOTED'"
+                  class="drawer-status-badge"
+                  tone="jade"
+                  label="候补已转正"
+                  size="sm"
+                />
                 <span v-if="myRegistrationRecord?.registered_at" class="mono-meta tabular-nums text-muted whitespace-nowrap">
                   {{ formatDateTime(myRegistrationRecord.registered_at) }}
                 </span>
@@ -540,7 +555,7 @@ function handleSaveSummarySubmit() {
             <div class="student-status-cell">
               <span class="mono-meta text-muted">考勤核验</span>
               <div class="student-status-val">
-                <StatusBadge class="drawer-status-badge" :tone="myAttStatusMeta.tone" :label="myAttStatusMeta.label" dot size="sm" />
+                <StatusBadge class="drawer-status-badge" :tone="myAttStatusMeta.tone" :label="myAttStatusMeta.label" dot :pulse="false" size="sm" />
                 <span v-if="myAttendanceRecord && Number(myAttendanceRecord.points_awarded) > 0" class="mono-meta tabular-nums text-jade whitespace-nowrap">
                   +{{ myAttendanceRecord.points_awarded }} 分
                 </span>
@@ -550,225 +565,26 @@ function handleSaveSummarySubmit() {
         </article>
       </section>
 
-      <section v-else-if="effectiveIsStudent && resolvedActiveTab === 'attendance'" class="tab-pane">
-        <article class="detail-card">
-          <div class="card-head-row">
-            <h3 class="card-heading">考勤签到窗口</h3>
-            <span class="card-head-btn mono-meta tabular-nums text-muted">{{ sessions.length ? `共 ${sessions.length} 场` : '尚未开启' }}</span>
-          </div>
-          <div v-if="sessions.length" class="session-strip">
-            <div v-for="s in sessions" :key="s.session_id" class="session-row">
-              <div class="session-left">
-                <span class="session-title truncate" :title="s.session_title">{{ s.session_title }}</span>
-                <span
-                  class="session-window mono-meta tabular-nums text-muted truncate"
-                  :title="`窗口：${formatDateRange(s.valid_from, s.valid_until)}`"
-                >
-                  窗口：{{ formatDateRange(s.valid_from, s.valid_until) }}
-                </span>
-              </div>
-              <div class="session-right">
-                <StatusBadge class="drawer-status-badge" :tone="sessMeta(s.session_status).tone" :label="sessMeta(s.session_status).label" size="sm" />
-              </div>
-            </div>
-          </div>
-          <EmptyState
-            v-else
-            variant="ledger"
-            compact
-            title="暂未开启现场签到"
-            description="活动开始后，组织班委将开启签到窗口并公布现场核验方式"
-          />
-        </article>
-
-        <article class="detail-card">
-          <div class="card-head-row">
-            <h3 class="card-heading">我的报名与考勤明细</h3>
-            <StatusBadge class="drawer-status-badge" :tone="myAttStatusMeta.tone" :label="myAttStatusMeta.label" dot size="sm" />
-          </div>
-
-          <div class="hairline-grid student-status-grid">
-            <div class="student-status-cell">
-              <span class="mono-meta text-muted">报名状态</span>
-              <div class="student-status-val">
-                <StatusBadge class="drawer-status-badge" :tone="myRegStatusMeta.tone" :label="myRegStatusMeta.label" size="sm" />
-                <span v-if="myRegistrationRecord?.registered_at" class="mono-meta tabular-nums text-muted whitespace-nowrap">
-                  {{ formatDateTime(myRegistrationRecord.registered_at) }}
-                </span>
-              </div>
-            </div>
-            <div class="student-status-cell">
-              <span class="mono-meta text-muted">考勤核验与积分</span>
-              <div class="student-status-val">
-                <strong class="mono-meta whitespace-nowrap">{{ myAttStatusMeta.label }}</strong>
-                <span v-if="myAttendanceRecord && Number(myAttendanceRecord.points_awarded) > 0" class="mono-meta tabular-nums text-jade whitespace-nowrap">
-                  +{{ myAttendanceRecord.points_awarded }} 分
-                </span>
-                <span v-else-if="myAttendanceRecord?.checkin_time" class="mono-meta tabular-nums text-muted whitespace-nowrap">
-                  {{ formatDateTime(myAttendanceRecord.checkin_time) }}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div
-            v-if="myAttendanceRecord && isLeave(myAttendanceRecord.attendance_status)"
-            class="leave-banner"
-          >
-            <StatusBadge class="drawer-status-badge" tone="brass" label="公假自动免签" dot size="sm" />
-            <span class="leave-banner-note" :title="formatLeaveNote(myAttendanceRecord)">
-              {{ formatLeaveNote(myAttendanceRecord) }}
-            </span>
-          </div>
-
-          <p class="privacy-footnote mono-meta">
-            依据班级事务隐私保护规则，全班同学考勤明细、缺勤记录及请假审批联单仅对组织班委与指导教师开放。
-          </p>
-        </article>
-      </section>
-
-      <section v-else-if="!effectiveIsStudent && resolvedActiveTab === 'attendance'" class="tab-pane">
-        <div class="hairline-grid att-counter-grid">
-          <div class="att-counter-cell is-jade">
-            <span class="att-counter-label">正常出席</span>
-            <strong class="att-counter-val tabular-nums">{{ normalPresentCount }}</strong>
-          </div>
-          <div class="att-counter-cell is-tech">
-            <span class="att-counter-label">迟到</span>
-            <strong class="att-counter-val tabular-nums">{{ lateCount }}</strong>
-          </div>
-          <div class="att-counter-cell is-brass">
-            <span class="att-counter-label">公假免签</span>
-            <strong class="att-counter-val tabular-nums">{{ leaveCount }}</strong>
-          </div>
-          <div class="att-counter-cell is-accent">
-            <span class="att-counter-label">未到/缺勤</span>
-            <strong class="att-counter-val tabular-nums">{{ absentCount }}</strong>
-          </div>
-        </div>
-
-        <div v-if="sessions.length" class="session-strip">
-          <div v-for="s in sessions" :key="s.session_id" class="session-row">
-            <div class="session-left">
-              <span class="session-title truncate" :title="s.session_title">{{ s.session_title }}</span>
-              <span
-                class="session-window mono-meta tabular-nums text-muted truncate"
-                :title="formatSessionWindowMeta(s)"
-              >
-                {{ formatSessionWindowMeta(s) }}
-              </span>
-            </div>
-            <div class="session-right">
-              <span v-if="s.checkin_code" class="code-chip mono-meta tabular-nums">口令 {{ s.checkin_code }}</span>
-              <StatusBadge class="drawer-status-badge" :tone="sessMeta(s.session_status).tone" :label="sessMeta(s.session_status).label" size="sm" />
-            </div>
-          </div>
-        </div>
-
-        <EmptyState
-          v-if="!attendanceList.length"
-          variant="ledger"
-          compact
-          title="暂无考勤明细"
-          description="开启现场签到或完成考勤结算后，出勤与公假免签记录将显示在这里"
-        />
-
-        <div v-else class="ed-table-wrap drawer-table-scroll">
-          <table class="ed-table detail-table detail-table--attendance">
-            <colgroup>
-              <col class="col-att-no" />
-              <col class="col-att-name" />
-              <col class="col-att-status" />
-              <col class="col-att-time" />
-              <col class="col-att-pts" />
-              <col class="col-att-note" />
-            </colgroup>
-            <thead>
-              <tr>
-                <th>学号</th>
-                <th>姓名</th>
-                <th>考勤状态</th>
-                <th>核验时间</th>
-                <th class="num-col">积分</th>
-                <th>说明 / 请假联单</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="row in attendanceList"
-                :key="row.checkin_id || `${row.session_id}-${row.student_id}`"
-                :class="{
-                  'is-leave-row': isLeave(row.attendance_status),
-                  'is-absent-row': isAbsent(row.attendance_status),
-                }"
-              >
-                <td class="mono-meta tabular-nums text-secondary">
-                  <span class="roster-cell-clip roster-time-text truncate" :title="row.student_no">
-                    {{ row.student_no }}
-                  </span>
-                </td>
-                <td>
-                  <div
-                    class="roster-name-cell"
-                    :title="
-                      row.position_name
-                        ? `${row.real_name || row.student_name}（${row.position_name}）`
-                        : row.real_name || row.student_name
-                    "
-                  >
-                    <span class="name-main truncate" :title="row.real_name || row.student_name">
-                      {{ row.real_name || row.student_name }}
-                    </span>
-                    <span v-if="row.position_name" class="pos-sub truncate" :title="row.position_name">
-                      {{ row.position_name }}
-                    </span>
-                  </div>
-                </td>
-                <td>
-                  <StatusBadge
-                    class="drawer-status-badge"
-                    :tone="attMeta(row.attendance_status).tone"
-                    :label="attMeta(row.attendance_status).label"
-                    dot
-                    size="sm"
-                  />
-                </td>
-                <td class="mono-meta tabular-nums text-secondary">
-                  <span
-                    class="roster-cell-clip roster-time-text truncate"
-                    :title="row.checkin_time ? formatDateTime(row.checkin_time) : '系统结算'"
-                  >
-                    {{ row.checkin_time ? formatDateTime(row.checkin_time) : '系统结算' }}
-                  </span>
-                </td>
-                <td class="num-col tabular-nums whitespace-nowrap">
-                  <span v-if="Number(row.points_awarded) > 0" class="text-jade">+{{ row.points_awarded }}</span>
-                  <span v-else class="text-muted">0</span>
-                </td>
-                <td>
-                  <div
-                    v-if="isLeave(row.attendance_status)"
-                    class="leave-note-pill truncate"
-                    :title="formatLeaveNote(row)"
-                  >
-                    {{ formatLeaveNote(row) }}
-                  </div>
-                  <span
-                    v-else
-                    class="note-text roster-cell-clip truncate"
-                    :title="row.operator_note || row.remark || '—'"
-                  >
-                    {{ row.operator_note || row.remark || '—' }}
-                  </span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <ActivityAttendanceTab
+        v-else-if="resolvedActiveTab === 'attendance'"
+        :open="open"
+        :activity="activity"
+        :sessions="sessions"
+        :attendance-list="attendanceList"
+        :registrations="registrations"
+        :is-student="effectiveIsStudent"
+        :can-manage="effectiveCanManage"
+        :is-teacher="effectiveIsTeacher"
+        :my-registration-record="myRegistrationRecord"
+        :my-attendance-record="myAttendanceRecord"
+        :my-reg-status-meta="myRegStatusMeta"
+        :my-att-status-meta="myAttStatusMeta"
+        @attendance-adjusted="emit('attendance-adjusted', $event)"
+        @open-projector="(act, sess) => emit('open-projector', act, sess)"
+      />
 
       <section v-else-if="!effectiveIsStudent && resolvedActiveTab === 'registrations'" class="tab-pane">
-        <div class="hairline-grid reg-counter-grid">
+        <div class="hairline-grid reg-counter-grid reg-counter-grid--4">
           <div class="att-counter-cell is-jade">
             <span class="att-counter-label">有效报名</span>
             <strong class="att-counter-val tabular-nums">{{ activeRegCount }} / {{ maxParticipants }}</strong>
@@ -776,6 +592,10 @@ function handleSaveSummarySubmit() {
           <div class="att-counter-cell is-tech">
             <span class="att-counter-label">名额占满率</span>
             <strong class="att-counter-val tabular-nums">{{ fillRatePct }}%</strong>
+          </div>
+          <div class="att-counter-cell is-brass">
+            <span class="att-counter-label">候补排队</span>
+            <strong class="att-counter-val tabular-nums">{{ waitlistCount }} 人</strong>
           </div>
           <div class="att-counter-cell">
             <span class="att-counter-label">已取消记录</span>
@@ -788,7 +608,7 @@ function handleSaveSummarySubmit() {
           variant="document"
           compact
           title="暂无报名记录"
-          description="学生提交在线报名后将实时同步至本班名册"
+          description="同学提交在线报名后，名单将实时同步至本班报名名册。"
         />
         <div v-else class="ed-table-wrap drawer-table-scroll">
           <table class="ed-table detail-table detail-table--registrations">
@@ -860,6 +680,77 @@ function handleSaveSummarySubmit() {
             </tbody>
           </table>
         </div>
+
+        <article v-if="!effectiveIsStudent" class="detail-card waitlist-roster-card">
+          <div class="card-head-row">
+            <h3 class="card-heading">候补排队名单（按入队先后顺序）</h3>
+            <StatusBadge
+              class="drawer-status-badge"
+              :tone="waitlistRoster.length ? 'brass' : 'muted'"
+              :label="waitlistRoster.length ? `共 ${waitlistRoster.length} 人排队` : '暂无候补'"
+              size="sm"
+            />
+          </div>
+
+          <EmptyState
+            v-if="!waitlistRoster.length"
+            variant="document"
+            compact
+            title="当前暂无候补排队同学"
+            description="活动满员后，同学加入候补将按入队先后顺次排列；如有空余名额，系统将自动为首位同学递补转正。"
+          />
+
+          <div v-else class="ed-table-wrap drawer-table-scroll drawer-table-scroll--compact">
+            <table class="ed-table detail-table detail-table--waitlist">
+              <colgroup>
+                <col class="col-wl-pos" />
+                <col class="col-wl-name" />
+                <col class="col-wl-no" />
+                <col class="col-wl-time" />
+                <col class="col-wl-note" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>顺位</th>
+                  <th>姓名</th>
+                  <th>学号</th>
+                  <th>入队时间</th>
+                  <th>候补说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(wl, idx) in waitlistRoster" :key="wl.waitlist_id || wl.student_id">
+                  <td class="mono-meta tabular-nums">
+                    <span class="wl-rank-chip">#{{ wl.queue_pos || idx + 1 }}</span>
+                  </td>
+                  <td>
+                    <span class="name-main truncate" :title="wl.real_name || wl.student_name">
+                      {{ wl.real_name || wl.student_name }}
+                    </span>
+                  </td>
+                  <td class="mono-meta tabular-nums text-secondary">
+                    <span class="roster-cell-clip roster-time-text truncate" :title="wl.student_no">
+                      {{ wl.student_no }}
+                    </span>
+                  </td>
+                  <td class="mono-meta tabular-nums text-secondary">
+                    <span
+                      class="roster-cell-clip roster-time-text truncate"
+                      :title="formatDateTime(wl.joined_at)"
+                    >
+                      {{ formatDateTime(wl.joined_at) }}
+                    </span>
+                  </td>
+                  <td>
+                    <span class="note-text roster-cell-clip truncate" :title="wl.queue_note || '—'">
+                      {{ wl.queue_note || '—' }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
       </section>
 
       <section v-else class="tab-pane">
@@ -880,6 +771,7 @@ function handleSaveSummarySubmit() {
                 inputmode="numeric"
                 autocomplete="off"
                 min="0"
+                :disabled="savingSummary"
                 class="ed-input tabular-nums"
               />
             </div>
@@ -895,6 +787,7 @@ function handleSaveSummarySubmit() {
                 step="0.01"
                 min="0"
                 max="100"
+                :disabled="savingSummary"
                 class="ed-input tabular-nums"
               />
             </div>
@@ -909,6 +802,7 @@ function handleSaveSummarySubmit() {
                 autocomplete="off"
                 step="0.01"
                 min="0"
+                :disabled="savingSummary"
                 class="ed-input tabular-nums"
               />
             </div>
@@ -924,6 +818,7 @@ function handleSaveSummarySubmit() {
                 step="0.1"
                 min="0"
                 max="5"
+                :disabled="savingSummary"
                 class="ed-input tabular-nums"
               />
             </div>
@@ -936,6 +831,7 @@ function handleSaveSummarySubmit() {
               name="highlights"
               type="text"
               autocomplete="off"
+              :disabled="savingSummary"
               class="ed-input"
               required
             />
@@ -948,7 +844,10 @@ function handleSaveSummarySubmit() {
               name="summary_content"
               class="ed-textarea"
               rows="5"
+              :disabled="savingSummary"
               required
+              @keydown.ctrl.enter.prevent="handleSaveSummarySubmit"
+              @keydown.meta.enter.prevent="handleSaveSummarySubmit"
             />
           </div>
           <div class="field">
@@ -960,16 +859,27 @@ function handleSaveSummarySubmit() {
               type="text"
               autocomplete="off"
               spellcheck="false"
+              :disabled="savingSummary"
               class="ed-input"
               placeholder="可选：活动纪要或资料包文件名…"
             />
           </div>
           <div class="sum-actions">
-            <button type="button" class="ed-btn ed-btn--outline ed-btn--sm" @click="emit('cancel-edit-summary')">
+            <button
+              type="button"
+              class="ed-btn ed-btn--outline ed-btn--sm"
+              :disabled="savingSummary"
+              @click="emit('cancel-edit-summary')"
+            >
               取消
             </button>
-            <button type="submit" class="ed-btn ed-btn--ink ed-btn--sm" :disabled="savingSummary">
-              {{ savingSummary ? '保存中…' : '保存活动总结' }}
+            <button
+              type="submit"
+              class="ed-btn ed-btn--ink ed-btn--sm"
+              :disabled="savingSummary"
+              :aria-busy="savingSummary"
+            >
+              {{ savingSummary ? '正在保存…' : '保存活动总结' }}
             </button>
           </div>
         </form>
@@ -1023,7 +933,7 @@ function handleSaveSummarySubmit() {
           variant="document"
           compact
           title="尚未归档活动总结"
-          :description="effectiveCanManage ? '活动结束后可在此记录实际到场、实际支出、满意度与活动总结' : '活动结束后，组织班委将在此归档活动总结'"
+          :description="effectiveCanManage ? '活动结束后，可在此归档实际到场人数、经费支出、满意度评价与活动纪要。' : '活动结束后，组织班委将在此归档活动纪要与成效总结。'"
         >
           <template v-if="effectiveCanManage" #action>
             <button type="button" class="ed-btn ed-btn--ink ed-btn--sm" @click="emit('start-edit-summary')">
@@ -1035,12 +945,22 @@ function handleSaveSummarySubmit() {
       </section>
     </div>
 
+    <EmptyState
+      v-else
+      variant="document"
+      compact
+      title="暂未获取到活动详情"
+      description="该活动信息可能已更新或暂不可访问，请关闭抽屉后刷新列表查看。"
+    />
+
     <template v-if="!loading && detail && activity && effectiveCanManage" #footer>
       <div class="drawer-manage-footer">
         <div class="manage-footer-left">
           <button
             type="button"
             class="ed-btn ed-btn--outline ed-btn--sm"
+            :disabled="savingSummary"
+            :aria-label="`修改活动「${activity.title}」信息`"
             @click="emit('edit-activity', activity)"
           >
             <Pencil :size="13" aria-hidden="true" />
@@ -1049,8 +969,9 @@ function handleSaveSummarySubmit() {
           <button
             type="button"
             class="ed-btn ed-btn--outline ed-btn--sm"
-            :disabled="!canCancelActivity"
-            :title="canCancelActivity ? '取消本次活动并停止报名' : '当前状态不可重复取消'"
+            :disabled="!canCancelActivity || savingSummary"
+            :title="canCancelActivity ? '取消本次活动并停止报名' : '当前活动已结束或已取消，无需再次取消'"
+            :aria-label="`取消活动「${activity.title}」`"
             @click="emit('cancel-activity', activity)"
           >
             <Ban :size="13" aria-hidden="true" />
@@ -1059,13 +980,20 @@ function handleSaveSummarySubmit() {
           <button
             type="button"
             class="ed-btn ed-btn--ghost ed-btn--sm manage-delete-btn"
+            :disabled="savingSummary"
+            :aria-label="`删除活动「${activity.title}」`"
             @click="emit('delete-activity', activity)"
           >
             <Trash2 :size="13" aria-hidden="true" />
             <span>删除活动</span>
           </button>
         </div>
-        <button type="button" class="ed-btn ed-btn--ghost ed-btn--sm" @click="emit('close')">
+        <button
+          type="button"
+          class="ed-btn ed-btn--ghost ed-btn--sm"
+          aria-label="关闭活动详情抽屉"
+          @click="emit('close')"
+        >
           关闭
         </button>
       </div>
@@ -1095,32 +1023,32 @@ function handleSaveSummarySubmit() {
   border: 1px solid var(--hairline);
 }
 
+.drawer-table-scroll--compact {
+  max-height: 260px;
+}
+
 .detail-table {
   width: 100%;
   table-layout: fixed;
 }
 
-.col-att-no {
-  width: 88px;
+.col-wl-pos {
+  width: 58px;
 }
 
-.col-att-name {
-  width: 98px;
+.col-wl-name {
+  width: 96px;
 }
 
-.col-att-status {
-  width: 112px;
+.col-wl-no {
+  width: 94px;
 }
 
-.col-att-time {
+.col-wl-time {
   width: 122px;
 }
 
-.col-att-pts {
-  width: 44px;
-}
-
-.col-att-note {
+.col-wl-note {
   width: auto;
 }
 
@@ -1188,19 +1116,6 @@ function handleSaveSummarySubmit() {
   min-width: 0;
 }
 
-.sk-band {
-  height: 132px;
-}
-
-.sk-line {
-  height: 36px;
-  width: 60%;
-}
-
-.sk-table {
-  height: 220px;
-}
-
 .stage-band {
   padding: 16px 18px;
   border: 1px solid var(--border-default);
@@ -1224,7 +1139,7 @@ function handleSaveSummarySubmit() {
 }
 
 .stage-label {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--stage-muted);
   letter-spacing: 0.04em;
 }
@@ -1375,7 +1290,7 @@ function handleSaveSummarySubmit() {
 .capacity-track {
   width: 100%;
   height: 7px;
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-canvas);
   border: 1px solid var(--border-default);
   overflow: hidden;
 }
@@ -1396,7 +1311,7 @@ function handleSaveSummarySubmit() {
 
 .overview-cell {
   padding: 12px 14px;
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-canvas);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -1434,7 +1349,7 @@ function handleSaveSummarySubmit() {
 }
 
 .student-snapshot-card {
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-canvas);
 }
 
 .student-status-grid {
@@ -1458,39 +1373,29 @@ function handleSaveSummarySubmit() {
   color: var(--ink-primary);
 }
 
-.leave-banner {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-  padding: 10px 12px;
-  background-color: var(--brass-soft);
-  border: 1px solid var(--brass-border);
+.waitlist-roster-card {
   border-top: 2px solid var(--brass);
 }
 
-.leave-banner-note {
-  min-width: 0;
-  font-size: 12.5px;
+.wl-rank-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  padding: 2px 6px;
+  background-color: var(--brass-soft);
+  border: 1px solid var(--brass-border);
   color: var(--brass);
-  font-weight: 500;
-}
-
-.privacy-footnote {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ink-muted);
-  padding-top: 2px;
-}
-
-.att-counter-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  font-size: 12px;
+  font-weight: 700;
 }
 
 .reg-counter-grid {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.reg-counter-grid.reg-counter-grid--4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .att-counter-cell {
@@ -1548,64 +1453,6 @@ function handleSaveSummarySubmit() {
   color: var(--accent);
 }
 
-.session-strip {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.session-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  min-width: 0;
-  padding: 10px 12px;
-  background-color: var(--bg-subtle);
-  border: 1px solid var(--border-default);
-}
-
-.session-left {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex: 1 1 200px;
-  min-width: 0;
-}
-
-.session-title {
-  display: block;
-  max-width: 100%;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink-primary);
-}
-
-.session-window {
-  display: block;
-  max-width: 100%;
-}
-
-.session-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-  flex-wrap: wrap;
-  white-space: nowrap;
-}
-
-.code-chip {
-  padding: 2px 8px;
-  background-color: var(--tech-blue);
-  color: var(--ink-on-brand);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
 .name-main {
   display: block;
   max-width: 100%;
@@ -1616,7 +1463,7 @@ function handleSaveSummarySubmit() {
 .pos-sub {
   display: block;
   max-width: 100%;
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.25;
   color: var(--ink-muted);
 }
@@ -1624,25 +1471,6 @@ function handleSaveSummarySubmit() {
 .note-text {
   font-size: 12.5px;
   color: var(--ink-secondary);
-}
-
-.ed-table tbody tr.is-leave-row td {
-  background-color: var(--brass-soft);
-}
-
-.ed-table tbody tr.is-absent-row td {
-  background-color: var(--accent-soft);
-}
-
-.leave-note-pill {
-  display: block;
-  max-width: 100%;
-  padding: 2px 7px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--brass);
-  background-color: var(--brass-soft);
-  border: 1px solid var(--brass-border);
 }
 
 .summary-section-head {
@@ -1658,7 +1486,7 @@ function handleSaveSummarySubmit() {
 }
 
 .sum-kpi-cell {
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-canvas);
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
@@ -1776,11 +1604,8 @@ function handleSaveSummarySubmit() {
 }
 
 @media (max-width: 620px) {
-  .detail-table--attendance {
-    min-width: 560px;
-  }
-
-  .detail-table--registrations {
+  .detail-table--registrations,
+  .detail-table--waitlist {
     min-width: 520px;
   }
 }
@@ -1797,11 +1622,14 @@ function handleSaveSummarySubmit() {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .reg-counter-grid.reg-counter-grid--4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .stage-num {
     font-size: 15px;
   }
 
-  .att-counter-grid,
   .sum-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

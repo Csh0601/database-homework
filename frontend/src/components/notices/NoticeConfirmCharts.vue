@@ -5,6 +5,7 @@ import { cleanBookTitle, truncateText, formatPercent, clampNumber } from '../../
 import { SZU_PALETTE } from '../../utils/themePalette'
 import EChartCanvas from '../ui/EChartCanvas.vue'
 import EmptyState from '../ui/EmptyState.vue'
+import SkeletonLoader from '../ui/SkeletonLoader.vue'
 
 const props = defineProps({
   notices: { type: Array, default: () => [] },
@@ -33,12 +34,12 @@ const escHtml = (s) =>
 
 const PAPER_TOOLTIP_BASE = Object.freeze({
   confine: true,
-  backgroundColor: 'rgba(255, 255, 255, 0.92)',
-  borderColor: 'rgba(24, 47, 83, 0.16)',
+  backgroundColor: SZU_PALETTE.tooltipBg,
+  borderColor: SZU_PALETTE.tooltipBorder,
   borderWidth: 1,
   padding: [10, 14],
   extraCssText:
-    'backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-radius: 2px; box-shadow: 0 8px 24px -6px rgba(18, 33, 56, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.85);',
+    'backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border-radius: 0; box-shadow: 0 8px 24px -6px rgba(18, 33, 56, 0.14);',
   textStyle: {
     color: SZU_PALETTE.inkPrimary,
     fontSize: 12,
@@ -128,11 +129,11 @@ const readRateBarOption = computed(() => {
             : SZU_PALETTE.szuRed
         const lines = [
           `<div style="font-family:'HarmonyOS Sans SC','PingFang SC','Microsoft YaHei UI',sans-serif;font-weight:600;color:${SZU_PALETTE.inkPrimary};margin-bottom:4px;max-width:260px;white-space:normal;line-height:1.4">《${escHtml(cleanBookTitle(item.title))}》</div>`,
-          `<div style="color:${SZU_PALETTE.inkMuted};font-size:11px;margin-bottom:5px">${escHtml(lvl)} · ${escHtml(item.category_tag)}</div>`,
+          `<div style="color:${SZU_PALETTE.inkMuted};font-size:12px;margin-bottom:5px">${escHtml(lvl)} · ${escHtml(item.category_tag)}</div>`,
           `<div style="color:${SZU_PALETTE.inkSecondary}">全班签收 <strong style="color:${statusColor};margin-left:6px">${item.readCount} / ${item.totalTarget} 人</strong>（${formatPercent(item.readRatePct)}）</div>`,
         ]
         if (props.canTrackUnread) {
-          lines.push(`<div style="font-size:10.5px;color:${SZU_PALETTE.aiBlue};margin-top:5px">点击柱条查看未读名单与催办 ↗</div>`)
+          lines.push(`<div style="font-size:11.5px;color:${SZU_PALETTE.aiBlue};margin-top:5px">点击柱条查看未读名单与催办 ↗</div>`)
         }
         return lines.join('')
       },
@@ -142,12 +143,12 @@ const readRateBarOption = computed(() => {
       min: 0,
       max: 100,
       interval: 25,
-      splitLine: { lineStyle: { color: SZU_PALETTE.hairline, type: 'dashed' } },
+      splitLine: { lineStyle: { color: SZU_PALETTE.gridLine, type: 'dashed' } },
       axisLine: { show: false },
       axisTick: { show: false },
       axisLabel: {
         color: SZU_PALETTE.inkMuted,
-        fontSize: 10.5,
+        fontSize: 11.5,
         fontFamily: 'JetBrains Mono, Consolas, monospace',
         formatter: '{value}%',
       },
@@ -188,7 +189,7 @@ const readRateBarOption = computed(() => {
           position: 'right',
           distance: 6,
           color: SZU_PALETTE.inkSecondary,
-          fontSize: 11,
+          fontSize: 11.5,
           fontFamily: 'JetBrains Mono, Consolas, monospace',
           formatter: ({ value }) => formatPercent(value),
         },
@@ -230,7 +231,7 @@ const confirmPieOption = computed(() => {
       },
       subtextStyle: {
         color: SZU_PALETTE.inkMuted,
-        fontSize: 11,
+        fontSize: 12,
         fontFamily: "'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif",
       },
     },
@@ -253,7 +254,7 @@ const confirmPieOption = computed(() => {
       itemGap: 10,
       textStyle: {
         color: SZU_PALETTE.inkSecondary,
-        fontSize: 11,
+        fontSize: 12,
         fontFamily: "'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif",
       },
     },
@@ -354,7 +355,7 @@ function handleRankBarClick(params) {
         </div>
       </div>
 
-      <div v-if="loading && !notices.length" class="skeleton viz-skel" aria-busy="true" />
+      <SkeletonLoader v-if="loading && !notices.length" variant="list" :count="3" label="正在加载通知已读率排行" />
       <EmptyState v-else-if="!notices.length" variant="grid" title="暂无通知已读统计" compact />
       <EChartCanvas
         v-else
@@ -374,7 +375,7 @@ function handleRankBarClick(params) {
         <span class="chart-panel-sub mono-meta tabular-nums">共 {{ animNoticeCount }} 条 · 累计 {{ animTotalPersonTimes }} 人次</span>
       </div>
 
-      <div v-if="loading && !notices.length" class="skeleton viz-skel" aria-busy="true" />
+      <SkeletonLoader v-if="loading && !notices.length" variant="list" :count="3" label="正在加载签收占比统计" />
       <EmptyState v-else-if="!notices.length" variant="grid" title="暂无签收占比数据" compact />
       <div v-else class="pie-split-layout">
         <div class="pie-canvas-box">
@@ -466,10 +467,6 @@ function handleRankBarClick(params) {
 
 .swatch.is-red {
   background-color: var(--accent);
-}
-
-.viz-skel {
-  height: 205px;
 }
 
 .pie-split-layout {

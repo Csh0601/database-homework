@@ -251,11 +251,11 @@ defineExpose({
         aria-hidden="true"
       >
         <div class="ed-chart-skeleton-grid">
-          <span class="ed-chart-skeleton-bar" style="height: 38%" />
-          <span class="ed-chart-skeleton-bar" style="height: 64%" />
-          <span class="ed-chart-skeleton-bar" style="height: 52%" />
-          <span class="ed-chart-skeleton-bar" style="height: 78%" />
-          <span class="ed-chart-skeleton-bar" style="height: 46%" />
+          <span class="ed-chart-skeleton-bar" style="height: 38%; --bar-delay: 0ms" />
+          <span class="ed-chart-skeleton-bar" style="height: 64%; --bar-delay: 90ms" />
+          <span class="ed-chart-skeleton-bar" style="height: 52%; --bar-delay: 180ms" />
+          <span class="ed-chart-skeleton-bar" style="height: 78%; --bar-delay: 270ms" />
+          <span class="ed-chart-skeleton-bar" style="height: 46%; --bar-delay: 360ms" />
         </div>
         <span class="ed-chart-skeleton-axis" />
       </div>
@@ -271,19 +271,20 @@ defineExpose({
   border-radius: var(--radius-none);
   overflow: hidden;
   transition:
-    background-color 280ms var(--ease-editorial),
-    border-color 280ms var(--ease-editorial);
+    background-color 260ms var(--ease-editorial),
+    border-color 260ms var(--ease-editorial),
+    box-shadow 260ms var(--ease-editorial);
 }
 
 .ed-chart--light {
-  background-color: var(--bg-canvas);
+  background-color: var(--surface-card);
   border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-inset-top);
+  box-shadow: var(--shadow-inset-top), var(--shadow-xs);
 }
 
 .ed-chart--light.is-ready {
-  background-color: rgba(255, 255, 255, 0.76);
-  border-color: rgba(20, 28, 38, 0.09);
+  background-color: var(--surface-card);
+  border-color: var(--border-subtle);
 }
 
 .ed-chart--dark {
@@ -296,10 +297,10 @@ defineExpose({
   width: 100%;
   height: 100%;
   opacity: 0;
-  transform: translate3d(0, 6px, 0);
+  transform: translate3d(0, 4px, 0);
   transition:
-    opacity 320ms var(--ease-editorial),
-    transform 380ms var(--ease-out-expo);
+    opacity 280ms var(--ease-editorial),
+    transform 320ms var(--ease-editorial);
 }
 
 .ed-chart-canvas.is-ready {
@@ -319,17 +320,19 @@ defineExpose({
 }
 
 .ed-chart--light .ed-chart-skeleton {
-  background-color: var(--bg-canvas);
+  background-color: var(--surface-card);
 }
 
 .ed-chart--dark .ed-chart-skeleton {
   background-color: var(--stage-dark-2);
 }
 
+.ed-chart-fade-enter-active,
 .ed-chart-fade-leave-active {
   transition: opacity 220ms var(--ease-editorial);
 }
 
+.ed-chart-fade-enter-from,
 .ed-chart-fade-leave-to {
   opacity: 0;
 }
@@ -344,18 +347,51 @@ defineExpose({
 }
 
 .ed-chart-skeleton-bar {
+  position: relative;
   display: block;
   width: 100%;
+  overflow: hidden;
   border-radius: var(--radius-none);
-  animation: ed-chart-pulse 1.6s var(--ease-out-quart) infinite;
+}
+
+.ed-chart-skeleton-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-100%, 0, 0);
+  animation: mineralSweep 1.85s linear infinite;
+  animation-delay: var(--bar-delay, 0ms);
 }
 
 .ed-chart--light .ed-chart-skeleton-bar {
-  background-color: var(--bg-muted);
+  background-color: var(--bg-subtle);
+  box-shadow: inset 0 1px 0 rgba(20, 28, 38, 0.03);
+}
+
+.ed-chart--light .ed-chart-skeleton-bar::after {
+  background: linear-gradient(
+    108deg,
+    rgba(255, 255, 255, 0) 18%,
+    rgba(255, 253, 249, 0.48) 43%,
+    rgba(255, 255, 255, 0.84) 50%,
+    rgba(248, 244, 236, 0.42) 57%,
+    rgba(255, 255, 255, 0) 82%
+  );
 }
 
 .ed-chart--dark .ed-chart-skeleton-bar {
   background-color: rgba(196, 210, 230, 0.14);
+}
+
+.ed-chart--dark .ed-chart-skeleton-bar::after {
+  background: linear-gradient(
+    108deg,
+    rgba(255, 255, 255, 0) 18%,
+    rgba(220, 232, 248, 0.12) 44%,
+    rgba(244, 248, 255, 0.22) 50%,
+    rgba(220, 232, 248, 0.10) 56%,
+    rgba(255, 255, 255, 0) 82%
+  );
 }
 
 .ed-chart-skeleton-axis {
@@ -365,26 +401,26 @@ defineExpose({
 }
 
 .ed-chart--light .ed-chart-skeleton-axis {
-  background-color: var(--border-default);
+  background-color: var(--border-subtle);
 }
 
 .ed-chart--dark .ed-chart-skeleton-axis {
   background-color: var(--stage-hairline);
 }
 
-@keyframes ed-chart-pulse {
-  0%,
-  100% {
-    opacity: 0.45;
+@keyframes mineralSweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
   }
-  50% {
-    opacity: 0.92;
+  100% {
+    transform: translate3d(100%, 0, 0);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .ed-chart-frame,
   .ed-chart-canvas,
+  .ed-chart-fade-enter-active,
   .ed-chart-fade-leave-active {
     transition: none !important;
   }
@@ -393,9 +429,9 @@ defineExpose({
     transform: none;
   }
 
-  .ed-chart-skeleton-bar {
+  .ed-chart-skeleton-bar::after {
     animation: none;
-    opacity: 0.65;
+    display: none;
   }
 }
 </style>

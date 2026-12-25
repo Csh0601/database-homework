@@ -1,38 +1,69 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick, defineAsyncComponent } from 'vue'
 import { Search, ArrowUpDown, Layers, Award, Users, ShieldCheck, ArrowUpRight, RefreshCw, BarChart3, Boxes, FileText, GraduationCap } from 'lucide-vue-next'
 import api, { authState, pushToast } from '../api/client'
 import { useCurrentUser } from '../composables/useCurrentUser'
 import { formatMoney, formatDate, formatNumber, formatPercent, debounce, extractErrorMessage } from '../utils/format'
 import { formatJointClassName, formatJointDepartment, formatJointMajorName } from '../utils/brandMeta'
-import { SZU_PALETTE } from '../utils/themePalette'
+import { SZU_PALETTE, DARK_STAGE_TOOLTIP_BASE, escapeTooltipHtml } from '../utils/themePalette'
 import { prefersReducedMotion, useCountUp, useRoleRefresh } from '../composables/useMotion'
 import { useDraftingSpotlight } from '../composables/useDraftingSpotlight'
 import { usePrecisionTilt } from '../composables/usePrecisionTilt'
+import { usePageSearchShortcut } from '../composables/usePageSearchShortcut'
+import { readUrlParams, syncUrlParams } from '../composables/useUrlState'
 import ArchitecturalGridCanvas from '../components/ui/ArchitecturalGridCanvas.vue'
-import EChartCanvas from '../components/ui/EChartCanvas.vue'
 import EditorialTabs from '../components/ui/EditorialTabs.vue'
 import VernierRule from '../components/ui/VernierRule.vue'
 import StatusBadge from '../components/ui/StatusBadge.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
 import SkeletonLoader from '../components/ui/SkeletonLoader.vue'
 import ChronicleTimelineFeed from '../components/chronicle/ChronicleTimelineFeed.vue'
-import IsometricActivitySkyline from '../components/chronicle/IsometricActivitySkyline.vue'
-import StudentDossierDrawer from '../components/chronicle/StudentDossierDrawer.vue'
 import TranscriptVerifyModal from '../components/chronicle/TranscriptVerifyModal.vue'
 import FacultyDirectoryDrawer from '../components/chronicle/FacultyDirectoryDrawer.vue'
 
-const props = defineProps({ currentUser: { type: Object, default: null } })
+const EChartCanvas = defineAsyncComponent(
+  () => import('../components/ui/EChartCanvas.vue'),
+)
+const StudentDossierDrawer = defineAsyncComponent(
+  () => import('../components/chronicle/StudentDossierDrawer.vue'),
+)
+const IsometricActivitySkyline = defineAsyncComponent(
+  () => import('../components/chronicle/IsometricActivitySkyline.vue'),
+)
+
+const props = defineProps({
+  currentUser: { type: Object, default: null },
+  initialContext: { type: Object, default: null },
+})
 const emit = defineEmits(['navigate'])
 const { isTeacher, isStudent, myStudentId, myAccountNo, myDisplayName, myPositionName } = useCurrentUser(() => props.currentUser)
+
+const VALID_TRACKS = new Set(['ALL', 'ACTIVITY', 'ANNOUNCEMENT', 'POLL', 'FINANCE'])
+const VALID_CHART_MODES = new Set(['trend', 'skyline'])
+
+function normalizeTrackParam(raw) {
+  const token = String(raw || '').trim().toUpperCase()
+  if (!VALID_TRACKS.has(token)) return ''
+  if (isStudent.value && token === 'FINANCE') return 'ALL'
+  return token
+}
+
+function normalizeChartTabParam(raw) {
+  const token = String(raw || '').trim().toLowerCase()
+  return VALID_CHART_MODES.has(token) ? token : ''
+}
+
+const initialUrlState = readUrlParams({ isTeacher: isTeacher.value })
+const initialUrlTrack = normalizeTrackParam(initialUrlState.track)
+const initialUrlChartTab = normalizeChartTabParam(initialUrlState.tab)
 
 const loading = ref(true)
 const errorMsg = ref('')
 const overview = ref(null)
-const activeTrack = ref('ALL')
+const activeTrack = ref(initialUrlTrack || 'ALL')
 const sortOrder = ref('desc')
 const fullDetail = ref(true)
-const chartMode = ref('skyline')
+const chartMode = ref(initialUrlChartTab || 'trend')
 const searchQuery = ref('')
 const debouncedSearchQuery = ref('')
 const rosterQuery = ref('')
@@ -50,7 +81,7 @@ const honorLeadRef = ref(null)
 useDraftingSpotlight(heroHostRef, spotlightRef, { damping: 0.18, activeOpacity: 1 })
 usePrecisionTilt(honorLeadRef, { maxDeg: 2.0, perspective: 1100 })
 
-let requestSeq = 0
+let fetchSeq = 0
 let isUnmounted = false
 let highlightTimer = null
 let pendingMonth = ''
@@ -68,13 +99,26 @@ watch(searchQuery, (val) => {
   }
 })
 
-const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-
 const ov = computed(() => overview.value || {})
 const classInfo = computed(() => ov.value.class_info || {})
 const displayClassName = computed(() => formatJointClassName(classInfo.value.class_name))
 const displayMajorName = computed(() => formatJointMajorName(classInfo.value.major_name))
 const displayDepartment = computed(() => formatJointDepartment(classInfo.value.department_name))
+const heroSubtitle = computed(() => {
+  const cls = String(displayClassName.value || '').trim()
+  const major = String(displayMajorName.value || '').trim()
+  const dept = String(displayDepartment.value || '').trim()
+  const modeLabel = isStudent.value ? '个人成长档案' : '学期年鉴'
+  const normalize = (s) => s.replace(/[\s()（）·]/g, '').toLowerCase()
+  const clsNorm = normalize(cls)
+  const majorNorm = normalize(major)
+  const majorRedundant =
+    !majorNorm || (clsNorm && (clsNorm.includes(majorNorm) || majorNorm.includes(clsNorm)))
+  const parts = [cls, modeLabel]
+  if (!majorRedundant) parts.push(major)
+  if (dept) parts.push(dept)
+  return parts.filter(Boolean).join(' · ')
+})
 const monthlyPulse = computed(() => (Array.isArray(ov.value.monthly_pulse) ? ov.value.monthly_pulse : []))
 const timelineEvents = computed(() => (Array.isArray(ov.value.timeline_events) ? ov.value.timeline_events : []))
 const teachers = computed(() => (Array.isArray(ov.value.governance_roster?.teachers) ? ov.value.governance_roster.teachers : []))
@@ -321,9 +365,9 @@ const pulseOption = computed(() => {
       type: 'value',
       name: '事项数',
       minInterval: 1,
-      nameTextStyle: { color: SZU_PALETTE.inkMuted, fontSize: 10.5 },
+      nameTextStyle: { color: SZU_PALETTE.inkMuted, fontSize: 12 },
       splitLine: { lineStyle: { color: SZU_PALETTE.hairline, type: 'dashed' } },
-      axisLabel: { color: SZU_PALETTE.inkSecondary, fontSize: 10.5, fontFamily: 'JetBrains Mono, monospace' },
+      axisLabel: { color: SZU_PALETTE.inkSecondary, fontSize: 12, fontFamily: 'JetBrains Mono, monospace' },
     },
   ]
   if (showFinance) {
@@ -331,10 +375,10 @@ const pulseOption = computed(() => {
       type: 'value',
       name: '月末结余',
       splitLine: { show: false },
-      nameTextStyle: { color: SZU_PALETTE.szuGold, fontSize: 10.5 },
+      nameTextStyle: { color: SZU_PALETTE.szuGold, fontSize: 12 },
       axisLabel: {
         color: SZU_PALETTE.szuGold,
-        fontSize: 10.5,
+        fontSize: 12,
         fontFamily: 'JetBrains Mono, monospace',
         formatter: (v) => `¥${v}`,
       },
@@ -375,19 +419,24 @@ const pulseOption = computed(() => {
     animationDuration: 300,
     grid: { top: 26, left: 8, right: 12, bottom: 6, containLabel: true },
     tooltip: {
+      ...DARK_STAGE_TOOLTIP_BASE,
       trigger: 'axis',
-      backgroundColor: SZU_PALETTE.stageNavy,
-      borderColor: SZU_PALETTE.aiBlueBright,
-      borderWidth: 1,
-      extraCssText: 'border-radius: 0px; box-shadow: none;',
-      textStyle: { color: SZU_PALETTE.stageInk, fontSize: 12, fontFamily: 'JetBrains Mono, monospace' },
+      confine: true,
+      axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(24, 47, 83, 0.06)' } },
       formatter(params) {
         const i = params?.[0]?.dataIndex ?? 0
         if (!list[i]) return ''
+        const titleText = escapeTooltipHtml(list[i].label || months[i])
+        const rowStyle = 'display:flex;align-items:baseline;justify-content:space-between;gap:18px;line-height:1.75;font-variant-numeric:tabular-nums'
         const financeLine = showFinance
-          ? `<div>月末结余 <strong style="color:${SZU_PALETTE.szuGoldMetal};margin-left:10px">${formatMoney(balances[i])}</strong></div>`
+          ? `<div style="${rowStyle}"><span style="color:${SZU_PALETTE.stageMuted}">月末结余</span><strong style="font-family:'JetBrains Mono',Consolas,monospace;color:${SZU_PALETTE.szuGoldBright};font-weight:600">${escapeTooltipHtml(formatMoney(balances[i]))}</strong></div>`
           : ''
-        return `<div style="font-weight:600;margin-bottom:4px">${esc(list[i].label || months[i])}</div><div>当月大事 <strong style="color:${SZU_PALETTE.szuRedBright};margin-left:10px">${counts[i]} 项</strong></div>${financeLine}<div style="font-size:10.5px;color:${SZU_PALETTE.aiCyanBright};margin-top:4px">点击跳转到该月 ↘</div>`
+        return (
+          `<div style="font-weight:600;color:#F5F4F0;padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid rgba(200,162,106,0.24)">${titleText}</div>` +
+          `<div style="${rowStyle}"><span style="color:${SZU_PALETTE.stageMuted}">当月大事</span><strong style="font-family:'JetBrains Mono',Consolas,monospace;color:${SZU_PALETTE.szuRedBright};font-weight:600">${counts[i]} 项</strong></div>` +
+          financeLine +
+          `<div style="font-size:11px;color:${SZU_PALETTE.aiCyanBright};margin-top:5px">点击柱条跳转到该月章节</div>`
+        )
       },
     },
     xAxis: {
@@ -395,7 +444,7 @@ const pulseOption = computed(() => {
       data: months,
       axisLine: { lineStyle: { color: SZU_PALETTE.aiBlue, width: 1 } },
       axisTick: { show: false },
-      axisLabel: { color: SZU_PALETTE.inkSecondary, fontSize: 11, fontFamily: 'JetBrains Mono, monospace', margin: 8 },
+      axisLabel: { color: SZU_PALETTE.inkSecondary, fontSize: 12, fontFamily: 'JetBrains Mono, monospace', margin: 8 },
     },
     yAxis: yAxes,
     series,
@@ -403,7 +452,7 @@ const pulseOption = computed(() => {
 })
 
 async function loadOverview() {
-  const seq = ++requestSeq
+  const seq = ++fetchSeq
   loading.value = true
   errorMsg.value = ''
   try {
@@ -418,23 +467,30 @@ async function loadOverview() {
       params.class_id = authState.activeClassId
     }
     const res = await api.get('/chronicle/overview', params)
-    if (!isUnmounted && seq === requestSeq) {
+    if (!isUnmounted && seq === fetchSeq) {
       overview.value = res || {}
       if (pendingMonth) {
         const mk = pendingMonth
         pendingMonth = ''
         await nextTick()
-        scrollToMonth(mk)
+        if (!isUnmounted && seq === fetchSeq) {
+          scrollToMonth(mk)
+        }
       }
     }
   } catch (err) {
-    if (isUnmounted || seq !== requestSeq) return
+    if (isUnmounted || seq !== fetchSeq) return
     const msg = extractErrorMessage(err, '加载班级年鉴失败，请稍后重试')
-    errorMsg.value = msg || ''
+    errorMsg.value = msg || '加载班级年鉴失败，请检查网络后重试'
     if (msg) pushToast({ type: 'danger', title: '加载失败', message: msg })
   } finally {
-    if (!isUnmounted && seq === requestSeq) loading.value = false
+    if (!isUnmounted && seq === fetchSeq) loading.value = false
   }
+}
+
+function handleRetryOverview() {
+  if (loading.value) return
+  loadOverview()
 }
 
 function scrollToMonth(monthKey) {
@@ -548,19 +604,9 @@ function clearSearch() {
   searchInputRef.value?.focus()
 }
 
-function handleGlobalKeydown(e) {
-  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
-  const target = e.target
-  const tag = String(target?.tagName || '').toLowerCase()
-  if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return
-  if (target?.closest?.('[aria-modal="true"], [role="dialog"]')) return
-  if (dossierOpen.value || verifyModalOpen.value || facultyDrawerOpen.value) return
-  if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]')) return
-  const inputEl = searchInputRef.value
-  if (!inputEl) return
-  e.preventDefault()
-  inputEl.focus()
-}
+usePageSearchShortcut(searchInputRef, {
+  enabled: () => !dossierOpen.value && !verifyModalOpen.value && !facultyDrawerOpen.value,
+})
 
 function openDossier(target) {
   const sid = extractStudentId(target)
@@ -592,6 +638,42 @@ function handleDossierNavigate(tabKey) {
   if (tabKey) emit('navigate', tabKey)
 }
 
+function syncChronicleUrlState() {
+  const safeTrack = normalizeTrackParam(activeTrack.value) || 'ALL'
+  const safeTab = normalizeChartTabParam(chartMode.value) || 'trend'
+  syncUrlParams(
+    {
+      track: safeTrack === 'ALL' ? null : safeTrack,
+      tab: safeTab === 'trend' ? null : safeTab,
+    },
+    { isTeacher: isTeacher.value },
+  )
+}
+
+function applyInitialContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return
+  const ctxTrack = normalizeTrackParam(ctx.track)
+  if (ctxTrack) activeTrack.value = ctxTrack
+  const ctxTab = normalizeChartTabParam(ctx.tab)
+  if (ctxTab) chartMode.value = ctxTab
+}
+
+if (props.initialContext) {
+  applyInitialContext(props.initialContext)
+}
+
+watch([activeTrack, chartMode], () => {
+  syncChronicleUrlState()
+})
+
+watch(
+  () => props.initialContext,
+  (ctx) => {
+    if (ctx) applyInitialContext(ctx)
+  },
+  { deep: true },
+)
+
 watch([activeTrack, sortOrder, fullDetail], () => { loadOverview() })
 watch(isStudent, (stu) => {
   if (stu && activeTrack.value === 'FINANCE') activeTrack.value = 'ALL'
@@ -601,6 +683,7 @@ watch(
   (nextCid, prevCid) => {
     if (nextCid !== prevCid) {
       overview.value = null
+      errorMsg.value = ''
       searchQuery.value = ''
       debouncedSearchQuery.value = ''
       dossierOpen.value = false
@@ -614,20 +697,20 @@ watch(
 useRoleRefresh(() => props.currentUser, loadOverview, { delay: 80 })
 
 onMounted(() => {
-  loadOverview()
-  if (typeof window !== 'undefined') {
-    window.addEventListener('keydown', handleGlobalKeydown)
+  if (
+    (initialUrlState.track && initialUrlState.track !== activeTrack.value) ||
+    (initialUrlState.tab && initialUrlState.tab.toLowerCase() !== chartMode.value)
+  ) {
+    syncChronicleUrlState()
   }
+  loadOverview()
 })
 
 onBeforeUnmount(() => {
   isUnmounted = true
-  requestSeq += 1
+  fetchSeq += 1
   syncDebouncedSearch.cancel()
   if (highlightTimer) clearTimeout(highlightTimer)
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleGlobalKeydown)
-  }
 })
 </script>
 
@@ -638,13 +721,9 @@ onBeforeUnmount(() => {
       <div ref="spotlightRef" class="drafting-spotlight" aria-hidden="true" />
       <div class="hero-inner">
         <div class="hero-left">
-          <div class="hero-kicker mono-meta">
-            <span>{{ displayClassName }}</span>
-            <span>· {{ isStudent ? '个人成长档案' : '学期年鉴' }}</span>
-          </div>
           <h1 class="display-title hero-title">{{ isStudent ? '个人档案与班级大事记' : '班级数字年鉴' }}</h1>
           <p class="hero-sub">
-            {{ displayClassName }} · {{ displayMajorName }} · {{ displayDepartment }}
+            {{ heroSubtitle }}
           </p>
           <div v-if="isStudent" class="hero-cta-row">
             <button
@@ -705,14 +784,41 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <div v-if="errorMsg" class="err-banner" role="alert">
+    <div v-if="errorMsg && overview" class="err-banner" role="alert">
       <span>{{ errorMsg }}</span>
-      <button type="button" class="ed-btn ed-btn--outline ed-btn--sm" @click="loadOverview">
-        <RefreshCw :size="13" aria-hidden="true" />
-        <span>重试</span>
+      <button
+        type="button"
+        class="ed-btn ed-btn--outline ed-btn--sm"
+        :disabled="loading"
+        @click="handleRetryOverview"
+      >
+        <RefreshCw :size="13" :class="{ 'is-spinning': loading }" aria-hidden="true" />
+        <span>{{ loading ? '重新加载中…' : '重新加载' }}</span>
       </button>
     </div>
 
+    <EmptyState
+      v-if="errorMsg && !overview && !loading"
+      variant="grid"
+      bordered
+      code="LOAD FAILED"
+      title="班级数字年鉴加载失败"
+      :description="errorMsg"
+    >
+      <template #action>
+        <button
+          type="button"
+          class="ed-btn ed-btn--ink ed-btn--sm"
+          :disabled="loading"
+          @click="handleRetryOverview"
+        >
+          <RefreshCw :size="14" :class="{ 'is-spinning': loading }" aria-hidden="true" />
+          <span>{{ loading ? '重新加载中…' : '重新加载' }}</span>
+        </button>
+      </template>
+    </EmptyState>
+
+    <template v-else>
     <section class="pulse-panel" :aria-label="isStudent ? '学期月度大事分布' : '学期月度大事与班费结余'">
       <VernierRule index="01" :label="isStudent ? '学期月度大事分布' : '学期月度大事与班费结余'" meta="点击月份直达下方章节" accent>
         <template #right>
@@ -767,7 +873,12 @@ onBeforeUnmount(() => {
             @chart-click="handleMonthClick"
           />
         </template>
-        <div v-else-if="loading" class="skeleton sk-pulse" />
+        <SkeletonLoader
+          v-else-if="loading"
+          variant="kpi-row"
+          :count="3"
+          label="正在加载月度大事趋势"
+        />
         <EmptyState v-else variant="grid" compact title="暂无月度数据" />
       </div>
     </section>
@@ -787,6 +898,7 @@ onBeforeUnmount(() => {
             name="chronicle_search"
             type="text"
             autocomplete="off"
+            aria-keyshortcuts="/"
             class="ed-input search-input chronicle-search-input"
             :class="{ 'has-clear': Boolean(searchQuery) }"
             placeholder="检索大事记标题、地点或关键词 (/)"
@@ -843,7 +955,17 @@ onBeforeUnmount(() => {
       <aside class="curator-rail" aria-label="荣誉榜与班级成员">
         <section class="rail-section">
           <VernierRule index="02" label="荣誉榜" meta="喜报与评优" accent />
-          <article v-if="leadHonor" ref="honorLeadRef" class="dark-stage honor-lead-card" @click="emit('navigate', 'announcements')">
+          <article
+            v-if="leadHonor"
+            ref="honorLeadRef"
+            class="dark-stage honor-lead-card"
+            role="button"
+            tabindex="0"
+            :aria-label="`查看班级喜报：${leadHonor.title}`"
+            @click="emit('navigate', 'announcements')"
+            @keydown.enter.self.prevent="emit('navigate', 'announcements')"
+            @keydown.space.self.prevent="emit('navigate', 'announcements')"
+          >
             <div class="tilt-sheen" aria-hidden="true" />
             <div class="honor-head">
               <span class="honor-stamp mono-meta"><Award :size="12" aria-hidden="true" />班级喜报</span>
@@ -998,6 +1120,7 @@ onBeforeUnmount(() => {
         </section>
       </aside>
     </div>
+    </template>
 
     <StudentDossierDrawer
       v-model="dossierOpen"
@@ -1038,7 +1161,6 @@ onBeforeUnmount(() => {
 .hero-inner { position: relative; z-index: 2; display: grid; grid-template-columns: minmax(0, 1.16fr) minmax(0, 1fr); gap: 24px; align-items: stretch; }
 .hero-left, .pulse-panel, .curator-rail, .rail-section, .roster-list, .leader-info, .stu-main { display: flex; flex-direction: column; min-width: 0; }
 .hero-left { justify-content: space-between; gap: 11px; }
-.hero-kicker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--brass-bright); font-size: 11px; letter-spacing: 0.09em; }
 .hero-title { font-size: clamp(2rem, 3.2vw, 2.8rem); color: var(--stage-ink); margin: 0; }
 .hero-sub { font-size: 13.5px; color: var(--stage-muted); line-height: 1.5; }
 .hero-cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; }
@@ -1050,7 +1172,7 @@ onBeforeUnmount(() => {
 
 .faculty-plaque { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding-top: 12px; border-top: 1px solid var(--stage-hairline); }
 .plaque-leads { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
-.plaque-tag { padding: 2px 7px; border: 1px solid rgba(207, 175, 112, 0.45); color: var(--brass-bright); font-size: 10.5px; flex-shrink: 0; }
+.plaque-tag { padding: 2px 7px; border: 1px solid rgba(207, 175, 112, 0.45); color: var(--brass-bright); font-size: 11.5px; flex-shrink: 0; }
 .plaque-person { display: inline-flex; align-items: baseline; gap: 2px; font-size: 13px; color: var(--stage-ink); white-space: nowrap; }
 .plaque-sep { color: var(--stage-muted); margin-right: 6px; }
 .plaque-role { font-size: 12px; color: var(--stage-muted); }
@@ -1079,30 +1201,30 @@ onBeforeUnmount(() => {
 .err-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--accent); background-color: var(--accent-soft); color: var(--accent); font-size: 13px; }
 .pulse-panel { gap: 12px; padding: 18px 20px; border: 1px solid var(--border-strong); background-color: var(--bg-elevated); box-shadow: var(--shadow-xs); }
 .pulse-right-bar { display: inline-flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-.pulse-legend, .pulse-legend > span { display: inline-flex; align-items: center; gap: 12px; font-size: 11px; color: var(--ink-secondary); }
+.pulse-legend, .pulse-legend > span { display: inline-flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--ink-secondary); }
 .pulse-legend > span { gap: 5px; }
 .swatch { display: inline-block; width: 9px; height: 9px; }
 .swatch-ink { background-color: var(--tech-blue); }
 .swatch-brass { width: 14px; height: 2px; background-color: var(--brass-bright); }
 .pulse-chart-box, .stage-main { width: 100%; min-width: 0; }
-.sk-pulse { height: 260px; }
 
 .chronicle-control-bar { padding-bottom: 0; }
 .control-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-bottom: 6px; }
 .chronicle-search-input { width: 268px; height: 34px; }
 .chronicle-search-input.has-clear { padding-right: 52px; }
-.search-clear-btn { position: absolute; right: 5px; height: 24px; padding: 0 7px; border: 1px solid var(--border-strong); background-color: var(--bg-canvas); color: var(--ink-secondary); font-size: 11px; line-height: 1; cursor: pointer; transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap); }
+.search-clear-btn { position: absolute; right: 5px; height: 24px; padding: 0 7px; border: 1px solid var(--border-strong); background-color: var(--bg-canvas); color: var(--ink-secondary); font-size: 11.5px; line-height: 1; cursor: pointer; transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap); }
 .search-clear-btn:hover { background-color: var(--tech-blue); border-color: var(--tech-blue); color: var(--stage-ink); }
 .search-match-pill { padding: 3px 8px; border: 1px solid var(--tech-blue-border); background-color: var(--tech-blue-soft); color: var(--tech-blue); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
 .mech-toggle { height: 34px; padding: 0 11px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border-strong); background-color: var(--bg-elevated); color: var(--ink-primary); font-size: 12px; cursor: pointer; white-space: nowrap; transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap), border-color 140ms var(--ease-snap); }
 .mech-toggle:hover, .mech-toggle.is-active { background-color: var(--tech-blue); border-color: var(--tech-blue); color: var(--stage-ink); }
 
 .chronicle-stage { display: grid; grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); gap: 26px; align-items: start; }
-.curator-rail { position: sticky; top: 76px; gap: 22px; }
+.curator-rail { position: sticky; top: calc(var(--masthead-h, 84px) + 12px); gap: 22px; }
 .rail-section { gap: 10px; }
 
 .honor-lead-card { position: relative; overflow: hidden; padding: 18px 18px 15px; border: 1px solid var(--border-strong); cursor: pointer; display: flex; flex-direction: column; gap: 8px; transition: border-color 150ms var(--ease-snap); }
 .honor-lead-card:hover { border-color: var(--brass-bright); }
+.honor-lead-card:focus-visible { border-color: var(--brass-bright); outline: 2px solid var(--brass-bright); outline-offset: 2px; }
 .tilt-sheen {
   position: absolute;
   inset: 0;
@@ -1116,8 +1238,8 @@ onBeforeUnmount(() => {
 }
 .honor-head, .sub-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .honor-head, .honor-title, .honor-excerpt, .honor-cta { position: relative; }
-.honor-stamp { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; background-color: var(--brass-bright); color: var(--stage-dark); font-size: 11px; font-weight: 700; }
-.honor-date { font-size: 11px; color: var(--stage-muted); }
+.honor-stamp { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; background-color: var(--brass-bright); color: var(--stage-dark); font-size: 11.5px; font-weight: 700; }
+.honor-date { font-size: 11.5px; color: var(--stage-muted); }
 .honor-title { font-family: var(--font-display); font-size: 16.5px; font-weight: 500; line-height: 1.32; color: var(--stage-ink); }
 .honor-excerpt { font-size: 12.5px; line-height: 1.55; color: var(--stage-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .honor-cta { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--brass-bright); margin-top: 2px; }
@@ -1132,7 +1254,7 @@ onBeforeUnmount(() => {
 .leader-box, .gov-panel, .roster-panel { border: 1px solid var(--border-default); background-color: var(--bg-elevated); }
 .sub-bar { padding: 8px 12px; border-bottom: 1px solid var(--border-default); background-color: var(--bg-canvas); }
 .sub-title { font-size: 12.5px; font-weight: 600; color: var(--ink-primary); }
-.leader-row, .roster-row { width: 100%; display: flex; align-items: center; gap: 9px; min-width: 0; padding: 8px 12px; border-bottom: 1px solid var(--border-default); text-align: left; cursor: pointer; transition: background-color 140ms var(--ease-snap); }
+.leader-row, .roster-row { width: 100%; flex-shrink: 0; display: flex; align-items: center; gap: 9px; min-width: 0; padding: 8px 12px; border-bottom: 1px solid var(--border-default); text-align: left; cursor: pointer; transition: background-color 140ms var(--ease-snap); }
 .leader-row:last-child, .roster-row:last-child { border-bottom: none; }
 .leader-row:not(.is-static):hover, .roster-row:hover { background-color: var(--bg-surface); }
 .leader-row.is-static { cursor: default; }
@@ -1144,7 +1266,7 @@ onBeforeUnmount(() => {
 .teacher-strip { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 10px 12px; border-bottom: 1px solid var(--border-default); background-color: var(--bg-canvas); font-size: 13px; }
 .teacher-strip-ico { flex-shrink: 0; }
 .teacher-strip-name { color: var(--ink-primary); font-weight: 700; white-space: nowrap; flex-shrink: 0; }
-.teacher-strip-role { padding: 1px 6px; border: 1px solid var(--border-default); background-color: var(--bg-elevated); color: var(--ink-secondary); font-size: 11px; line-height: 1.4; white-space: nowrap; flex-shrink: 0; }
+.teacher-strip-role { padding: 1px 6px; border: 1px solid var(--border-default); background-color: var(--bg-elevated); color: var(--ink-secondary); font-size: 11.5px; line-height: 1.4; white-space: nowrap; flex-shrink: 0; }
 .teacher-strip-title { flex: 1 1 0; min-width: 0; font-size: 12px; }
 .teacher-more-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 8px 12px; border-bottom: 1px solid var(--border-default); background-color: var(--bg-elevated); color: var(--tech-blue); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; cursor: pointer; text-align: left; transition: background-color 140ms var(--ease-snap), color 140ms var(--ease-snap); }
 .teacher-more-label { flex: 1 1 auto; min-width: 0; }
@@ -1171,12 +1293,12 @@ onBeforeUnmount(() => {
 
 .roster-search { padding: 8px; border-bottom: 1px solid var(--border-default); background-color: var(--bg-canvas); }
 .roster-search-ico { left: 18px; }
-.roster-input { width: 100%; height: 32px; padding-left: 28px; font-size: 12.5px; }
+.roster-input { width: 100%; height: 32px; padding-left: 32px; font-size: 12.5px; }
 .roster-list { max-height: 340px; overflow-y: auto; }
 .stu-no { width: 36px; font-size: 11.5px; color: var(--ink-muted); flex-shrink: 0; white-space: nowrap; }
 .stu-main { flex: 1; gap: 1px; }
 .stu-name { font-size: 13px; font-weight: 600; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stu-mentor { font-size: 11px; color: var(--ink-muted); }
+.stu-mentor { font-size: 11.5px; color: var(--ink-muted); }
 .stu-pos-badge { flex-shrink: 0; }
 .stu-pts { font-size: 12px; font-weight: 600; color: var(--ink-secondary); flex-shrink: 0; white-space: nowrap; }
 .roster-empty { padding: 18px 12px; text-align: center; font-size: 12.5px; color: var(--ink-muted); }

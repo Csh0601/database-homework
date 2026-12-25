@@ -304,7 +304,7 @@ const plainSummaryText = (raw) => String(raw || '').replace(/[#*>`|_\[\]()-]/g, 
 .pending-summary-panel { background-color: var(--brass-soft); border: 1px solid var(--brass-border); padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .pending-heading { margin: 0; font-family: var(--font-sans); font-size: 15px; font-weight: 700; color: var(--ink-primary); }
 .pending-activity-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; }
-.pending-activity-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; background-color: var(--surface-card); border: 1px solid var(--border-default); flex-wrap: wrap; min-width: 0; }
+.pending-activity-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; background-color: var(--surface-card); border: 1px solid var(--border-default); flex-wrap: wrap; flex-shrink: 0; min-width: 0; }
 .pending-item-info { display: flex; flex-direction: column; gap: 5px; flex: 1 1 260px; min-width: 0; }
 .pending-item-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14.5px; color: var(--ink-primary); }
 .pending-cat-tag, .pending-write-btn { flex-shrink: 0; white-space: nowrap; }

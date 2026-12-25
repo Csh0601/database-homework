@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SAP PowerDesigner 16.7 原生三层数据模型生成器（CDM / LDM / PDM）
+SAP PowerDesigner 16.7 原生三层数据模型生成器（CDM / LDM / PDM · v12.0）
 ================================================================================
 项目：《深圳大学 · 人工智能（IEEE荣誉班）班级事务与活动管理平台》（2024 级 IEEE 荣誉特色班 · IEEE202401）
 产出文件：
   1. IEEE_Class_Affairs_Platform.cdm  (Conceptual Data Model, E/R + Merise)
-     - 22 个业务实体（含 CDC 审计哈希链实体）+ 2 个带自身属性的 Merise 多对多关联 (notice_read, fee_payment)
-     - 3 条 1:1 联系（显式指定 DominantRole=A）+ 39 条 1:N 联系 + 4 条 AssociationLink
+     - 24 个业务实体（含 CDC 审计哈希链实体、活动候补实体与导师约谈实体）+ 2 个带自身属性的 Merise 多对多关联 (notice_read, fee_payment)
+     - 3 条 1:1 联系（显式指定 DominantRole=A）+ 44 条 1:N 联系 + 4 条 AssociationLink
      - DataItem 禁用 UniqueCode，每个属性独立绑定专属 DataItem
   2. IEEE_Class_Affairs_Platform.ldm  (Logical Data Model, Entity/Relationship)
-     - 24 个逻辑实体（22 个主实体 + 2 个多对多转换出的复合主键关联实体）
-     - 完整主标识符、候选唯一标识符、外键迁移属性与 46 条逻辑联系（含 RelationshipJoin）
+     - 26 个逻辑实体（24 个主实体 + 2 个多对多转换出的复合主键关联实体）
+     - 完整主标识符、候选唯一标识符、外键迁移属性与 51 条逻辑联系（含 RelationshipJoin）
   3. IEEE_Class_Affairs_Platform.pdm  (Physical Data Model, MySQL 5.0 Target)
-     - 24 张 MySQL 3NF/BCNF 物理表（257 列，精确对应 database/01_schema_tables.sql）
-     - 46 条外键引用（唯一约束名 fk_*）、12 个高频复合索引（o:TableIndex）
-     - 5 个显式列名视图（o:View，共 120 个视图列，严禁 SELECT *）
-  4. 五大业务泳道 + 视图区 + 审计安全区网格化画布排布（Diagram Layout）：
+     - 26 张 MySQL 3NF/BCNF 物理表（290 列，含 4 个虚拟/存储生成列，精确对应 database/01_schema_tables.sql）
+     - 51 条外键引用（唯一约束名 fk_*）、27 个高频复合索引 + 5 个 ngram 全文索引（共 32 个 o:TableIndex）
+     - 5 个显式列名视图（o:View，共 122 个视图列，严禁 SELECT *）
+  4. 五大业务泳道 + 视图区 + 审计安全区网格化画布排布（5 列 × 7 行 Diagram Layout）：
      - 严格计算所有 EntitySymbol / AssociationSymbol / TableSymbol / ViewSymbol 的 a:Rect 矩形，
-       保证 100% 零重叠、留白充裕、正交折线路由整洁美观。
+       保证 100% 零重叠、最小边缘净间距 >= 11000、正交折线路由整洁美观。
 """
 
 from __future__ import annotations
@@ -186,6 +186,35 @@ TABLES_METADATA: List[Dict[str, Any]] = [
             ("is_active", "是否在任状态", "SI", None, None, "tinyint(1)", True, False, False, False, "1", "是否在任状态：1在任/0已卸任"),
         ],
     },
+    {
+        "code": "mentor_consultation",
+        "name": "导师约谈指导",
+        "comment": "本科生导师一对一约谈与指导纪要闭环表（第26张物理表）",
+        "zone": 1,
+        "grid": (0, 4),
+        "is_association": False,
+        "unique_keys": [("uk_consult_no", "导师约谈工单唯一约束", ["consultation_no"])],
+        "columns": [
+            ("consultation_id", "导师约谈主键ID", "I", None, None, "int", True, True, False, True, None, "导师约谈记录ID"),
+            ("consultation_no", "约谈工单编号", "VA30", 30, None, "varchar(30)", True, False, False, False, None, "约谈工单唯一编号"),
+            ("student_id", "预约学生ID", "I", None, None, "int", True, False, True, False, None, "预约学生ID"),
+            ("mentor_teacher_id", "指导导师ID", "I", None, None, "int", True, False, True, False, None, "指导教师/导师ID"),
+            ("topic_category", "约谈主题分类", "VA24", 24, None, "enum('ACADEMIC_PLAN','RESEARCH_LAB','COMPETITION','CAREER_GROWTH','CARE_CHECKIN')", True, False, False, False, "'RESEARCH_LAB'", "约谈主题分类"),
+            ("topic_title", "约谈议题标题", "VA120", 120, None, "varchar(120)", True, False, False, False, None, "约谈议题标题"),
+            ("student_agenda", "学生预约提纲", "TXT", None, None, "text", True, False, False, False, None, "学生预约提纲与待解问题"),
+            ("scheduled_start", "预约开始时间", "DT", None, None, "datetime", True, False, False, False, None, "预约开始时间"),
+            ("scheduled_end", "预约结束时间", "DT", None, None, "datetime", True, False, False, False, None, "预约结束时间"),
+            ("meeting_location", "约谈地点或会议室", "VA120", 120, None, "varchar(120)", True, False, False, False, None, "约谈地点或线上会议室"),
+            ("consultation_status", "约谈工单状态", "VA16", 16, None, "enum('REQUESTED','CONFIRMED','COMPLETED','CANCELLED','NO_SHOW')", True, False, False, False, "'REQUESTED'", "约谈状态：REQUESTED待确认/CONFIRMED已确认/COMPLETED已完成/CANCELLED已取消/NO_SHOW爽约"),
+            ("mentor_minutes", "导师指导纪要", "TXT", None, None, "text", False, False, False, False, None, "导师指导纪要"),
+            ("follow_up_action", "后续行动计划", "VA255", 255, None, "varchar(255)", False, False, False, False, None, "后续行动计划与里程碑"),
+            ("student_rating", "学生满意度评分", "SI", None, None, "tinyint unsigned", False, False, False, False, None, "学生满意度评分（1~5）"),
+            ("student_feedback", "学生复盘反馈", "VA255", 255, None, "varchar(255)", False, False, False, False, None, "学生复盘反馈"),
+            ("confirmed_at", "导师确认时间", "DT", None, None, "datetime", False, False, False, False, None, "导师确认时间"),
+            ("completed_at", "完成归档时间", "DT", None, None, "datetime", False, False, False, False, None, "约谈完成归档时间"),
+            ("created_at", "预约提交时间", "DT", None, None, "datetime", True, False, False, False, "CURRENT_TIMESTAMP", "预约提交时间"),
+        ],
+    },
 
     # ------------------------ Zone 2: 第二课堂活动与考勤域 ------------------------
     {
@@ -236,6 +265,7 @@ TABLES_METADATA: List[Dict[str, Any]] = [
             ("cover_tag", "卡片角标", "VA40", 40, None, "varchar(40)", False, False, False, False, None, "前端卡片角标"),
             ("description", "活动策划方案", "TXT", None, None, "text", True, False, False, False, None, "活动详细策划方案与议程安排"),
             ("created_at", "活动发布时间", "DT", None, None, "datetime", True, False, False, False, "CURRENT_TIMESTAMP", "活动发布时间"),
+            ("remaining_slots", "实时剩余名额", "I", None, None, "int", False, False, False, False, None, "实时剩余名额（GENERATED ALWAYS AS (max_participants - current_participants) VIRTUAL）"),
         ],
     },
     {
@@ -257,11 +287,30 @@ TABLES_METADATA: List[Dict[str, Any]] = [
         ],
     },
     {
+        "code": "activity_waitlist",
+        "name": "活动满员候补队列",
+        "comment": "班级活动满员候补排队与自动递补表（第25张物理表）",
+        "zone": 2,
+        "grid": (1, 3),
+        "is_association": False,
+        "unique_keys": [("uk_waitlist_act_stu", "活动学生唯一候补约束", ["activity_id", "student_id"])],
+        "columns": [
+            ("waitlist_id", "候补排队主键ID", "I", None, None, "int", True, True, False, True, None, "候补排队记录ID"),
+            ("activity_id", "关联活动ID", "I", None, None, "int", True, False, True, False, None, "关联活动ID"),
+            ("student_id", "候补学生ID", "I", None, None, "int", True, False, True, False, None, "候补学生ID"),
+            ("waitlist_status", "候补队列状态", "VA16", 16, None, "enum('WAITING','PROMOTED','CANCELLED','EXPIRED')", True, False, False, False, "'WAITING'", "候补状态：WAITING排队中/PROMOTED已递补转正/CANCELLED主动取消/EXPIRED活动结束失效"),
+            ("queue_note", "候补意愿说明", "VA200", 200, None, "varchar(200)", False, False, False, False, None, "候补意愿说明"),
+            ("joined_at", "进入候补时间", "DT", None, None, "datetime", True, False, False, False, "CURRENT_TIMESTAMP", "进入候补队列时间"),
+            ("promoted_at", "自动递补转正时间", "DT", None, None, "datetime", False, False, False, False, None, "自动递补转正时间"),
+            ("cancelled_at", "主动取消候补时间", "DT", None, None, "datetime", False, False, False, False, None, "主动取消候补时间"),
+        ],
+    },
+    {
         "code": "checkin_session",
         "name": "签到任务批次",
         "comment": "活动考勤签到场次与动态口令表",
         "zone": 2,
-        "grid": (1, 3),
+        "grid": (1, 4),
         "is_association": False,
         "unique_keys": [],
         "columns": [
@@ -282,7 +331,7 @@ TABLES_METADATA: List[Dict[str, Any]] = [
         "name": "活动签到明细",
         "comment": "活动签到与考勤结果明细表",
         "zone": 2,
-        "grid": (1, 4),
+        "grid": (1, 5),
         "is_association": False,
         "unique_keys": [("uk_sess_stu", "场次学生唯一考勤约束", ["session_id", "student_id"])],
         "columns": [
@@ -300,7 +349,7 @@ TABLES_METADATA: List[Dict[str, Any]] = [
         "name": "活动总结归档",
         "comment": "班级活动复盘总结归档表（与 activity 1:1 唯一归档关联）",
         "zone": 2,
-        "grid": (1, 5),
+        "grid": (1, 6),
         "is_association": False,
         "unique_keys": [("uk_summary_activity", "活动总结1对1唯一约束", ["activity_id"])],
         "columns": [
@@ -363,6 +412,7 @@ TABLES_METADATA: List[Dict[str, Any]] = [
             ("approval_comment", "教师审批意见", "VA255", 255, None, "varchar(255)", False, False, False, False, None, "指导教师审批意见"),
             ("approved_at", "预算审批时间", "DT", None, None, "datetime", False, False, False, False, None, "预算审批时间"),
             ("created_at", "申报创建时间", "DT", None, None, "datetime", True, False, False, False, "CURRENT_TIMESTAMP", "预算申报创建时间"),
+            ("remaining_amount", "预算实时余额", "DC10,2", 10, 2, "decimal(10,2)", False, False, False, False, None, "预算实时余额（GENERATED ALWAYS AS (planned_amount - used_amount) VIRTUAL）"),
         ],
     },
     {
@@ -451,6 +501,7 @@ TABLES_METADATA: List[Dict[str, Any]] = [
             ("counterparty", "交易对手方", "VA100", 100, None, "varchar(100)", True, False, False, False, None, "交易对手方"),
             ("summary", "流水审计摘要", "VA255", 255, None, "varchar(255)", True, False, False, False, None, "资金流水审计摘要"),
             ("trans_time", "流水记账时间", "DT", None, None, "datetime", True, False, False, False, "CURRENT_TIMESTAMP", "资金流水记账时间"),
+            ("trans_ym", "交易年月", "A7", 7, None, "char(7)", False, False, False, False, None, "交易年月（GENERATED ALWAYS AS (DATE_FORMAT(trans_time, '%Y-%m')) STORED）"),
         ],
     },
 
@@ -519,7 +570,11 @@ TABLES_METADATA: List[Dict[str, Any]] = [
             ("review_comment", "教师批注意见", "VA255", 255, None, "varchar(255)", False, False, False, False, None, "审批教师批注意见"),
             ("reviewed_at", "教师审批时间", "DT", None, None, "datetime", False, False, False, False, None, "教师审批时间"),
             ("report_back_time", "返校销假时间", "DT", None, None, "datetime", False, False, False, False, None, "学生返校销假打卡时间"),
+            ("return_confirm_by", "返校销假确认教师ID", "I", None, None, "int", False, False, True, False, None, "返校销假核验确认教师ID"),
+            ("return_channel", "销假核销方式", "VA20", 20, None, "enum('STUDENT_SELF','TEACHER_CONFIRM')", False, False, False, False, None, "销假核销方式：STUDENT_SELF学生自助/TEACHER_CONFIRM教师核验"),
+            ("return_note", "返校销假核验说明", "VA200", 200, None, "varchar(200)", False, False, False, False, None, "返校销假定位与核验说明"),
             ("created_at", "申请提交时间", "DT", None, None, "datetime", True, False, False, False, "CURRENT_TIMESTAMP", "请假申请提交时间"),
+            ("leave_hours", "请假时长（小时）", "DC6,1", 6, 1, "decimal(6,1)", False, False, False, False, None, "请假时长（小时，GENERATED ALWAYS AS VIRTUAL）"),
         ],
     },
     {
@@ -612,9 +667,9 @@ TABLES_METADATA: List[Dict[str, Any]] = [
     {
         "code": "sys_audit_change_log",
         "name": "CDC变更审计哈希链",
-        "comment": "防篡改JSON CDC变更数据捕获审计哈希链表（第24张物理表，基于SHA-256链式摘要保护核心审批变更）",
+        "comment": "防篡改JSON CDC变更数据捕获审计哈希链表（基于SHA-256链式摘要保护核心审批变更）",
         "zone": 7,
-        "grid": (0, 4),
+        "grid": (0, 5),
         "is_association": False,
         "unique_keys": [("uk_cdc_entry_hash", "审计链条目SHA256哈希唯一约束", ["entry_hash"])],
         "columns": [
@@ -635,7 +690,7 @@ TABLES_METADATA: List[Dict[str, Any]] = [
 
 
 # ============================================================================
-# 2. 联系定义（3 条 1:1 联系 + 39 条 1:N 联系 + 4 条 Merise AssociationLink = 46 条外键）
+# 2. 联系定义（3 条 1:1 联系 + 44 条 1:N 联系 + 4 条 Merise AssociationLink = 51 条外键）
 # ============================================================================
 # 格式:
 # {
@@ -698,7 +753,7 @@ RELATIONSHIPS_METADATA: List[Dict[str, Any]] = [
         "on_delete": "CASCADE",
     },
 
-    # --- 39 条 1:N 业务联系（Name 与 Code 100% 唯一不重名） ---
+    # --- 44 条 1:N 业务联系（Name 与 Code 100% 唯一不重名） ---
     {
         "code": "fk_student_class",
         "name": "招收在籍学子",
@@ -1048,6 +1103,7 @@ RELATIONSHIPS_METADATA: List[Dict[str, Any]] = [
         "dominant_role": None,
         "dependent": False,
         "on_delete": "RESTRICT",
+        "on_update": "RESTRICT",
     },
     {
         "code": "fk_notice_pub_committee",
@@ -1061,7 +1117,8 @@ RELATIONSHIPS_METADATA: List[Dict[str, Any]] = [
         "child_to_parent_card": "0,1",
         "dominant_role": None,
         "dependent": False,
-        "on_delete": "SET NULL",
+        "on_delete": "RESTRICT",
+        "on_update": "RESTRICT",
     },
     {
         "code": "fk_notice_pub_teacher",
@@ -1075,7 +1132,8 @@ RELATIONSHIPS_METADATA: List[Dict[str, Any]] = [
         "child_to_parent_card": "0,1",
         "dominant_role": None,
         "dependent": False,
-        "on_delete": "SET NULL",
+        "on_delete": "RESTRICT",
+        "on_update": "RESTRICT",
     },
     {
         "code": "fk_leave_student",
@@ -1118,6 +1176,21 @@ RELATIONSHIPS_METADATA: List[Dict[str, Any]] = [
         "dominant_role": None,
         "dependent": False,
         "on_delete": "SET NULL",
+    },
+    {
+        "code": "fk_leave_return_confirm",
+        "name": "核验学生返校销假",
+        "parent": "teacher",
+        "child": "leave_request",
+        "parent_col": "teacher_id",
+        "child_col": "return_confirm_by",
+        "kind": "1:N",
+        "parent_to_child_card": "0,n",
+        "child_to_parent_card": "0,1",
+        "dominant_role": None,
+        "dependent": False,
+        "on_delete": "RESTRICT",
+        "on_update": "RESTRICT",
     },
     {
         "code": "fk_poll_class",
@@ -1245,6 +1318,62 @@ RELATIONSHIPS_METADATA: List[Dict[str, Any]] = [
         "dependent": False,
         "on_delete": "RESTRICT",
     },
+    {
+        "code": "fk_waitlist_activity",
+        "name": "开启满员候补排队",
+        "parent": "activity",
+        "child": "activity_waitlist",
+        "parent_col": "activity_id",
+        "child_col": "activity_id",
+        "kind": "1:N",
+        "parent_to_child_card": "0,n",
+        "child_to_parent_card": "1,1",
+        "dominant_role": None,
+        "dependent": False,
+        "on_delete": "CASCADE",
+    },
+    {
+        "code": "fk_waitlist_student",
+        "name": "登记活动满员候补",
+        "parent": "student",
+        "child": "activity_waitlist",
+        "parent_col": "student_id",
+        "child_col": "student_id",
+        "kind": "1:N",
+        "parent_to_child_card": "0,n",
+        "child_to_parent_card": "1,1",
+        "dominant_role": None,
+        "dependent": False,
+        "on_delete": "RESTRICT",
+    },
+    {
+        "code": "fk_consult_student",
+        "name": "预约导师一对一约谈",
+        "parent": "student",
+        "child": "mentor_consultation",
+        "parent_col": "student_id",
+        "child_col": "student_id",
+        "kind": "1:N",
+        "parent_to_child_card": "0,n",
+        "child_to_parent_card": "1,1",
+        "dominant_role": None,
+        "dependent": False,
+        "on_delete": "RESTRICT",
+    },
+    {
+        "code": "fk_consult_mentor",
+        "name": "开展本科生约谈指导",
+        "parent": "teacher",
+        "child": "mentor_consultation",
+        "parent_col": "teacher_id",
+        "child_col": "mentor_teacher_id",
+        "kind": "1:N",
+        "parent_to_child_card": "0,n",
+        "child_to_parent_card": "1,1",
+        "dominant_role": None,
+        "dependent": False,
+        "on_delete": "RESTRICT",
+    },
 
     # --- 4 条由 CDM Merise M:N 关联转换出的依赖识别联系（ASSOC -> LDM/PDM 1:N Dependent） ---
     {
@@ -1311,7 +1440,7 @@ RELATIONSHIPS_METADATA: List[Dict[str, Any]] = [
 
 
 # ============================================================================
-# 3. PDM 12 个非主外键单列约束的高频业务复合索引（与 01_schema_tables.sql 对齐）
+# 3. PDM 27 个高频复合索引 + 5 个 ngram 全文索引（共 32 个索引，与 01_schema_tables.sql 100% 对齐）
 # ============================================================================
 COMPOSITE_INDEXES_METADATA: List[Dict[str, Any]] = [
     {
@@ -1320,6 +1449,20 @@ COMPOSITE_INDEXES_METADATA: List[Dict[str, Any]] = [
         "name": "学生导师状态班级与二课积分复合索引",
         "columns": [("mentor_teacher_id", True), ("account_status", True), ("class_id", True), ("activity_points", False)],
         "comment": "加速按学业导师+账户状态+班级过滤并按二课积分倒序查询学情",
+    },
+    {
+        "table": "activity_registration",
+        "code": "idx_act_reg_act_status_stu",
+        "name": "活动报名活动状态与学生覆盖索引",
+        "columns": [("activity_id", True), ("reg_status", True), ("student_id", True)],
+        "comment": "加速按活动ID与报名状态统计或检索有效报名学生名单零回表覆盖查询",
+    },
+    {
+        "table": "checkin_record",
+        "code": "idx_chkrec_sess_status_stu",
+        "name": "签到明细场次考勤状态与学生覆盖索引",
+        "columns": [("session_id", True), ("attendance_status", True), ("student_id", True)],
+        "comment": "加速按签到场次与考勤状态统计出席/迟到/请假/缺勤学生零回表覆盖聚合",
     },
     {
         "table": "fee_payment",
@@ -1336,11 +1479,46 @@ COMPOSITE_INDEXES_METADATA: List[Dict[str, Any]] = [
         "comment": "加速按审核状态+提交时间倒序检索待审/已批报销单并关联预算",
     },
     {
+        "table": "fund_transaction",
+        "code": "idx_fund_trans_acc_ym_type_amt",
+        "name": "班费流水账户年月方向与金额覆盖索引",
+        "columns": [("account_id", True), ("trans_ym", True), ("trans_type", True), ("amount", True)],
+        "comment": "基于存储生成列 trans_ym 实现月度收支趋势零回表覆盖聚合",
+    },
+    {
         "table": "award_vote",
         "code": "idx_award_vote_voter_cand",
         "name": "评优投票人及候选人覆盖索引",
         "columns": [("voter_student_id", True), ("candidate_id", True)],
         "comment": "加速按投票学生ID与候选人ID核验投票记录与防重查重",
+    },
+    {
+        "table": "activity_waitlist",
+        "code": "idx_waitlist_act_status_join",
+        "name": "活动候补状态与入队先后FIFO复合索引",
+        "columns": [("activity_id", True), ("waitlist_status", True), ("joined_at", True), ("waitlist_id", True)],
+        "comment": "加速满员活动退报时按先进先出顺序定位首位待递补学生",
+    },
+    {
+        "table": "activity_waitlist",
+        "code": "idx_waitlist_stu_status",
+        "name": "学生候补队列状态覆盖索引",
+        "columns": [("student_id", True), ("waitlist_status", True)],
+        "comment": "加速学生个人工作台查询当前排队与已转正候补记录",
+    },
+    {
+        "table": "mentor_consultation",
+        "code": "idx_consult_mentor_status_time",
+        "name": "导师约谈状态与预约时间复合索引",
+        "columns": [("mentor_teacher_id", True), ("consultation_status", True), ("scheduled_start", False)],
+        "comment": "加速导师工作台按约谈状态与预约时间倒序检索约谈工单",
+    },
+    {
+        "table": "mentor_consultation",
+        "code": "idx_consult_stu_time",
+        "name": "学生导师约谈时间线复合索引",
+        "columns": [("student_id", True), ("scheduled_start", False)],
+        "comment": "加速学生按预约时间倒序浏览个人导师约谈历史与纪要",
     },
     {
         "table": "activity",
@@ -1398,6 +1576,103 @@ COMPOSITE_INDEXES_METADATA: List[Dict[str, Any]] = [
         "columns": [("table_name", True), ("created_at", False)],
         "comment": "加速按源业务表名与捕获时间倒序分页检索防篡改CDC审计哈希链",
     },
+    {
+        "table": "activity_registration",
+        "code": "idx_act_reg_stu_status_act",
+        "name": "活动报名学生状态与活动覆盖索引",
+        "columns": [("student_id", True), ("reg_status", True), ("activity_id", True)],
+        "comment": "加速导师配对全景视图与学生工作台按学生统计有效报名活动",
+    },
+    {
+        "table": "checkin_record",
+        "code": "idx_chkrec_stu_status_sess",
+        "name": "签到明细学生考勤状态与场次覆盖索引",
+        "columns": [("student_id", True), ("attendance_status", True), ("session_id", True)],
+        "comment": "加速按学生统计出席/迟到/请假考勤次数零回表聚合",
+    },
+    {
+        "table": "fee_payment",
+        "code": "idx_feepay_stu_status_batch",
+        "name": "班费缴纳学生状态与批次覆盖索引",
+        "columns": [("student_id", True), ("pay_status", True), ("batch_id", True)],
+        "comment": "加速按学生ID检索待缴班费批次及欠费统计",
+    },
+    {
+        "table": "checkin_session",
+        "code": "idx_session_act_status_until",
+        "name": "签到场次活动状态与截止时间复合索引",
+        "columns": [("activity_id", True), ("session_status", True), ("valid_until", True)],
+        "comment": "加速活动已结算归档保护与签到场次自动巡检",
+    },
+    {
+        "table": "award_poll",
+        "code": "idx_award_poll_status_endtime",
+        "name": "评优项目状态与截止时间复合索引",
+        "columns": [("poll_status", True), ("end_time", True)],
+        "comment": "加速定时事件巡检已到期投票项目并自动归档",
+    },
+    {
+        "table": "award_poll",
+        "code": "idx_award_poll_class_status",
+        "name": "评优项目班级状态与主键倒序复合索引",
+        "columns": [("class_id", True), ("poll_status", True), ("poll_id", False)],
+        "comment": "加速按班级和投票状态倒序展示民主评优项目列表",
+    },
+    {
+        "table": "class_announcement",
+        "code": "idx_announce_class_feat_pub",
+        "name": "班级公告班级精选与发布时间倒序复合索引",
+        "columns": [("class_id", True), ("is_featured", False), ("published_at", False)],
+        "comment": "加速公告专栏按班级过滤并按精选头条及发布时间倒序展示",
+    },
+    {
+        "table": "leave_request",
+        "code": "idx_leave_status_created",
+        "name": "请假单审批状态提交时间与学生复合索引",
+        "columns": [("approval_status", True), ("created_at", False), ("student_id", True)],
+        "comment": "加速教师审批待办队列按状态与提交时间倒序分页检索",
+    },
+    # --- 5 个 MySQL 8.0 ngram 全文检索索引 (FULLTEXT) ---
+    {
+        "table": "activity",
+        "code": "ft_activity_search",
+        "name": "活动标题地点与策划方案ngram全文索引",
+        "columns": [("title", True), ("subtitle", True), ("location", True), ("description", True)],
+        "index_type": "FULLTEXT",
+        "comment": "MySQL 8.0 ngram 全文检索索引：加速活动大厅中文关键词全文检索",
+    },
+    {
+        "table": "expense_claim",
+        "code": "ft_claim_search",
+        "name": "报销标题商户与用途说明ngram全文索引",
+        "columns": [("claim_title", True), ("vendor_name", True), ("claim_reason", True)],
+        "index_type": "FULLTEXT",
+        "comment": "MySQL 8.0 ngram 全文检索索引：加速阳光班费报销单中文关键词检索",
+    },
+    {
+        "table": "notice",
+        "code": "ft_notice_search",
+        "name": "通知标题正文与标签ngram全文索引",
+        "columns": [("title", True), ("content", True), ("category_tag", True)],
+        "index_type": "FULLTEXT",
+        "comment": "MySQL 8.0 ngram 全文检索索引：加速班级通知中心全文搜索",
+    },
+    {
+        "table": "leave_request",
+        "code": "ft_leave_search",
+        "name": "请假去向与事由ngram全文索引",
+        "columns": [("destination", True), ("reason", True)],
+        "index_type": "FULLTEXT",
+        "comment": "MySQL 8.0 ngram 全文检索索引：加速请假记录去向与事由全文检索",
+    },
+    {
+        "table": "class_announcement",
+        "code": "ft_announce_search",
+        "name": "班级公告标题摘要与正文ngram全文索引",
+        "columns": [("title", True), ("summary_excerpt", True), ("content", True)],
+        "index_type": "FULLTEXT",
+        "comment": "MySQL 8.0 ngram 全文检索索引：加速班级章程喜报与公示全文搜索",
+    },
 ]
 
 
@@ -1408,9 +1683,9 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
     {
         "code": "v_activity_overview",
         "name": "班级活动全景与考勤报名概览视图",
-        "comment": "聚合活动全景、分类配色、发布班委、关联专项预算、剩余名额与满员率",
+        "comment": "聚合活动全景、分类配色、发布班委、关联专项预算及核定额度、剩余名额、实时候补人数与满员率",
         "grid": (3, 4),
-        "tables": ["activity", "class_info", "activity_category", "committee_member", "student", "fund_budget", "activity_summary"],
+        "tables": ["activity", "class_info", "activity_category", "committee_member", "student", "fund_budget", "activity_summary", "activity_waitlist"],
         "columns": [
             ("activity_id", "活动主键ID", "int"),
             ("class_id", "所属班级ID", "int"),
@@ -1430,6 +1705,7 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
             ("publisher_position", "发布班委职务", "varchar(50)"),
             ("budget_id", "关联专项预算ID", "int"),
             ("budget_title", "关联专项预算标题", "varchar(120)"),
+            ("budget_planned_amount", "关联专项预算额度", "decimal(10,2)"),
             ("location", "举办地点", "varchar(150)"),
             ("start_time", "开始时间", "datetime"),
             ("end_time", "结束时间", "datetime"),
@@ -1437,6 +1713,7 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
             ("max_participants", "名额上限", "int"),
             ("current_participants", "已报名人数", "int"),
             ("remaining_slots", "剩余可报席位", "int"),
+            ("waitlist_count", "当前候补排队人数", "bigint"),
             ("fill_rate_pct", "名额满员率百分比", "decimal(6,2)"),
             ("reward_points", "奖励二课积分", "int"),
             ("is_mandatory", "是否全员必修", "tinyint(1)"),
@@ -1465,18 +1742,20 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
             "    cm.position_name AS publisher_position,\n"
             "    a.budget_id,\n"
             "    fb.budget_title,\n"
+            "    fb.planned_amount AS budget_planned_amount,\n"
             "    a.location,\n"
             "    a.start_time,\n"
             "    a.end_time,\n"
             "    a.reg_deadline,\n"
             "    a.max_participants,\n"
             "    a.current_participants,\n"
-            "    GREATEST(a.max_participants - a.current_participants, 0) AS remaining_slots,\n"
+            "    GREATEST(a.remaining_slots, 0) AS remaining_slots,\n"
+            "    COALESCE(wl_stat.waitlist_count, 0) AS waitlist_count,\n"
             "    ROUND(a.current_participants * 100.0 / a.max_participants, 2) AS fill_rate_pct,\n"
             "    a.reward_points,\n"
             "    a.is_mandatory,\n"
             "    a.activity_status,\n"
-            "    CASE WHEN asum.summary_id IS NOT NULL THEN 1 ELSE 0 END AS has_summary,\n"
+            "    IF(asum.summary_id IS NOT NULL, 1, 0) AS has_summary,\n"
             "    asum.satisfaction_score,\n"
             "    a.created_at\n"
             "FROM activity a\n"
@@ -1485,7 +1764,15 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
             "JOIN committee_member cm ON cm.committee_id = a.publisher_id\n"
             "JOIN student stu ON stu.student_id = cm.student_id\n"
             "LEFT JOIN fund_budget fb ON fb.budget_id = a.budget_id\n"
-            "LEFT JOIN activity_summary asum ON asum.activity_id = a.activity_id"
+            "LEFT JOIN activity_summary asum ON asum.activity_id = a.activity_id\n"
+            "LEFT JOIN (\n"
+            "    SELECT\n"
+            "        aw.activity_id,\n"
+            "        COUNT(*) AS waitlist_count\n"
+            "    FROM activity_waitlist aw\n"
+            "    WHERE aw.waitlist_status = 'WAITING'\n"
+            "    GROUP BY aw.activity_id\n"
+            ") wl_stat ON wl_stat.activity_id = a.activity_id"
         ),
     },
     {
@@ -1547,8 +1834,8 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
             "    fb.approver_id AS approver_teacher_id,\n"
             "    t.real_name AS approver_teacher_name,\n"
             "    t.title_name AS approver_title,\n"
-            "    (SELECT COUNT(*) FROM expense_claim ec WHERE ec.budget_id = fb.budget_id AND ec.audit_status = 'APPROVED') AS approved_claim_count,\n"
-            "    (SELECT COUNT(*) FROM expense_claim ec WHERE ec.budget_id = fb.budget_id AND ec.audit_status = 'PENDING') AS pending_claim_count,\n"
+            "    COALESCE(ec_stat.approved_claim_count, 0) AS approved_claim_count,\n"
+            "    COALESCE(ec_stat.pending_claim_count, 0) AS pending_claim_count,\n"
             "    cfa.current_balance AS account_current_balance,\n"
             "    cfa.total_income AS account_total_income,\n"
             "    cfa.total_expense AS account_total_expense,\n"
@@ -1558,7 +1845,15 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
             "JOIN class_fund_account cfa ON cfa.account_id = fb.account_id\n"
             "JOIN committee_member cm ON cm.committee_id = fb.applicant_id\n"
             "JOIN student stu ON stu.student_id = cm.student_id\n"
-            "LEFT JOIN teacher t ON t.teacher_id = fb.approver_id"
+            "LEFT JOIN teacher t ON t.teacher_id = fb.approver_id\n"
+            "LEFT JOIN (\n"
+            "    SELECT\n"
+            "        ec.budget_id,\n"
+            "        COUNT(CASE WHEN ec.audit_status = 'APPROVED' THEN 1 END) AS approved_claim_count,\n"
+            "        COUNT(CASE WHEN ec.audit_status = 'PENDING'  THEN 1 END) AS pending_claim_count\n"
+            "    FROM expense_claim ec\n"
+            "    GROUP BY ec.budget_id\n"
+            ") ec_stat ON ec_stat.budget_id = fb.budget_id"
         ),
     },
     {
@@ -1765,11 +2060,11 @@ VIEWS_METADATA: List[Dict[str, Any]] = [
 
 
 # ============================================================================
-# 5. 画布网格坐标计算引擎（5 列业务泳道 × 6 行，保证 100% 零重叠）
+# 5. 画布网格坐标计算引擎（5 列业务泳道 × 7 行，保证 100% 零重叠与 >= 11000 净间距）
 # ============================================================================
 # PowerDesigner 逻辑坐标单位：1 像素 ≈ 26 单位
 # 列中心间距 DX = 40000，行中心间距 DY = 40000
-# 矩形宽度最大 24000（水平净间距 >= 16000），高度按字段行数精确计算且最大不超过 29000（垂直净间距 >= 11000）
+# 矩形宽度最大 23600（水平净间距 >= 16400），高度按字段行数精确计算且最大不超过 29000（垂直净间距 >= 11000）
 GRID_COL_X = {
     0: -80000,
     1: -40000,
@@ -1779,12 +2074,13 @@ GRID_COL_X = {
 }
 
 GRID_ROW_Y = {
-    0: 100000,
-    1: 60000,
-    2: 20000,
-    3: -20000,
-    4: -60000,
-    5: -100000,
+    0: 120000,
+    1: 80000,
+    2: 40000,
+    3: 0,
+    4: -40000,
+    5: -80000,
+    6: -120000,
 }
 
 
@@ -1987,7 +2283,7 @@ def generate_cdm() -> Dict[str, Any]:
     node_symbols_xml: List[str] = []
     link_symbols_xml: List[str] = []
 
-    # 1. 构建 21 个业务实体 与 2 个带属性的 Merise 多对多关联
+    # 1. 构建 24 个业务实体 与 2 个带属性的 Merise 多对多关联
     for tbl in TABLES_METADATA:
         tcode = tbl["code"]
         tname = tbl["name"]
@@ -2172,7 +2468,7 @@ def generate_cdm() -> Dict[str, Any]:
                 "</o:AssociationSymbol>",
             ]))
 
-    # 2. 构建 41 条二元联系 (3 × 1:1 + 38 × 1:N) 与 4 条 Merise AssociationLink
+    # 2. 构建 47 条二元联系 (3 × 1:1 + 44 × 1:N) 与 4 条 Merise AssociationLink
     for idx, rel in enumerate(RELATIONSHIPS_METADATA):
         rcode = rel["code"]
         rname = rel["name"]
@@ -2291,7 +2587,7 @@ def generate_cdm() -> Dict[str, Any]:
         f"<a:Creator>{CREATOR}</a:Creator>",
         f"<a:ModificationDate>{TIMESTAMP}</a:ModificationDate>",
         f"<a:Modifier>{CREATOR}</a:Modifier>",
-        "<a:Comment>深圳大学·人工智能（IEEE荣誉班）班级事务与活动管理平台概念数据模型：包含22个业务实体（含CDC变更审计哈希链）、2个带属性Merise多对多关联、3条1:1联系与39条1:N联系。</a:Comment>",
+        "<a:Comment>深圳大学·人工智能（IEEE荣誉班）班级事务与活动管理平台概念数据模型（v12.0）：包含24个业务实体（含CDC变更审计哈希链、活动候补与导师约谈）、2个带属性Merise多对多关联、3条1:1联系与44条1:N联系。</a:Comment>",
         f"<a:PackageOptionsText></a:PackageOptionsText>",
         f"<a:ModelOptionsText>{escape(CDM_MODEL_OPTIONS)}</a:ModelOptionsText>",
         "<c:ConceptualDiagrams>",
@@ -2347,7 +2643,7 @@ def generate_cdm() -> Dict[str, Any]:
 
 
 # ============================================================================
-# 7. LDM 生成器（Logical Data Model — 23 个逻辑实体 + 45 条外键关系）
+# 7. LDM 生成器（Logical Data Model — 26 个逻辑实体 + 51 条外键关系）
 # ============================================================================
 LDM_MODEL_OPTIONS = """[ModelOptions]
 
@@ -2392,7 +2688,7 @@ def generate_ldm() -> Dict[str, Any]:
     node_symbols_xml: List[str] = []
     link_symbols_xml: List[str] = []
 
-    # 1. 构建全部 23 个逻辑实体（含迁移外键属性与复合主键实体）
+    # 1. 构建全部 26 个逻辑实体（含迁移外键属性与复合主键实体）
     for tbl in TABLES_METADATA:
         tcode = tbl["code"]
         tname = tbl["name"]
@@ -2492,7 +2788,7 @@ def generate_ldm() -> Dict[str, Any]:
             "</o:EntitySymbol>",
         ]))
 
-    # 2. 构建全部 45 条逻辑联系（含 RelationshipJoin 精确外键属性映射）
+    # 2. 构建全部 51 条逻辑联系（含 RelationshipJoin 精确外键属性映射）
     for idx, rel in enumerate(RELATIONSHIPS_METADATA):
         rcode = rel["code"]
         rname = rel["name"]
@@ -2585,7 +2881,7 @@ def generate_ldm() -> Dict[str, Any]:
         f"<a:Creator>{CREATOR}</a:Creator>",
         f"<a:ModificationDate>{TIMESTAMP}</a:ModificationDate>",
         f"<a:Modifier>{CREATOR}</a:Modifier>",
-        "<a:Comment>由概念模型（CDM）转换生成的3NF/BCNF逻辑数据模型：包含24个逻辑实体（含fee_payment、notice_read两个复合主键关联实体及sys_audit_change_log审计链实体）与46条逻辑联系。</a:Comment>",
+        "<a:Comment>由概念模型（CDM）转换生成的3NF/BCNF逻辑数据模型（v12.0）：包含26个逻辑实体（含fee_payment、notice_read两个复合主键关联实体及sys_audit_change_log、activity_waitlist、mentor_consultation）与51条逻辑联系。</a:Comment>",
         "<a:PackageOptionsText></a:PackageOptionsText>",
         f"<a:ModelOptionsText>{escape(LDM_MODEL_OPTIONS)}</a:ModelOptionsText>",
         "<c:LogicalDiagrams>",
@@ -2629,7 +2925,7 @@ def generate_ldm() -> Dict[str, Any]:
 
 
 # ============================================================================
-# 8. PDM 生成器（Physical Data Model — MySQL 5.0 Target, 24 表 + 12 复合索引 + 5 视图）
+# 8. PDM 生成器（Physical Data Model — MySQL 5.0 Target, 26 表 + 32 索引 + 5 视图）
 # ============================================================================
 PDM_MODEL_OPTIONS = """[ModelOptions]
 
@@ -2676,7 +2972,7 @@ def generate_pdm() -> Dict[str, Any]:
     symbol_ids: Dict[str, str] = {}
     node_rects: Dict[str, Tuple[int, int, int, int]] = {}
 
-    # 预先按表整理 12 个复合索引
+    # 预先按表整理 27 个复合索引 + 5 个 FULLTEXT 索引（共 32 个索引）
     indexes_by_table: Dict[str, List[Dict[str, Any]]] = {}
     for idx_spec in COMPOSITE_INDEXES_METADATA:
         indexes_by_table.setdefault(idx_spec["table"], []).append(idx_spec)
@@ -2689,7 +2985,7 @@ def generate_pdm() -> Dict[str, Any]:
 
     total_indexes_created = 0
 
-    # 1. 构建 23 张物理表 o:Table（含 o:Column, o:Key, o:TableIndex）
+    # 1. 构建 26 张物理表 o:Table（含 o:Column, o:Key, o:TableIndex）
     for tbl in TABLES_METADATA:
         tcode = tbl["code"]
         tname = tbl["name"]
@@ -2786,6 +3082,10 @@ def generate_pdm() -> Dict[str, Any]:
                     idx_spec["comment"],
                 )
             )
+            if idx_spec.get("index_type"):
+                ilines.append(f"<a:Type>{escape(idx_spec['index_type'])}</a:Type>")
+                if idx_spec["index_type"] == "FULLTEXT":
+                    ilines.append("<a:PhysicalOptions>WITH PARSER ngram</a:PhysicalOptions>")
             ilines.extend([
                 "<c:IndexColumns>",
                 "\n".join(idx_col_blocks),
@@ -2905,7 +3205,7 @@ def generate_pdm() -> Dict[str, Any]:
             "</o:ViewSymbol>",
         ]))
 
-    # 3. 构建 45 条外键引用 o:Reference 及画布符号 o:ReferenceSymbol
+    # 3. 构建 51 条外键引用 o:Reference 及画布符号 o:ReferenceSymbol
     for idx, rel in enumerate(RELATIONSHIPS_METADATA):
         rcode = rel["code"]
         rname = rel["name"]
@@ -2914,6 +3214,7 @@ def generate_pdm() -> Dict[str, Any]:
         pcol = rel["parent_col"]
         ccol = rel["child_col"]
         del_rule = DELETE_CONSTRAINT_MAP.get(rel["on_delete"], 1)
+        upd_rule = DELETE_CONSTRAINT_MAP.get(rel.get("on_update", "CASCADE"), 2)
 
         ref_id = ids.next_id()
         rjoin_id = ids.next_id()
@@ -2924,7 +3225,7 @@ def generate_pdm() -> Dict[str, Any]:
         ref_lines.extend([
             f"<a:Cardinality>{rel['parent_to_child_card']}</a:Cardinality>",
             f"<a:ForeignKeyConstraintName>{escape(rcode)}</a:ForeignKeyConstraintName>",
-            "<a:UpdateConstraint>2</a:UpdateConstraint>",
+            f"<a:UpdateConstraint>{upd_rule}</a:UpdateConstraint>",
             f"<a:DeleteConstraint>{del_rule}</a:DeleteConstraint>",
             "<c:ParentTable>",
             f'<o:Table Ref="{table_ids[pcode]}"/>',
@@ -3000,7 +3301,7 @@ def generate_pdm() -> Dict[str, Any]:
         f"<a:Creator>{CREATOR}</a:Creator>",
         f"<a:ModificationDate>{TIMESTAMP}</a:ModificationDate>",
         f"<a:Modifier>{CREATOR}</a:Modifier>",
-        "<a:Comment>目标DBMS：MySQL 5.0 / 8.0 InnoDB。包含24张3NF/BCNF物理表（含第24张防篡改CDC审计哈希链表，共257列）、46条外键约束、12个非主外键业务复合索引与5个显式列名视图（共120列）。</a:Comment>",
+        "<a:Comment>目标DBMS：MySQL 5.0 / 8.0 InnoDB（v12.0）。包含26张3NF/BCNF物理表（共290列，含4个生成列）、51条外键约束、27个高频复合索引+5个ngram全文索引（共32个索引）与5个显式列名视图（共122列）。</a:Comment>",
         "<a:PackageOptionsText></a:PackageOptionsText>",
         f"<a:ModelOptionsText>{escape(PDM_MODEL_OPTIONS)}</a:ModelOptionsText>",
         "<c:DBMS>",

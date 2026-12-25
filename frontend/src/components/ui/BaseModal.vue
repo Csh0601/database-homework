@@ -1,6 +1,8 @@
 <script setup>
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { X } from 'lucide-vue-next'
+import { computed, nextTick, ref, toRef, watch } from 'vue'
+import { AlertTriangle, X } from 'lucide-vue-next'
+import { useFocusTrap } from '../../composables/useFocusTrap'
+import { useUnsavedGuard } from '../../composables/useUnsavedGuard'
 
 let modalSeq = 0
 
@@ -11,84 +13,32 @@ const props = defineProps({
   maxWidth: { type: String, default: '540px' },
   closeOnOverlay: { type: Boolean, default: true },
   ariaLabel: { type: String, default: '对话框' },
+  dirty: { type: Boolean, default: false },
+  discardMessage: {
+    type: String,
+    default: '当前表单存在未保存内容，关闭后修改将丢失，确认放弃吗？',
+  },
 })
 
 const emit = defineEmits(['update:modelValue', 'close'])
 
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-
 const titleId = `ed-modal-title-${++modalSeq}`
 const dialogRef = ref(null)
-let previouslyFocusedEl = null
+const keepEditingBtnRef = ref(null)
 
-function isElementVisible(el) {
-  if (!(el instanceof HTMLElement)) return false
-  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false
-  if (el.matches(':disabled')) return false
-  if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false
-  const style = window.getComputedStyle(el)
-  if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
-    return false
-  }
-  return el.getClientRects().length > 0
-}
+const effectiveDirty = computed(() => Boolean(props.modelValue && props.dirty))
+const { showDiscardConfirm, requestClose, confirmDiscard, cancelDiscard } =
+  useUnsavedGuard(effectiveDirty)
 
-function getFocusableElements(container) {
-  if (!container) return []
-  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isElementVisible)
-}
-
-function trapTabKey(event, container) {
-  if (!container || typeof document === 'undefined') return
-  const focusables = getFocusableElements(container)
-  if (focusables.length === 0) {
-    event.preventDefault()
-    container.focus({ preventScroll: true })
-    return
-  }
-
-  const first = focusables[0]
-  const last = focusables[focusables.length - 1]
-  const active = document.activeElement
-  const isInside = active instanceof Node && container.contains(active)
-
-  if (event.shiftKey) {
-    const isBeforeFirst =
-      isInside &&
-      active !== container &&
-      !focusables.includes(active) &&
-      Boolean(first.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING)
-    if (!isInside || active === container || active === first || isBeforeFirst) {
-      event.preventDefault()
-      last.focus({ preventScroll: true })
-    }
-    return
-  }
-
-  const isAfterLast =
-    isInside &&
-    active !== container &&
-    !focusables.includes(active) &&
-    Boolean(last.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING)
-  if (!isInside || active === container || active === last || isAfterLast) {
-    event.preventDefault()
-    first.focus({ preventScroll: true })
-  }
-}
-
-function restoreFocus() {
-  const target = previouslyFocusedEl
-  previouslyFocusedEl = null
-  if (target instanceof HTMLElement && typeof document !== 'undefined' && document.contains(target)) {
-    target.focus({ preventScroll: true })
-  }
+function performClose() {
+  if (!props.modelValue) return
+  emit('update:modelValue', false)
+  emit('close')
 }
 
 function handleClose() {
   if (!props.modelValue) return
-  emit('update:modelValue', false)
-  emit('close')
+  requestClose(performClose)
 }
 
 function handleOverlayClick() {
@@ -97,70 +47,36 @@ function handleOverlayClick() {
   }
 }
 
-function handleKeydown(event) {
-  if (!props.modelValue) return
-  const container = dialogRef.value
-  const modals =
-    typeof document !== 'undefined' ? Array.from(document.querySelectorAll('[aria-modal="true"]')) : []
-  const topModal = modals.length ? modals[modals.length - 1] : null
-  const active = typeof document !== 'undefined' ? document.activeElement : null
-  const activeModal = active instanceof Element ? active.closest('[aria-modal="true"]') : null
-  if (
-    container &&
-    ((activeModal && activeModal !== container) || (!activeModal && topModal && topModal !== container))
-  ) {
+function handleEscape() {
+  if (showDiscardConfirm.value) {
+    handleCancelDiscard()
     return
   }
-
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    event.stopImmediatePropagation()
-    handleClose()
-    return
-  }
-
-  if (event.key === 'Tab') {
-    trapTabKey(event, container)
-  }
+  handleClose()
 }
 
-function attachKeyListener() {
-  if (typeof window !== 'undefined') {
-    window.addEventListener('keydown', handleKeydown, true)
-  }
+function handleConfirmDiscard() {
+  confirmDiscard(performClose)
 }
 
-function detachKeyListener() {
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleKeydown, true)
-  }
+function handleCancelDiscard() {
+  cancelDiscard()
+  nextTick(() => {
+    dialogRef.value?.focus({ preventScroll: true })
+  })
 }
 
-watch(
-  () => props.modelValue,
-  async (open) => {
-    if (open) {
-      previouslyFocusedEl = typeof document !== 'undefined' ? document.activeElement : null
-      attachKeyListener()
-      await nextTick()
-      if (!props.modelValue) return
-      const container = dialogRef.value
-      const active = typeof document !== 'undefined' ? document.activeElement : null
-      if (container && !(active instanceof Node && container.contains(active))) {
-        container.focus({ preventScroll: true })
-      }
-    } else {
-      detachKeyListener()
-      restoreFocus()
-    }
-  },
-  { immediate: true },
-)
+watch(showDiscardConfirm, async (visible) => {
+  if (visible) {
+    await nextTick()
+    keepEditingBtnRef.value?.focus({ preventScroll: true })
+  }
+})
 
-onBeforeUnmount(() => {
-  detachKeyListener()
-  restoreFocus()
+useFocusTrap({
+  activeRef: toRef(props, 'modelValue'),
+  containerRef: dialogRef,
+  onEscape: handleEscape,
 })
 </script>
 
@@ -201,6 +117,42 @@ onBeforeUnmount(() => {
             </button>
           </header>
 
+          <Transition name="ed-guard">
+            <div
+              v-if="showDiscardConfirm"
+              class="ed-modal-guard"
+              role="alert"
+              aria-live="assertive"
+            >
+              <div class="ed-modal-guard-copy">
+                <AlertTriangle
+                  :size="16"
+                  :stroke-width="2"
+                  class="ed-modal-guard-icon"
+                  aria-hidden="true"
+                />
+                <span class="ed-modal-guard-text">{{ discardMessage }}</span>
+              </div>
+              <div class="ed-modal-guard-actions">
+                <button
+                  ref="keepEditingBtnRef"
+                  type="button"
+                  class="ed-modal-guard-btn ed-modal-guard-btn--stay"
+                  @click="handleCancelDiscard"
+                >
+                  继续编辑
+                </button>
+                <button
+                  type="button"
+                  class="ed-modal-guard-btn ed-modal-guard-btn--discard"
+                  @click="handleConfirmDiscard"
+                >
+                  放弃未保存修改
+                </button>
+              </div>
+            </div>
+          </Transition>
+
           <div class="ed-modal-body">
             <slot />
           </div>
@@ -224,7 +176,13 @@ onBeforeUnmount(() => {
   justify-content: center;
   padding: 24px 16px;
   background-color: var(--backdrop-scrim);
-  backdrop-filter: blur(6px);
+  background-image: radial-gradient(
+    circle at 50% 18%,
+    rgba(24, 47, 83, 0.2) 0%,
+    rgba(14, 24, 42, 0.44) 100%
+  );
+  backdrop-filter: blur(var(--backdrop-blur, 6px)) saturate(1.06);
+  -webkit-backdrop-filter: blur(var(--backdrop-blur, 6px)) saturate(1.06);
   overscroll-behavior: contain;
   overflow-y: auto;
 }
@@ -243,10 +201,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-default);
   border-top: 0;
   border-radius: var(--radius-none);
-  box-shadow:
-    inset 0 3px 0 rgba(255, 255, 255, 0.85),
-    0 20px 44px -10px rgba(18, 33, 56, 0.2),
-    0 6px 14px -4px rgba(18, 33, 56, 0.08);
+  box-shadow: var(--shadow-modal);
   overscroll-behavior: contain;
   font-family: var(--font-sans);
 }
@@ -258,7 +213,13 @@ onBeforeUnmount(() => {
   left: 0;
   right: 0;
   height: 2px;
-  background: linear-gradient(90deg, var(--accent) 0%, var(--accent) 58%, var(--brass) 84%, var(--brass-bright) 100%);
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent) 52%,
+    var(--brass) 78%,
+    var(--brass-bright) 100%
+  );
   pointer-events: none;
   z-index: 2;
 }
@@ -279,7 +240,7 @@ onBeforeUnmount(() => {
   gap: 16px;
   padding: 18px 24px 16px;
   border-bottom: 1px solid var(--border-default);
-  background: linear-gradient(180deg, #F5F7FA 0%, var(--bg-subtle) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--bg-subtle) 100%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.92),
     inset 0 -1px 0 rgba(20, 28, 38, 0.03);
@@ -333,15 +294,15 @@ onBeforeUnmount(() => {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), var(--shadow-xs);
   cursor: pointer;
   transition:
-    background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 180ms var(--ease-editorial),
+    border-color 180ms var(--ease-editorial),
+    color 180ms var(--ease-editorial),
+    box-shadow 180ms var(--ease-editorial),
+    transform 120ms var(--ease-editorial);
 }
 
 .ed-modal-close :deep(svg) {
-  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 220ms var(--ease-editorial);
 }
 
 .ed-modal-close:hover {
@@ -362,6 +323,116 @@ onBeforeUnmount(() => {
 .ed-modal-close:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.ed-modal-guard {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 24px;
+  background-color: var(--accent-soft);
+  border-bottom: 1px solid var(--accent-border);
+  color: var(--ink-primary);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.ed-modal-guard-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.ed-modal-guard-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.ed-modal-guard-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.48;
+  color: var(--ink-primary);
+  word-break: break-word;
+}
+
+.ed-modal-guard-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ed-modal-guard-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 12px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  border-radius: var(--radius-none);
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease-editorial),
+    border-color 160ms var(--ease-editorial),
+    color 160ms var(--ease-editorial),
+    box-shadow 160ms var(--ease-editorial);
+}
+
+.ed-modal-guard-btn--stay {
+  background-color: var(--surface-card);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+}
+
+.ed-modal-guard-btn--stay:hover {
+  background-color: #FFFFFF;
+  border-color: var(--ink-primary);
+}
+
+.ed-modal-guard-btn--discard {
+  background-color: var(--accent);
+  color: var(--ink-on-brand);
+  border: 1px solid var(--accent-hover);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-xs);
+}
+
+.ed-modal-guard-btn--discard:hover {
+  background-color: var(--accent-hover);
+  border-color: var(--accent-active);
+}
+
+.ed-modal-guard-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ed-guard-enter-active {
+  transition:
+    opacity 200ms var(--ease-editorial),
+    transform 220ms var(--ease-editorial);
+}
+
+.ed-guard-leave-active {
+  transition:
+    opacity 150ms var(--ease-in-fast),
+    transform 150ms var(--ease-in-fast);
+}
+
+.ed-guard-enter-from,
+.ed-guard-leave-to {
+  opacity: 0;
+  transform: translate3d(0, -8px, 0);
 }
 
 .ed-modal-body {
@@ -397,25 +468,23 @@ onBeforeUnmount(() => {
 }
 
 .ed-modal-enter-active {
-  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 240ms var(--ease-out-expo);
 }
 
 .ed-modal-leave-active {
-  transition: opacity 160ms var(--ease-in-fast);
+  transition: opacity 170ms var(--ease-in-fast);
 }
 
 .ed-modal-enter-active .ed-modal-panel {
-  will-change: opacity, transform;
   transition:
-    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    opacity 240ms var(--ease-out-expo),
+    transform 300ms var(--ease-out-expo);
 }
 
 .ed-modal-leave-active .ed-modal-panel {
-  will-change: opacity, transform;
   transition:
     opacity 160ms var(--ease-in-fast),
-    transform 160ms var(--ease-in-fast);
+    transform 170ms var(--ease-in-fast);
 }
 
 .ed-modal-enter-from,
@@ -425,17 +494,21 @@ onBeforeUnmount(() => {
 
 .ed-modal-enter-from .ed-modal-panel {
   opacity: 0;
-  transform: translate3d(0, 14px, 0) scale(0.98);
+  transform: translate3d(0, 12px, 0) scale(0.985);
 }
 
 .ed-modal-leave-to .ed-modal-panel {
   opacity: 0;
-  transform: translate3d(0, 8px, 0) scale(0.988);
+  transform: translate3d(0, 8px, 0) scale(0.99);
 }
 
 @media (max-height: 800px) {
   .ed-modal-header {
     padding: 14px 22px 13px;
+  }
+
+  .ed-modal-guard {
+    padding: 10px 22px;
   }
 
   .ed-modal-body {
@@ -447,16 +520,35 @@ onBeforeUnmount(() => {
   }
 }
 
+@media (max-width: 768px), (pointer: coarse) {
+  .ed-modal-close {
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
+  }
+
+  .ed-modal-guard-btn {
+    min-height: 36px;
+  }
+}
+
 @media (max-width: 540px) {
   .ed-modal-overlay {
     padding: 12px;
   }
 
   .ed-modal-header,
+  .ed-modal-guard,
   .ed-modal-body,
   .ed-modal-footer {
     padding-left: 16px;
     padding-right: 16px;
+  }
+
+  .ed-modal-guard-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 }
 
@@ -469,6 +561,9 @@ onBeforeUnmount(() => {
   .ed-modal-leave-active,
   .ed-modal-enter-active .ed-modal-panel,
   .ed-modal-leave-active .ed-modal-panel,
+  .ed-guard-enter-active,
+  .ed-guard-leave-active,
+  .ed-modal-guard-btn,
   .ed-modal-close,
   .ed-modal-close :deep(svg) {
     transition-duration: 0.01ms !important;
@@ -476,6 +571,8 @@ onBeforeUnmount(() => {
 
   .ed-modal-enter-from .ed-modal-panel,
   .ed-modal-leave-to .ed-modal-panel,
+  .ed-guard-enter-from,
+  .ed-guard-leave-to,
   .ed-modal-close:hover :deep(svg),
   .ed-modal-close:active {
     transform: none;

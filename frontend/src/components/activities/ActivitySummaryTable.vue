@@ -1,7 +1,17 @@
 <script setup>
 import { Pencil, FileText, Ticket, CalendarPlus, ArrowUpRight, Timer } from 'lucide-vue-next'
 import StatusBadge from '../ui/StatusBadge.vue'
-import { clampNumber, formatCountdown, formatDateRange } from '../../utils/format'
+import { useTableSort } from '../../composables/useTableSort'
+import { formatCountdown, formatDateRange } from '../../utils/format'
+import {
+  getActivityStatusInfo,
+  getFillPercent,
+  getLiveRemainingSeconds as calcLiveRemainingSeconds,
+  getRemainingSlots,
+  isActivityCheckedIn as isActCheckedIn,
+  isActivityClosed,
+  isActivityRegistered as isActRegistered,
+} from '../../utils/activityHelpers'
 
 const props = defineProps({
   activities: { type: Array, default: () => [] },
@@ -54,42 +64,11 @@ function shortCategoryName(name) {
   return Array.from(full).slice(0, CAT_MAX_CHARS).join('')
 }
 
-function getActivityStatusInfo(act) {
-  if (act?.active_session) return { label: '签到中', tone: 'jade' }
-  const st = String(act?.activity_status || '').toUpperCase()
-  if (st === 'OPEN') return { label: '可报名', tone: 'jade' }
-  if (st === 'FULL') return { label: '已满员', tone: 'accent' }
-  if (st === 'CANCELLED') return { label: '已取消', tone: 'muted' }
-  return { label: '已结束', tone: 'muted' }
-}
-
-function getLiveRemainingSeconds(act) {
-  const base = Number(act?.active_session_remaining_seconds ?? act?.active_session?.remaining_seconds)
-  if (!Number.isFinite(base) || base <= 0) return 0
-  return Math.max(0, Math.floor(base) - Math.max(0, Math.floor(Number(props.nowTick) || 0)))
-}
-
-function getRemainingSlots(act) {
-  const raw =
-    act?.remaining_slots != null
-      ? Number(act.remaining_slots)
-      : Number(act?.max_participants || 0) - Number(act?.current_participants || 0)
-  return clampNumber(raw, 0, Number.MAX_SAFE_INTEGER, 0)
-}
-
-function getFillPercent(act) {
-  const raw =
-    act?.fill_rate_pct != null
-      ? Number(act.fill_rate_pct)
-      : Number(act?.max_participants) > 0
-        ? (Number(act?.current_participants || 0) * 100) / Number(act.max_participants)
-        : 0
-  return clampNumber(raw, 0, 100, 0)
-}
+const getLiveRemainingSeconds = (act) => calcLiveRemainingSeconds(act, props.nowTick)
 
 function getTableBarTone(act) {
   if (act?.active_session) return 'is-live'
-  if (act?.activity_status === 'ENDED' || act?.activity_status === 'CANCELLED') return 'is-ended'
+  if (isActivityClosed(act)) return 'is-ended'
   if (act?.activity_status === 'FULL' || getRemainingSlots(act) <= 0) return 'is-full'
   if (act?.activity_status === 'OPEN') return 'is-open'
   return 'is-ended'
@@ -106,23 +85,22 @@ function getTableSlotHint(act) {
 const formatActivityTimeRange = (act) =>
   formatDateRange(act?.start_time, act?.end_time, { fallback: '待定', short: true })
 
-function isActCheckedIn(act) {
-  const reg = String(act?.my_reg_status || '').toUpperCase()
-  const activeAtt = String(act?.active_session?.my_attendance_status || '').toUpperCase()
-  const latestAtt = String(act?.latest_session?.my_attendance_status || '').toUpperCase()
-  return (
-    reg === 'CHECKED_IN' ||
-    activeAtt === 'PRESENT' ||
-    activeAtt === 'LATE' ||
-    latestAtt === 'PRESENT' ||
-    latestAtt === 'LATE'
-  )
-}
-
-const isActRegistered = (act) => String(act?.my_reg_status || '').toUpperCase() === 'REGISTERED'
-const isActLiveLifecycle = (act) => act?.activity_status !== 'ENDED' && act?.activity_status !== 'CANCELLED'
+const isActLiveLifecycle = (act) => !isActivityClosed(act)
 const getAttendanceLabel = (act) =>
   ATT_MAP[String(act?.active_session?.my_attendance_status || '').toUpperCase()] || '已核验入场'
+
+const { sortKey, sortDir, sortedRows: sortedActivities, toggleSort, getAriaSort } = useTableSort(
+  () => props.activities,
+  {
+    defaultKey: '',
+    defaultDir: 'desc',
+    accessors: {
+      start_time: (act) => act?.start_time ?? '',
+      current_participants: (act) => Number(act?.current_participants ?? 0),
+      points_reward: (act) => Number(act?.reward_points ?? act?.points_reward ?? 0),
+    },
+  },
+)
 </script>
 
 <template>
@@ -142,16 +120,88 @@ const getAttendanceLabel = (act) =>
           <tr>
             <th scope="col" class="col-name">活动名称与地点</th>
             <th scope="col" class="col-cat">类别</th>
-            <th scope="col" class="col-time">活动时间</th>
-            <th scope="col" class="col-cap">名额进度</th>
-            <th scope="col" class="num-col col-pts">积分</th>
+            <th scope="col" class="col-time" :aria-sort="getAriaSort('start_time')">
+              <button
+                type="button"
+                class="ed-sort-th-btn"
+                :class="{ 'is-active': sortKey === 'start_time' }"
+                title="按活动开始时间排序"
+                @click="toggleSort('start_time', 'desc')"
+              >
+                <span class="ed-sort-th-label">活动时间</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'start_time' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'start_time' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col" class="col-cap" :aria-sort="getAriaSort('current_participants')">
+              <button
+                type="button"
+                class="ed-sort-th-btn"
+                :class="{ 'is-active': sortKey === 'current_participants' }"
+                title="按报名人数排序"
+                @click="toggleSort('current_participants', 'desc')"
+              >
+                <span class="ed-sort-th-label">名额进度</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'current_participants' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'current_participants' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
+            <th scope="col" class="num-col col-pts" :aria-sort="getAriaSort('points_reward')">
+              <button
+                type="button"
+                class="ed-sort-th-btn is-num"
+                :class="{ 'is-active': sortKey === 'points_reward' }"
+                title="按活动积分排序"
+                @click="toggleSort('points_reward', 'desc')"
+              >
+                <span class="ed-sort-th-label">积分</span>
+                <span class="ed-sort-th-icons" aria-hidden="true">
+                  <svg class="ed-sort-svg" width="9" height="12" viewBox="0 0 10 12" fill="none">
+                    <path
+                      d="M5 1.2L8.4 4.8H1.6L5 1.2Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'points_reward' && sortDir === 'asc' }"
+                    />
+                    <path
+                      d="M5 10.8L1.6 7.2H8.4L5 10.8Z"
+                      class="ed-sort-arrow"
+                      :class="{ 'is-lit': sortKey === 'points_reward' && sortDir === 'desc' }"
+                    />
+                  </svg>
+                </span>
+              </button>
+            </th>
             <th scope="col" class="col-status">状态</th>
             <th scope="col" class="col-ops">操作</th>
           </tr>
         </thead>
         <tbody>
           <tr
-            v-for="(act, idx) in activities"
+            v-for="(act, idx) in sortedActivities"
             :key="act.activity_id"
             :id="`activity-row-${act.activity_id}`"
             class="summary-row"
@@ -453,7 +503,7 @@ const getAttendanceLabel = (act) =>
 }
 
 .col-w-pts {
-  width: 58px;
+  width: 64px;
 }
 
 .col-w-status {
@@ -473,6 +523,81 @@ const getAttendanceLabel = (act) =>
   padding: 9px 10px;
   overflow: hidden;
   box-shadow: 0 1px 0 var(--border-brand-navy);
+}
+
+.act-summary-table thead th.col-pts {
+  padding-left: 6px;
+  padding-right: 8px;
+}
+
+.ed-sort-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-height: 22px;
+  padding: 1px 2px;
+  margin: -1px -2px;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 150ms var(--ease-snap);
+}
+
+.ed-sort-th-btn.is-num {
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.ed-sort-th-label {
+  line-height: 1.25;
+}
+
+.ed-sort-th-icons {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ed-sort-svg {
+  display: block;
+}
+
+.ed-sort-arrow {
+  fill: var(--ink-faint);
+  opacity: 0.48;
+  transition: fill 150ms var(--ease-snap), opacity 150ms var(--ease-snap);
+}
+
+.ed-sort-th-btn:hover {
+  color: var(--tech-blue);
+}
+
+.ed-sort-th-btn:hover .ed-sort-arrow:not(.is-lit) {
+  fill: var(--tech-blue);
+  opacity: 0.72;
+}
+
+.ed-sort-th-btn.is-active {
+  color: var(--accent);
+}
+
+.ed-sort-th-btn.is-active .ed-sort-arrow {
+  fill: var(--ink-faint);
+  opacity: 0.28;
+}
+
+.ed-sort-th-btn.is-active .ed-sort-arrow.is-lit {
+  fill: var(--accent);
+  opacity: 1;
+}
+
+.ed-sort-th-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .act-summary-table tbody td {
@@ -552,7 +677,7 @@ const getAttendanceLabel = (act) =>
 }
 
 .tbl-idx {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -585,7 +710,7 @@ const getAttendanceLabel = (act) =>
 
 .tbl-tag {
   padding: 1px 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -607,7 +732,7 @@ const getAttendanceLabel = (act) =>
   background-color: var(--stage-dark);
   color: var(--jade-bright);
   border: 1px solid var(--jade);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   white-space: nowrap;
   flex-shrink: 0;
@@ -694,7 +819,7 @@ const getAttendanceLabel = (act) =>
 }
 
 .tbl-cap-hint {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-secondary);
   white-space: nowrap;
   flex-shrink: 0;
@@ -842,7 +967,7 @@ const getAttendanceLabel = (act) =>
   }
 
   .col-w-pts {
-    width: 52px;
+    width: 58px;
   }
 
   .col-w-status {
@@ -883,7 +1008,7 @@ const getAttendanceLabel = (act) =>
   }
 
   .col-w-pts {
-    width: 48px;
+    width: 54px;
   }
 
   .col-w-status {
@@ -905,7 +1030,7 @@ const getAttendanceLabel = (act) =>
   .tbl-xs-btn {
     min-height: 24px;
     padding: 0 6px;
-    font-size: 11px;
+    font-size: 11.5px;
     gap: 3px;
   }
 }
@@ -918,7 +1043,9 @@ const getAttendanceLabel = (act) =>
 
 @media (prefers-reduced-motion: reduce) {
   .tbl-title-btn,
-  .tbl-cap-fill {
+  .tbl-cap-fill,
+  .ed-sort-th-btn,
+  .ed-sort-arrow {
     transition: none;
   }
 }

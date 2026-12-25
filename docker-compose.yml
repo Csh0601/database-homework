@@ -1,6 +1,13 @@
-# SZU School of AI x BDSC IEEE Honors Class Affairs & Activity Platform
-# One-command full-stack orchestration: MySQL 8.0.40 + FastAPI / Vue 3 SPA
-# Usage: docker compose up -d --build
+# ============================================================================
+# SZU School of AI x BDSC IEEE Honors Class Affairs & Activity Platform (v12.0.0)
+# Enterprise Full-Stack Orchestration: MySQL 8.0.40 + FastAPI / Vue 3 SPA
+# Usage:
+#   Development : docker compose up -d --build
+#   Production  : Set APP_ENV=production, a 32+ byte random JWT_SECRET_KEY,
+#                 strong MYSQL_ROOT_PASSWORD, and explicit CORS_ORIGINS in .env
+#                 Generate JWT key:
+#                   python -c "import secrets; print(secrets.token_urlsafe(48))"
+# ============================================================================
 
 services:
   db:
@@ -43,18 +50,38 @@ services:
     ports:
       - "${APP_PORT:-8000}:8000"
     environment:
+      # --- Database Connection ---
       DB_HOST: db
       DB_PORT: "3306"
       DB_USER: root
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:-szu_ieee_root_2026}
       DB_NAME: ${DB_NAME:-class_affairs_db}
       DB_CHARSET: utf8mb4
+      # --- Runtime & Network ---
+      # 默认 development；切换为 production 时必须在环境变量或 .env 中设置 32+ 字节强随机 JWT_SECRET_KEY，
+      # 否则后端安全启动守卫将主动阻断启动（生成命令：python -c "import secrets; print(secrets.token_urlsafe(48))"）
+      APP_ENV: ${APP_ENV:-development}
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
+      # 生产环境请显式指定允许跨域来源白名单（英文逗号分隔），切勿长期使用通配符 *
       CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      # --- Authentication & Security ---
+      # 生产环境必须覆盖为高熵 32+ 字节随机密钥；严禁在生产环境将 ALLOW_DEFAULT_JWT_IN_PROD 设为 1
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-szu-ieee-docker-dev-secret-key-2026}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       JWT_EXPIRE_HOURS: ${JWT_EXPIRE_HOURS:-24}
+      ALLOW_DEFAULT_JWT_IN_PROD: ${ALLOW_DEFAULT_JWT_IN_PROD:-0}
       TZ: Asia/Shanghai
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=4); data = json.loads(r.read().decode('utf-8')); checks = data.get('checks') or {}; ok = r.status == 200 and data.get('status') == 'ready' and checks.get('mysql') == 'ok' and isinstance(checks.get('core_tables'), dict) and isinstance(data.get('db_metrics'), dict); sys.exit(0 if ok else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
 
 volumes:
   mysql_data:

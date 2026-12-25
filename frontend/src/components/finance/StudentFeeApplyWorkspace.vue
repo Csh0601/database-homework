@@ -15,12 +15,16 @@ import {
   Copy,
   Check,
   Loader2,
+  Undo2,
+  RotateCcw,
+  AlertTriangle,
 } from 'lucide-vue-next'
 import BaseModal from '../ui/BaseModal.vue'
 import SkeletonLoader from '../ui/SkeletonLoader.vue'
-import { pushToast } from '../../api/client'
-import { useCountUp } from '../../composables/useMotion'
-import { copyToClipboard, formatMoney, formatDate, formatDateTime } from '../../utils/format'
+import { pushToast, withdrawExpenseClaim } from '../../api/client'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
+import { useCountUp, getCappedStaggerMs } from '../../composables/useMotion'
+import { extractErrorMessage, formatMoney, formatDate, formatDateTime } from '../../utils/format'
 
 const props = defineProps({
   batches: { type: Array, default: () => [] },
@@ -51,17 +55,25 @@ const claimStatusFilter = ref('ALL')
 const showCreateModal = ref(false)
 const detailClaim = ref(null)
 const showDetailModal = ref(false)
-const copiedCode = ref('')
+const { copiedKey: copiedCode, copy: copyCode } = useCopyFeedback({ errorToast: false })
 const formSubmitted = ref(false)
 const tappedPreset = ref(null)
+const confirmWithdrawId = ref(null)
+const withdrawingClaimId = ref(null)
+const resubmitSourceClaim = ref(null)
 const touched = reactive({ budget_id: false, claim_title: false, claim_amount: false, claim_reason: false })
-const APPLY_FIELD_IDS = ['stu-apply-direction', 'stu-apply-title', 'stu-apply-amount', 'stu-apply-reason', 'stu-apply-receipt']
-let copyTimer = null
+const APPLY_FIELD_IDS = [
+  'stu-apply-direction',
+  'stu-apply-title',
+  'stu-apply-amount',
+  'stu-apply-reason',
+  'stu-apply-vendor',
+  'stu-apply-receipt',
+]
 let tapTimer = null
 let lastSubmitAt = 0
 
 onBeforeUnmount(() => {
-  if (copyTimer) clearTimeout(copyTimer)
   if (tapTimer) clearTimeout(tapTimer)
 })
 
@@ -70,6 +82,7 @@ const applyForm = reactive({
   claim_title: '',
   claim_amount: '',
   claim_reason: '',
+  vendor_name: '',
   receipt_no: '',
 })
 
@@ -368,7 +381,9 @@ function resetApplyForm() {
   applyForm.claim_title = ''
   applyForm.claim_amount = ''
   applyForm.claim_reason = ''
+  applyForm.vendor_name = ''
   applyForm.receipt_no = ''
+  resubmitSourceClaim.value = null
   formSubmitted.value = false
   touched.budget_id = false
   touched.claim_title = false
@@ -475,6 +490,94 @@ function openCreateModal() {
   showCreateModal.value = true
 }
 
+function cleanPrefillField(raw, placeholders = []) {
+  const val = String(raw ?? '').trim()
+  if (!val || val === '—' || placeholders.includes(val)) return ''
+  return val
+}
+
+function openResubmitModal(claim) {
+  if (!claim) return
+  confirmWithdrawId.value = null
+  showDetailModal.value = false
+  resetApplyForm()
+  const matchedOption = directionOptions.value.some(
+    (opt) => Number(opt.budget_id) === Number(claim.budget_id),
+  )
+  applyForm.budget_id = matchedOption
+    ? String(claim.budget_id)
+    : directionOptions.value.length > 0
+      ? String(directionOptions.value[0].budget_id)
+      : ''
+  applyForm.claim_title = String(claim.claim_title || '').trim()
+  const amtNum = Number(claim.claim_amount)
+  applyForm.claim_amount = Number.isFinite(amtNum) && amtNum > 0 ? String(Number(amtNum.toFixed(2))) : ''
+  applyForm.claim_reason = String(claim.claim_reason || '').trim()
+  applyForm.vendor_name = cleanPrefillField(claim.vendor_name, ['未登记商户'])
+  applyForm.receipt_no = cleanPrefillField(claim.invoice_no, ['线上电子支付凭证'])
+  resubmitSourceClaim.value = claim
+  showCreateModal.value = true
+}
+
+function isOwnPendingClaim(claim) {
+  const sid = Number(props.myStudentId)
+  return (
+    Boolean(claim?.claim_id) &&
+    Number.isFinite(sid) &&
+    sid > 0 &&
+    Number(claim.applicant_id) === sid &&
+    String(claim.audit_status || 'PENDING').toUpperCase() === 'PENDING'
+  )
+}
+
+function isOwnRejectedClaim(claim) {
+  const sid = Number(props.myStudentId)
+  return (
+    Boolean(claim?.claim_id) &&
+    Number.isFinite(sid) &&
+    sid > 0 &&
+    Number(claim.applicant_id) === sid &&
+    String(claim.audit_status || '').toUpperCase() === 'REJECTED'
+  )
+}
+
+function requestWithdrawClaim(claim) {
+  if (!isOwnPendingClaim(claim) || withdrawingClaimId.value !== null) return
+  confirmWithdrawId.value = claim.claim_id
+}
+
+function cancelWithdrawClaim() {
+  if (withdrawingClaimId.value !== null) return
+  confirmWithdrawId.value = null
+}
+
+async function confirmWithdrawClaim(claim) {
+  if (!isOwnPendingClaim(claim) || withdrawingClaimId.value !== null) return
+  withdrawingClaimId.value = claim.claim_id
+  try {
+    const res = await withdrawExpenseClaim(claim.claim_id)
+    confirmWithdrawId.value = null
+    if (showDetailModal.value && Number(detailClaim.value?.claim_id) === Number(claim.claim_id)) {
+      showDetailModal.value = false
+      detailClaim.value = null
+    }
+    pushToast({
+      type: 'success',
+      title: '报销申请已撤回',
+      message: res?.message || `《${claim.claim_title}》已从待审队列撤回`,
+    })
+    emit('refresh')
+  } catch (err) {
+    pushToast({
+      type: 'danger',
+      title: '撤回申请失败',
+      message: extractErrorMessage(err, '撤回待审报销申请失败，请稍后重试'),
+    })
+  } finally {
+    withdrawingClaimId.value = null
+  }
+}
+
 function handleCloseCreateModal() {
   if (props.submittingClaim) return
   showCreateModal.value = false
@@ -496,12 +599,15 @@ function handleSubmitApplication() {
     return
   }
   lastSubmitAt = now
+  const cleanInvoice = applyForm.receipt_no.trim()
   emit('submit-application', {
     budget_id: Number(applyForm.budget_id),
     claim_title: applyForm.claim_title.trim(),
     claim_amount: amountState.value.value,
     claim_reason: applyForm.claim_reason.trim(),
-    receipt_no: applyForm.receipt_no.trim(),
+    vendor_name: applyForm.vendor_name.trim(),
+    receipt_no: cleanInvoice,
+    invoice_no: cleanInvoice,
   })
 }
 
@@ -517,9 +623,14 @@ function getClaimStatusMeta(claim) {
 }
 
 function openClaimDetail(claim) {
+  confirmWithdrawId.value = null
   detailClaim.value = claim
   showDetailModal.value = true
 }
+
+watch(showDetailModal, (open) => {
+  if (!open) confirmWithdrawId.value = null
+})
 
 function formatClaimCode(claim) {
   const code = String(claim?.claim_no || '').trim()
@@ -545,27 +656,20 @@ function formatTeacherRemark(claim) {
   return '已送达指导教师审核队列，审结后同步更新发放状态。'
 }
 
-async function handleCopyCode(code) {
+function handleCopyCode(code) {
   if (!code) return
-  const ok = await copyToClipboard(code)
-  if (!ok) return
-  copiedCode.value = code
-  if (copyTimer) clearTimeout(copyTimer)
-  copyTimer = setTimeout(() => {
-    copiedCode.value = ''
-  }, 1800)
+  return copyCode(code, { key: code })
 }
 </script>
 
 <template>
   <div class="stu-fee-workspace">
-    <header class="stu-head clip-reveal" style="--i: 0">
+    <header class="ed-page-head stu-head clip-reveal" style="--i: 0">
       <div class="stu-head-main">
-        <span class="stu-brand-mark" aria-hidden="true" />
-        <h1 class="stu-page-title">班费申请</h1>
+        <h1 class="ed-page-title stu-page-title">班费申请</h1>
         <span class="ed-tag is-accent">个人班费缴纳与经费报销</span>
       </div>
-      <div class="stu-head-right">
+      <div class="ed-page-head-actions stu-head-right">
         <span v-if="myDisplayName" class="stu-user-chip">
           申请人：<strong>{{ myDisplayName }}</strong>
         </span>
@@ -728,6 +832,9 @@ async function handleCopyCode(code) {
               <Receipt :size="14" aria-hidden="true" />
               <span>活动经费垫付报销</span>
             </span>
+            <span class="mono-meta text-muted tabular-nums">
+              已批准 {{ myClaimStats.approvedCount }} 笔
+            </span>
           </div>
 
           <div class="red-body">
@@ -762,12 +869,36 @@ async function handleCopyCode(code) {
                 </strong>
               </div>
             </div>
+
+            <div class="red-guide-strip" aria-label="报销申请要素与办理进度">
+              <div class="red-guide-head">
+                <span class="red-guide-title">报销要素与流程</span>
+                <span class="mono-meta text-muted tabular-nums">
+                  {{ directionOptions.length > 0 ? `${directionOptions.length} 个可选活动方向` : '按学期预算方向申报' }}
+                </span>
+              </div>
+              <div class="red-guide-steps">
+                <span class="red-step-chip"><strong>01</strong> 选活动方向</span>
+                <span class="red-step-chip"><strong>02</strong> 填金额与用途</span>
+                <span class="red-step-chip"><strong>03</strong> 附凭证待师审</span>
+              </div>
+              <p class="red-guide-note">
+                <template v-if="myClaimStats.pendingCount > 0">
+                  当前有 <strong class="tabular-nums">{{ myClaimStats.pendingCount }}</strong> 笔申请正在指导教师审核队列中，审结后同步入账。
+                </template>
+                <template v-else>
+                  支持学术交流、团日与文体活动垫付报销，大额支出（¥500 及以上）建议附电子发票或支付订单号。
+                </template>
+              </p>
+            </div>
           </div>
 
-          <button type="button" class="ed-btn ed-btn--accent hero-cta" @click="openCreateModal">
-            <Plus :size="17" :stroke-width="2.4" aria-hidden="true" />
-            <span>新建班费申请</span>
-          </button>
+          <div class="red-cta-wrap">
+            <button type="button" class="ed-btn ed-btn--accent hero-cta" @click="openCreateModal">
+              <Plus :size="17" :stroke-width="2.4" aria-hidden="true" />
+              <span>新建班费申请</span>
+            </button>
+          </div>
         </article>
       </section>
 
@@ -852,10 +983,11 @@ async function handleCopyCode(code) {
 
         <div v-else class="claims-bento-grid">
           <article
-            v-for="claim in filteredMyClaims"
+            v-for="(claim, idx) in filteredMyClaims"
             :key="claim.claim_id"
             class="claim-bento-card"
             :class="`is-${getClaimStatusMeta(claim).tone}`"
+            :style="{ '--card-delay': `${getCappedStaggerMs(idx, 42, 260)}ms` }"
             role="button"
             tabindex="0"
             :aria-label="`查看班费申请 ${claim.claim_title}，金额 ${formatMoney(claim.claim_amount)}，状态 ${getClaimStatusMeta(claim).label}`"
@@ -937,10 +1069,64 @@ async function handleCopyCode(code) {
 
             <div class="card-foot-bar">
               <span class="mono-meta text-muted tabular-nums">{{ formatDate(claim.created_at || claim.expense_date) }}</span>
-              <span class="card-detail-hint">
-                <span>凭证详情</span>
-                <ArrowRight :size="14" aria-hidden="true" />
-              </span>
+              <div class="card-foot-actions">
+                <template v-if="isOwnPendingClaim(claim)">
+                  <Transition name="withdraw-inline" mode="out-in">
+                    <div
+                      v-if="confirmWithdrawId === claim.claim_id"
+                      key="confirm"
+                      class="inline-withdraw-confirm"
+                      role="group"
+                      aria-label="确认撤回申请"
+                      @click.stop
+                    >
+                      <span class="confirm-prompt">确认撤回？</span>
+                      <button
+                        type="button"
+                        class="ed-btn ed-btn--accent ed-btn--xs"
+                        :disabled="withdrawingClaimId === claim.claim_id"
+                        :aria-busy="withdrawingClaimId === claim.claim_id"
+                        @click.stop="confirmWithdrawClaim(claim)"
+                      >
+                        <Loader2 v-if="withdrawingClaimId === claim.claim_id" :size="12" class="is-spinning" aria-hidden="true" />
+                        <span>{{ withdrawingClaimId === claim.claim_id ? '撤回中…' : '确认' }}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="ed-btn ed-btn--outline ed-btn--xs"
+                        :disabled="withdrawingClaimId === claim.claim_id"
+                        @click.stop="cancelWithdrawClaim"
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <button
+                      v-else
+                      key="trigger"
+                      type="button"
+                      class="card-inline-action is-warn"
+                      :disabled="withdrawingClaimId !== null"
+                      @click.stop="requestWithdrawClaim(claim)"
+                    >
+                      <Undo2 :size="13" aria-hidden="true" />
+                      <span>撤回申请</span>
+                    </button>
+                  </Transition>
+                </template>
+                <button
+                  v-else-if="isOwnRejectedClaim(claim)"
+                  type="button"
+                  class="card-inline-action is-resubmit"
+                  @click.stop="openResubmitModal(claim)"
+                >
+                  <RotateCcw :size="13" aria-hidden="true" />
+                  <span>修改并重提</span>
+                </button>
+                <span class="card-detail-hint">
+                  <span>凭证详情</span>
+                  <ArrowRight :size="14" aria-hidden="true" />
+                </span>
+              </div>
             </div>
           </article>
         </div>
@@ -949,8 +1135,12 @@ async function handleCopyCode(code) {
 
     <BaseModal
       v-model="showCreateModal"
-      title="新建班费申请"
-      subtitle="按步骤填写活动事项、申请金额与凭证说明，提交后由指导教师审定发放。"
+      :title="resubmitSourceClaim ? '修改并重提班费申请' : '新建班费申请'"
+      :subtitle="
+        resubmitSourceClaim
+          ? '已预填原驳回单据要素，请按指导教师审核意见核对修改后重新提交。'
+          : '按步骤填写活动事项、申请金额与凭证说明，提交后由指导教师审定发放。'
+      "
       max-width="560px"
       :close-on-overlay="!submittingClaim"
     >
@@ -961,6 +1151,16 @@ async function handleCopyCode(code) {
         @submit.prevent="handleSubmitApplication"
         @keydown.enter="handleFormEnter"
       >
+        <div v-if="resubmitSourceClaim" class="resubmit-reject-banner" role="status">
+          <AlertTriangle :size="15" class="resubmit-banner-icon" aria-hidden="true" />
+          <div class="resubmit-banner-copy">
+            <div class="resubmit-banner-head">
+              <strong>原驳回理由（{{ formatClaimCode(resubmitSourceClaim) }}）</strong>
+              <span v-if="resubmitSourceClaim.auditor_name" class="mono-meta">{{ resubmitSourceClaim.auditor_name }}</span>
+            </div>
+            <p class="resubmit-banner-text">{{ formatTeacherRemark(resubmitSourceClaim) }}</p>
+          </div>
+        </div>
         <div class="apply-step-bar" aria-label="填写进度">
           <div class="apply-step-row">
             <div class="apply-step-chips">
@@ -1083,18 +1283,33 @@ async function handleCopyCode(code) {
             <p v-if="reasonError" class="stu-field-err" role="alert">{{ reasonError }}</p>
           </div>
 
-          <div class="field">
-            <label for="stu-apply-receipt" class="field-label">票据或支付单号（选填）</label>
-            <input
-              id="stu-apply-receipt"
-              v-model="applyForm.receipt_no"
-              name="receipt_no"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              class="ed-input tabular-nums"
-              placeholder="例如电子发票号或微信/支付宝订单号"
-            />
+          <div class="apply-voucher-grid">
+            <div class="field">
+              <label for="stu-apply-vendor" class="field-label">开票商户 / 收款方（选填）</label>
+              <input
+                id="stu-apply-vendor"
+                v-model="applyForm.vendor_name"
+                name="vendor_name"
+                type="text"
+                autocomplete="off"
+                class="ed-input"
+                placeholder="例如：校内文印中心 / 沧海餐厅"
+              />
+            </div>
+
+            <div class="field">
+              <label for="stu-apply-receipt" class="field-label">票据或发票号（选填）</label>
+              <input
+                id="stu-apply-receipt"
+                v-model="applyForm.receipt_no"
+                name="receipt_no"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                class="ed-input tabular-nums"
+                placeholder="例如电子发票号或支付订单号"
+              />
+            </div>
           </div>
         </fieldset>
       </form>
@@ -1116,7 +1331,7 @@ async function handleCopyCode(code) {
           :aria-busy="submittingClaim"
         >
           <Loader2 v-if="submittingClaim" :size="15" class="is-spinning" aria-hidden="true" />
-          <span>{{ submittingClaim ? '正在提交申请…' : '确认提交班费申请' }}</span>
+          <span>{{ submittingClaim ? '正在提交申请…' : resubmitSourceClaim ? '确认重提班费申请' : '确认提交班费申请' }}</span>
         </button>
       </template>
     </BaseModal>
@@ -1215,35 +1430,97 @@ async function handleCopyCode(code) {
       </div>
 
       <template #footer>
-        <button type="button" class="ed-btn ed-btn--ink" @click="showDetailModal = false">关闭</button>
+        <div class="detail-footer-bar">
+          <div v-if="detailClaim && isOwnPendingClaim(detailClaim)" class="detail-footer-left">
+            <Transition name="withdraw-inline" mode="out-in">
+              <div
+                v-if="confirmWithdrawId === detailClaim.claim_id"
+                key="modal-confirm"
+                class="inline-withdraw-confirm"
+                role="group"
+                aria-label="确认撤回待审申请"
+              >
+                <span class="confirm-prompt">确定撤回该待审申请？</span>
+                <button
+                  type="button"
+                  class="ed-btn ed-btn--accent ed-btn--sm"
+                  :disabled="withdrawingClaimId === detailClaim.claim_id"
+                  :aria-busy="withdrawingClaimId === detailClaim.claim_id"
+                  @click="confirmWithdrawClaim(detailClaim)"
+                >
+                  <Loader2 v-if="withdrawingClaimId === detailClaim.claim_id" :size="13" class="is-spinning" aria-hidden="true" />
+                  <span>{{ withdrawingClaimId === detailClaim.claim_id ? '撤回中…' : '确认撤回' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="ed-btn ed-btn--outline ed-btn--sm"
+                  :disabled="withdrawingClaimId === detailClaim.claim_id"
+                  @click="cancelWithdrawClaim"
+                >
+                  取消
+                </button>
+              </div>
+              <button
+                v-else
+                key="modal-trigger"
+                type="button"
+                class="ed-btn ed-btn--outline ed-btn--sm"
+                :disabled="withdrawingClaimId !== null"
+                @click="requestWithdrawClaim(detailClaim)"
+              >
+                <Undo2 :size="14" aria-hidden="true" />
+                <span>撤回申请</span>
+              </button>
+            </Transition>
+          </div>
+          <div v-else-if="detailClaim && isOwnRejectedClaim(detailClaim)" class="detail-footer-left">
+            <button
+              type="button"
+              class="ed-btn ed-btn--accent ed-btn--sm"
+              @click="openResubmitModal(detailClaim)"
+            >
+              <RotateCcw :size="14" aria-hidden="true" />
+              <span>修改并重提</span>
+            </button>
+          </div>
+          <button type="button" class="ed-btn ed-btn--ink detail-footer-close" @click="showDetailModal = false">关闭</button>
+        </div>
       </template>
     </BaseModal>
   </div>
 </template>
 
 <style scoped>
-.stu-fee-workspace { display: flex; flex-direction: column; gap: 20px; min-width: 0; max-width: 100%; }
-.stu-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding-bottom: 14px; border-bottom: 1px solid var(--border-default); }
+.stu-fee-workspace { display: flex; flex-direction: column; gap: 24px; min-width: 0; max-width: 100%; }
+.stu-head { align-items: center; }
 .stu-head-main, .stu-head-right, .records-heading-group, .records-tools { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.stu-brand-mark { width: 5px; height: 26px; background: linear-gradient(180deg, var(--accent) 0 52%, var(--tech-blue) 52% 100%); flex-shrink: 0; }
-.stu-page-title { margin: 0; font-size: 27px; font-weight: 800; line-height: 1.15; }
+.stu-page-title { margin: 0; }
 .stu-user-chip { padding: 5px 11px; font-size: 13px; color: var(--ink-secondary); background-color: var(--bg-subtle); border: 1px solid var(--border-default); }
 .stu-user-chip strong { color: var(--ink-primary); }
-.bento-hero-grid { display: grid; grid-template-columns: 1.12fr 0.88fr; gap: 18px; align-items: stretch; }
-.hero-block { padding: 24px 26px; display: flex; flex-direction: column; justify-content: space-between; gap: 16px; min-width: 0; box-shadow: var(--shadow-sm); }
-.hero-block--blue { background-color: var(--surface-card); border: 1px solid var(--border-default); border-top: 3px solid var(--tech-blue); }
-.hero-block--red { background-color: #FAF7F8; border: 1px solid var(--accent-border); border-top: 3px solid var(--accent); }
+.bento-hero-grid { display: grid; grid-template-columns: 1.12fr 0.88fr; gap: 20px; align-items: stretch; }
+.hero-block { padding: 24px 26px; display: flex; flex-direction: column; justify-content: space-between; gap: 16px; min-width: 0; box-shadow: var(--shadow-inset-top), var(--shadow-sm); }
+.hero-block--blue { background-color: var(--surface-card); border: 1px solid var(--border-default); border-top: 2px solid var(--tech-blue); }
+.hero-block--red { flex-direction: column; justify-content: flex-start; gap: 14px; background-color: var(--accent-soft); border: 1px solid var(--accent-border); border-top: 2px solid var(--accent); }
+.red-guide-strip { display: flex; flex-direction: column; gap: 8px; padding: 11px 12px; background-color: var(--surface-card); border: 1px solid var(--accent-border); }
+.red-guide-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.red-guide-title { font-size: 12px; font-weight: 700; color: var(--ink-primary); }
+.red-guide-steps { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.red-step-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; font-size: 12px; font-weight: 600; color: var(--ink-secondary); background-color: var(--bg-subtle); border: 1px solid var(--border-default); white-space: nowrap; }
+.red-step-chip strong { font-family: var(--font-mono); font-size: 11px; color: var(--accent); }
+.red-guide-note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink-secondary); }
+.red-guide-note strong { color: var(--accent); font-weight: 700; }
+.red-cta-wrap { margin-top: auto; padding-top: 10px; }
 .hero-block-top, .records-header, .card-status-row, .card-foot-bar, .detail-hero-top, .tr-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .hero-tag { font-size: 13px; }
 .personal-stat-strip { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background-color: var(--border-default); border: 1px solid var(--border-default); }
 .personal-stat-strip--three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .pstat-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 9px 11px; background-color: var(--bg-canvas); }
-.pstat-label { font-size: 11px; font-weight: 600; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pstat-label { font-size: 11.5px; font-weight: 600; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pstat-val { font-size: 15px; font-weight: 700; color: var(--ink-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pstat-val.is-jade { color: var(--jade); }
 .pstat-val.is-brass { color: var(--brass); }
 .pstat-val.is-muted { color: var(--ink-muted); }
-.pstat-sub { font-size: 11px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pstat-sub { font-size: 11.5px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .batch-switch-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; max-width: 100%; min-width: 0; }
 .batch-pill { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; font-size: 12px; font-weight: 600; line-height: 1.35; color: var(--ink-secondary); background-color: var(--bg-subtle); border: 1px solid var(--border-default); cursor: pointer; white-space: nowrap; flex-shrink: 0; transition: background-color 140ms var(--ease-snap), border-color 140ms var(--ease-snap), color 140ms var(--ease-snap); }
 .batch-pill:hover { border-color: var(--tech-blue); color: var(--tech-blue); }
@@ -1276,7 +1553,7 @@ async function handleCopyCode(code) {
 .red-hero-desc { margin: 0; font-size: 14px; line-height: 1.65; color: var(--ink-secondary); }
 .flow-bento-strip { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; align-items: center; gap: 14px; padding: 14px 22px; background-color: var(--bg-subtle); border: 1px solid var(--border-default); }
 .flow-step { display: flex; align-items: center; justify-content: center; gap: 10px; min-width: 0; }
-.flow-num { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; padding: 3px 7px; color: #FFFFFF; flex-shrink: 0; }
+.flow-num { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; padding: 3px 7px; color: var(--ink-on-brand); flex-shrink: 0; }
 .flow-num--blue { background-color: var(--tech-blue); }
 .flow-num--gold { background-color: var(--brass); }
 .flow-num--red { background-color: var(--accent); }
@@ -1287,7 +1564,7 @@ async function handleCopyCode(code) {
 .flow-label { font-size: 14.5px; font-weight: 700; color: var(--ink-primary); white-space: nowrap; }
 .flow-connector { color: var(--ink-muted); display: inline-flex; }
 .records-title { margin: 0; font-family: var(--font-sans); font-size: 20px; font-weight: 800; }
-.empty-apply-bento { padding: 36px 24px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; background-color: #FAF7F8; border: 1px solid var(--accent-border); border-top: 3px solid var(--accent); }
+.empty-apply-bento { padding: 36px 24px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; background-color: var(--accent-soft); border: 1px solid var(--accent-border); border-top: 2px solid var(--accent); }
 .empty-icon-badge { width: 50px; height: 50px; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); background-color: var(--surface-card); border: 1px solid var(--accent-border); }
 .empty-apply-copy { display: flex; flex-direction: column; gap: 5px; max-width: 100%; }
 .empty-apply-title { margin: 0; font-size: 17.5px; font-weight: 700; color: var(--ink-primary); }
@@ -1295,17 +1572,38 @@ async function handleCopyCode(code) {
 .empty-filter-note { padding: 26px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px 14px; text-align: center; font-size: 13.5px; color: var(--ink-muted); border: 1px dashed var(--border-default); background-color: var(--surface-card); }
 .empty-filter-reset { padding: 4px 10px; font-size: 12.5px; font-weight: 600; color: var(--tech-blue); background-color: var(--bg-canvas); border: 1px solid var(--tech-blue-border); cursor: pointer; white-space: nowrap; transition: background-color 140ms var(--ease-editorial), border-color 140ms var(--ease-editorial); }
 .empty-filter-reset:hover { background-color: var(--tech-blue-soft); border-color: var(--tech-blue); }
+@keyframes claimCardReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes detailSealLand {
+  from {
+    opacity: 0;
+    transform: translate3d(2px, -4px, 0) scale(1.1);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
 .claims-bento-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.claim-bento-card { position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; min-width: 0; max-width: 100%; padding: 18px 20px 14px; background-color: var(--surface-card); border: 1px solid var(--border-default); border-left: 3px solid var(--brass); --card-accent: var(--brass); box-shadow: var(--shadow-inset-top), var(--shadow-card-rest); cursor: pointer; transition: transform 220ms var(--ease-editorial), box-shadow 240ms var(--ease-editorial), border-color 200ms var(--ease-editorial); }
-.claim-bento-card::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: linear-gradient(90deg, var(--card-accent) 0%, rgba(255, 255, 255, 0) 88%); opacity: 0; transform: scaleX(0.35); transform-origin: left center; pointer-events: none; transition: opacity 220ms var(--ease-editorial), transform 280ms var(--ease-editorial); }
-.claim-bento-card.is-jade { border-left-color: var(--jade); --card-accent: var(--jade); }
-.claim-bento-card.is-crimson { border-left-color: var(--accent); --card-accent: var(--accent); }
-.claim-bento-card:hover { transform: translateY(-2px); border-color: var(--border-strong); box-shadow: var(--shadow-inset-top), var(--shadow-card-lift); }
+.claim-bento-card { position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; min-width: 0; max-width: 100%; padding: 18px 20px 14px; background: linear-gradient(180deg, #FEFDFB 0%, #FAF8F3 72%, #F5F2EB 100%); border: 1px solid var(--brass-border); border-top: 2px solid var(--brass); --card-accent: var(--brass); box-shadow: var(--shadow-inset-top), var(--shadow-card-rest); cursor: pointer; animation: claimCardReveal 320ms var(--ease-out-expo) var(--card-delay, 0ms) both; transition: transform 220ms var(--ease-out-expo), box-shadow 240ms var(--ease-out-expo), border-color 200ms var(--ease-editorial); }
+.claim-bento-card::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: linear-gradient(90deg, var(--card-accent) 0%, rgba(255, 255, 255, 0) 88%); opacity: 0; transform: scaleX(0.35); transform-origin: left center; pointer-events: none; transition: opacity 220ms var(--ease-editorial), transform 280ms var(--ease-out-expo); }
+.claim-bento-card::after { content: ''; position: absolute; left: 0; right: 0; top: 52%; height: 14px; pointer-events: none; background: linear-gradient(180deg, transparent 0%, rgba(20, 28, 38, 0.022) 48%, rgba(255, 255, 255, 0.52) 54%, transparent 100%); }
+.claim-bento-card.is-jade { border-color: var(--jade-border); border-top-color: var(--jade); --card-accent: var(--jade); }
+.claim-bento-card.is-crimson { border-color: var(--accent-border); border-top-color: var(--accent); --card-accent: var(--accent); }
+.claim-bento-card:hover { transform: translate3d(0, -2px, 0); border-color: var(--border-strong); box-shadow: var(--shadow-inset-top), var(--shadow-card-lift); }
 .claim-bento-card:hover::before, .claim-bento-card:focus-visible::before { opacity: 1; transform: scaleX(1); }
-.claim-bento-card:active { transform: translateY(-1px); }
-.claim-bento-card.is-gold:hover { border-left-color: var(--brass); }
-.claim-bento-card.is-jade:hover { border-left-color: var(--jade); }
-.claim-bento-card.is-crimson:hover { border-left-color: var(--accent); }
+.claim-bento-card:active { transform: translate3d(0, -1px, 0); }
+.claim-bento-card.is-gold:hover { border-top-color: var(--brass); }
+.claim-bento-card.is-jade:hover { border-top-color: var(--jade); }
+.claim-bento-card.is-crimson:hover { border-top-color: var(--accent); }
 .card-status-left, .detail-hero-badges { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
 .card-claim-code { font-size: 12px; color: var(--ink-muted); background-color: var(--bg-subtle); padding: 2px 7px; border: 1px solid var(--border-subtle); white-space: nowrap; }
 .card-direction-tag { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; font-size: 12px; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
@@ -1314,22 +1612,44 @@ async function handleCopyCode(code) {
 .card-claim-amount { font-size: 24px; color: var(--ink-primary); white-space: nowrap; flex-shrink: 0; }
 .claim-bento-card.is-jade .card-claim-amount, .detail-hero-banner.is-jade .detail-amount { color: var(--jade); }
 .claim-bento-card.is-crimson .card-claim-amount, .detail-hero-banner.is-crimson .detail-amount { color: var(--accent); }
-.card-voucher-meta { margin: 0; display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr); gap: 6px 12px; padding: 9px 11px; background-color: var(--bg-canvas); border: 1px solid var(--border-subtle); }
+.card-voucher-meta { position: relative; z-index: 1; margin: 0; display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr); gap: 6px 12px; padding: 9px 11px; background-color: var(--surface-card); border: 1px solid rgba(24, 47, 83, 0.12); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.86); }
 .voucher-meta-item dd { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--ink-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mini-progress { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 9px 12px; background-color: var(--bg-subtle); border: 1px solid var(--border-subtle); }
+.mini-progress { position: relative; z-index: 1; display: flex; align-items: center; gap: 8px; min-width: 0; padding: 9px 12px; background-color: var(--bg-subtle); border: 1px solid var(--border-subtle); }
 .mp-node { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; color: var(--ink-muted); white-space: nowrap; flex-shrink: 0; }
-.mp-dot { width: 7px; height: 7px; background-color: #B8C2CE; flex-shrink: 0; }
+.mp-dot { width: 7px; height: 7px; background-color: var(--border-strong); flex-shrink: 0; }
 .mp-node.is-done { color: var(--jade); }
 .mp-node.is-done .mp-dot, .mp-line.is-done { background-color: var(--jade); }
 .mp-node.is-active { color: var(--brass); font-weight: 700; }
-.mp-node.is-active .mp-dot { background-color: var(--brass); box-shadow: 0 0 0 3px rgba(138, 106, 47, 0.18); }
+.mp-node.is-active .mp-dot { background-color: var(--brass); outline: 2px solid var(--brass-border); outline-offset: 1px; }
 .mp-node.is-rejected { color: var(--accent); font-weight: 700; }
 .mp-node.is-rejected .mp-dot, .mp-line.is-rejected { background-color: var(--accent); }
-.mp-line { flex: 1 1 auto; height: 2px; background-color: #CED6E0; min-width: 12px; }
-.card-remark-line { margin: 0; padding: 7px 10px; font-size: 12.5px; line-height: 1.45; color: var(--ink-secondary); background-color: var(--brass-soft); border-left: 2px solid var(--brass); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.card-remark-line.is-jade { background-color: var(--jade-soft); border-left-color: var(--jade); }
-.card-remark-line.is-crimson { background-color: var(--accent-soft); border-left-color: var(--accent); }
-.card-foot-bar { padding-top: 9px; border-top: 1px solid var(--border-subtle); }
+.mp-line { flex: 1 1 auto; height: 2px; background-color: var(--border-default); min-width: 12px; }
+.card-remark-line { margin: 0; padding: 7px 10px; font-size: 12.5px; line-height: 1.45; color: var(--ink-secondary); background-color: var(--brass-soft); border: 1px solid var(--brass-border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-remark-line.is-jade { background-color: var(--jade-soft); border-color: var(--jade-border); }
+.card-remark-line.is-crimson { background-color: var(--accent-soft); border-color: var(--accent-border); }
+.card-foot-bar { position: relative; z-index: 1; padding-top: 10px; border-top: 1px dashed rgba(24, 47, 83, 0.22); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88); }
+.card-foot-actions { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.card-inline-action { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; font-size: 12px; font-weight: 600; background-color: var(--bg-subtle); border: 1px solid var(--border-default); color: var(--ink-secondary); cursor: pointer; white-space: nowrap; transition: background-color 150ms var(--ease-editorial), border-color 150ms var(--ease-editorial), color 150ms var(--ease-editorial); }
+.card-inline-action.is-warn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent-border); background-color: var(--accent-soft); }
+.card-inline-action.is-resubmit { color: var(--accent); border-color: var(--accent-border); background-color: var(--accent-soft); }
+.card-inline-action.is-resubmit:hover:not(:disabled) { border-color: var(--accent); background-color: var(--surface-card); }
+.card-inline-action:disabled { opacity: 0.55; cursor: not-allowed; }
+.inline-withdraw-confirm { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 3px 8px; background: linear-gradient(180deg, #FDF8FA 0%, var(--accent-soft) 100%); border: 1px solid var(--accent-border); box-shadow: var(--shadow-inset-top), var(--shadow-xs); }
+.confirm-prompt { font-size: 12px; font-weight: 600; color: var(--accent); white-space: nowrap; }
+.withdraw-inline-enter-active { transition: opacity 180ms var(--ease-out-expo), transform 200ms var(--ease-out-expo); }
+.withdraw-inline-leave-active { transition: opacity 120ms var(--ease-in-fast), transform 120ms var(--ease-in-fast); }
+.withdraw-inline-enter-from { opacity: 0; transform: translate3d(6px, 0, 0); }
+.withdraw-inline-leave-to { opacity: 0; transform: translate3d(-4px, 0, 0); }
+.ed-btn--xs { min-height: 24px; padding: 0 8px; font-size: 12px; }
+.resubmit-reject-banner { display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px; background-color: var(--accent-soft); border: 1px solid var(--accent-border); border-top: 2px solid var(--accent); }
+.resubmit-banner-icon { color: var(--accent); flex-shrink: 0; margin-top: 2px; }
+.resubmit-banner-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 auto; }
+.resubmit-banner-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--accent); }
+.resubmit-banner-text { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-primary); overflow-wrap: anywhere; word-break: break-word; }
+.apply-voucher-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.detail-footer-bar { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.detail-footer-left { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.detail-footer-close { margin-left: auto; }
 .card-detail-hint { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 700; color: var(--tech-blue); white-space: nowrap; flex-shrink: 0; }
 .card-detail-hint svg { transition: transform 180ms var(--ease-editorial); }
 .claim-bento-card:hover .card-detail-hint svg { transform: translateX(3px); }
@@ -1339,8 +1659,8 @@ async function handleCopyCode(code) {
 .apply-step-chips { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .apply-step-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--ink-secondary); transition: color 200ms var(--ease-editorial); }
 .apply-step-chip.is-done { color: var(--jade); }
-.step-idx { padding: 1px 5px; font-size: 11px; background-color: var(--surface-card); border: 1px solid var(--border-default); transition: background-color 200ms var(--ease-editorial), border-color 200ms var(--ease-editorial), color 200ms var(--ease-editorial); }
-.apply-step-chip.is-done .step-idx { background-color: var(--jade); color: #FFFFFF; border-color: var(--jade); }
+.step-idx { padding: 1px 5px; font-size: 11.5px; background-color: var(--surface-card); border: 1px solid var(--border-default); transition: background-color 200ms var(--ease-editorial), border-color 200ms var(--ease-editorial), color 200ms var(--ease-editorial); }
+.apply-step-chip.is-done .step-idx { background-color: var(--jade); color: var(--ink-on-brand); border-color: var(--jade); }
 .step-arrow { color: var(--ink-muted); font-size: 12px; transition: color 200ms var(--ease-editorial), transform 200ms var(--ease-editorial); }
 .step-arrow.is-done { color: var(--jade); transform: translateX(2px); }
 .apply-step-pct { font-size: 11.5px; font-weight: 700; color: var(--tech-blue); white-space: nowrap; }
@@ -1356,25 +1676,25 @@ async function handleCopyCode(code) {
 .stu-amount-input { font-size: 17px; font-weight: 700; color: var(--accent); }
 .quick-amt-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 @keyframes quickChipTap {
-  0% { transform: scale(0.94); }
-  55% { transform: scale(1.03); }
+  0% { transform: scale(0.95); }
   100% { transform: scale(1); }
 }
-.quick-amt-chip { padding: 4px 10px; font-size: 12px; font-weight: 600; color: var(--ink-secondary); background-color: var(--surface-card); border: 1px solid var(--border-default); cursor: pointer; transition: transform 160ms var(--ease-spring-soft), background-color 140ms var(--ease-editorial), border-color 140ms var(--ease-editorial), color 140ms var(--ease-editorial), box-shadow 160ms var(--ease-editorial); }
+.quick-amt-chip { padding: 4px 10px; font-size: 12px; font-weight: 600; color: var(--ink-secondary); background-color: var(--surface-card); border: 1px solid var(--border-default); cursor: pointer; transition: transform 160ms var(--ease-out-expo), background-color 140ms var(--ease-editorial), border-color 140ms var(--ease-editorial), color 140ms var(--ease-editorial), box-shadow 160ms var(--ease-editorial); }
 .quick-amt-chip:hover:not(:disabled) { transform: translateY(-1px); background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent); box-shadow: var(--shadow-xs); }
-.quick-amt-chip:active:not(:disabled) { transform: translateY(0) scale(0.94); box-shadow: var(--shadow-inset-press); }
+.quick-amt-chip:active:not(:disabled) { transform: translateY(0) scale(0.95); box-shadow: var(--shadow-inset-press); }
 .quick-amt-chip:disabled { opacity: 0.55; cursor: not-allowed; }
 .quick-amt-chip.is-active { background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65), 0 1px 4px rgba(122, 12, 53, 0.14); }
-.quick-amt-chip.is-tapped { animation: quickChipTap 200ms var(--ease-editorial); }
+.quick-amt-chip.is-tapped { animation: quickChipTap 180ms var(--ease-out-expo); }
 .batch-pill:focus-visible, .pay-channel-btn:focus-visible, .empty-filter-reset:focus-visible, .code-copy-pill:focus-visible { outline: 2px solid var(--tech-blue); outline-offset: 2px; }
 .quick-amt-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .claim-bento-card:focus-visible { outline: 2px solid var(--tech-blue); outline-offset: 2px; border-color: var(--tech-blue); }
-.stu-field-err { margin: 0; padding: 4px 8px; border-left: 2px solid var(--accent); background-color: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 500; }
+.stu-field-err { margin: 0; padding: 5px 9px; border: 1px solid var(--accent-border); background-color: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 500; }
 .stu-field-hint { margin: 0; font-size: 12px; color: var(--ink-muted); }
 .stu-field-hint.is-ok { color: var(--jade); }
-.detail-hero-banner { padding: 16px 18px; border: 1px solid var(--border-default); border-left: 3px solid var(--brass); background-color: var(--brass-soft); display: flex; flex-direction: column; gap: 8px; }
-.detail-hero-banner.is-jade { border-left-color: var(--jade); background-color: var(--jade-soft); }
-.detail-hero-banner.is-crimson { border-left-color: var(--accent); background-color: var(--accent-soft); }
+.detail-hero-banner { padding: 16px 18px; border: 1px solid var(--brass-border); border-top: 2px solid var(--brass); background: linear-gradient(180deg, #FCF9F2 0%, var(--brass-soft) 100%); box-shadow: var(--shadow-inset-top), var(--shadow-xs); display: flex; flex-direction: column; gap: 8px; }
+.detail-hero-banner .ed-tag { animation: detailSealLand 240ms var(--ease-out-expo) 60ms both; }
+.detail-hero-banner.is-jade { border-color: var(--jade-border); border-top-color: var(--jade); background: linear-gradient(180deg, #F5FAF8 0%, var(--jade-soft) 100%); }
+.detail-hero-banner.is-crimson { border-color: var(--accent-border); border-top-color: var(--accent); background: linear-gradient(180deg, #FCF6F8 0%, var(--accent-soft) 100%); }
 .code-copy-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; font-size: 12px; color: var(--ink-secondary); background-color: var(--surface-card); border: 1px solid var(--border-default); cursor: pointer; }
 .code-copy-pill:hover { border-color: var(--tech-blue); color: var(--tech-blue); }
 .detail-direction { font-size: 13px; font-weight: 700; color: var(--tech-blue); overflow-wrap: anywhere; word-break: break-word; }
@@ -1402,14 +1722,14 @@ async function handleCopyCode(code) {
 @media (max-width: 560px) {
   .stu-page-title { font-size: 24px; }
   .hero-block { padding: 18px 16px; }
-  .batch-switch-pills { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 4px; }
+  .batch-switch-pills { flex-wrap: wrap; overflow-x: visible; padding-bottom: 0; }
   .blue-amount { font-size: 34px; }
-  .paid-receipt-grid, .card-voucher-meta, .pay-channel-group, .personal-stat-strip, .personal-stat-strip--three { grid-template-columns: minmax(0, 1fr); }
+  .paid-receipt-grid, .card-voucher-meta, .pay-channel-group, .personal-stat-strip, .personal-stat-strip--three, .apply-voucher-grid { grid-template-columns: minmax(0, 1fr); }
   .card-main-row { flex-direction: column; gap: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .batch-pill, .pay-channel-btn, .empty-filter-reset, .claim-bento-card, .claim-bento-card::before, .card-detail-hint svg, .apply-step-chip, .step-idx, .step-arrow, .apply-step-fill, .apply-section, .apply-section-legend, .quick-amt-chip { transition: none; }
-  .quick-amt-chip.is-tapped { animation: none; }
-  .claim-bento-card:hover, .claim-bento-card:active, .claim-bento-card:hover .card-detail-hint svg, .quick-amt-chip:hover, .quick-amt-chip:active, .step-arrow.is-done { transform: none; }
+  .batch-pill, .pay-channel-btn, .empty-filter-reset, .claim-bento-card, .claim-bento-card::before, .card-detail-hint svg, .card-inline-action, .apply-step-chip, .step-idx, .step-arrow, .apply-step-fill, .apply-section, .apply-section-legend, .quick-amt-chip, .withdraw-inline-enter-active, .withdraw-inline-leave-active { transition: none; }
+  .claim-bento-card, .detail-hero-banner .ed-tag, .quick-amt-chip.is-tapped { animation: none; opacity: 1; }
+  .claim-bento-card:hover, .claim-bento-card:active, .claim-bento-card:hover .card-detail-hint svg, .quick-amt-chip:hover, .quick-amt-chip:active, .step-arrow.is-done, .withdraw-inline-enter-from, .withdraw-inline-leave-to { transform: none; }
 }
 </style>

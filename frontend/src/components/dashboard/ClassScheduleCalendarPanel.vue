@@ -11,7 +11,7 @@ import {
   List,
 } from 'lucide-vue-next'
 import api, { pushToast } from '../../api/client'
-import { useRoleRefresh } from '../../composables/useMotion'
+import { getCappedStaggerMs, useRoleRefresh } from '../../composables/useMotion'
 import { cleanBookTitle, toIsoDate } from '../../utils/format'
 import { downloadActivityIcs } from '../../utils/icsCalendar'
 import './workbench-shared.css'
@@ -380,6 +380,42 @@ const currentMonthOption = computed(
   () => MONTH_OPTIONS.find((m) => m.key === activeMonthKey.value) || MONTH_OPTIONS[1],
 )
 
+const TOTAL_TEACHING_WEEKS = 21
+
+const semesterProgress = computed(() => {
+  const info = getTeachingWeekByDateKey(todayKey)
+  if (info.weekNum <= 0) {
+    return { label: '开学前', ratioText: `0/${TOTAL_TEACHING_WEEKS} 周`, pct: 0 }
+  }
+  if (info.weekNum > TOTAL_TEACHING_WEEKS) {
+    return {
+      label: '寒假阶段',
+      ratioText: `${TOTAL_TEACHING_WEEKS}/${TOTAL_TEACHING_WEEKS} 周`,
+      pct: 100,
+    }
+  }
+  const pct = Math.min(100, Math.max(0, Math.round((info.weekNum / TOTAL_TEACHING_WEEKS) * 100)))
+  return {
+    label: `2026秋 · ${info.label}`,
+    ratioText: `${info.weekNum}/${TOTAL_TEACHING_WEEKS} 周`,
+    pct,
+  }
+})
+
+const activeMonthSummary = computed(() => {
+  const start = `${activeMonthKey.value}-01`
+  const end = `${activeMonthKey.value}-31`
+  const items = allScheduleItems.value.filter((i) => i.startDate <= end && i.endDate >= start)
+  let activityCount = 0
+  for (const item of items) {
+    if (item.group === 'ACTIVITY') activityCount += 1
+  }
+  return {
+    total: items.length,
+    activityCount,
+  }
+})
+
 const calendarWeeks = computed(() => {
   const { year, month } = currentMonthOption.value
   const firstDayUtc = Date.UTC(year, month - 1, 1)
@@ -545,6 +581,13 @@ function jumpToMilestone(ms) {
   selectedDate.value = ms.dateKey || ''
 }
 
+function getAgendaStaggerStyle(index) {
+  return {
+    '--stagger-i': index,
+    animationDelay: `${getCappedStaggerMs(index, 32, 280)}ms`,
+  }
+}
+
 function handleExportIcs(item) {
   const payload = item.rawActivity || {
     activity_id: item.id,
@@ -591,8 +634,8 @@ onMounted(fetchLiveActivities)
       <header class="sc-pane-head is-wine">
         <div class="sc-head-top">
           <div class="sc-title-stack">
-            <span class="sc-kicker">SZU ACADEMIC CALENDAR</span>
             <h3 class="sc-pane-title">深圳大学学期校历 · 2026秋</h3>
+            <span class="sc-pane-sub">教学周次与学期节点一览</span>
           </div>
           <button
             v-if="selectedDate"
@@ -705,6 +748,32 @@ onMounted(fetchLiveActivities)
           </button>
         </div>
       </div>
+
+      <footer class="sc-left-footer" aria-label="学期进度与当月日程统计">
+        <div class="sc-foot-row">
+          <span class="sc-foot-label">
+            <strong>{{ semesterProgress.label }}</strong>
+            <span class="sc-foot-sep" aria-hidden="true">·</span>
+            <span class="tabular-nums">{{ semesterProgress.ratioText }}</span>
+          </span>
+          <span class="sc-foot-meta tabular-nums">
+            {{ currentMonthOption.label }}日程 {{ activeMonthSummary.total }} 项
+            <template v-if="activeMonthSummary.activityCount > 0">
+              （活动 {{ activeMonthSummary.activityCount }}）
+            </template>
+          </span>
+        </div>
+        <div
+          class="sc-foot-track"
+          role="progressbar"
+          :aria-valuenow="semesterProgress.pct"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-label="`2026秋季学期教学进度 ${semesterProgress.ratioText}`"
+        >
+          <span class="sc-foot-fill" :style="{ width: `${semesterProgress.pct}%` }" />
+        </div>
+      </footer>
       </div>
     </Transition>
 
@@ -712,8 +781,8 @@ onMounted(fetchLiveActivities)
       <header class="sc-pane-head is-navy">
         <div class="sc-head-top">
           <div class="sc-title-stack">
-            <span class="sc-kicker is-tech">IEEE HONORS CLASS SCHEDULE</span>
             <h3 class="sc-pane-title">IEEE荣誉班日常排期与学期节点</h3>
+            <span class="sc-pane-sub">班会团日、班级活动与校历事项统筹</span>
           </div>
 
           <div class="sc-right-controls">
@@ -796,10 +865,11 @@ onMounted(fetchLiveActivities)
             :class="{ 'is-expanded': showAllAgenda && filteredAgendaItems.length > AGENDA_DEFAULT_LIMIT }"
           >
             <article
-              v-for="item in visibleAgendaItems"
+              v-for="(item, idx) in visibleAgendaItems"
               :key="item.id"
-              class="sc-bento-card"
+              class="sc-bento-card sc-stagger-item"
               :class="`is-tone-${item.tone}`"
+              :style="getAgendaStaggerStyle(idx)"
             >
               <div class="sc-date-square" :class="`is-tone-${item.tone}`">
                 <strong class="sc-sq-md tabular-nums">{{ item.mdText }}</strong>
@@ -931,8 +1001,8 @@ onMounted(fetchLiveActivities)
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 16px 22px 14px;
-  background-color: var(--surface-card);
+  padding: 18px 22px 14px;
+  background-color: var(--surface-elevated);
   border-top: 2px solid var(--tech-blue);
   border-bottom: 1px solid var(--border-default);
 }
@@ -951,19 +1021,9 @@ onMounted(fetchLiveActivities)
 .sc-title-stack {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
 }
-
-.sc-kicker {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--accent);
-}
-
-.sc-kicker.is-tech { color: var(--tech-blue); }
 
 .sc-pane-title {
   margin: 0;
@@ -972,6 +1032,13 @@ onMounted(fetchLiveActivities)
   font-weight: 700;
   line-height: 1.25;
   color: var(--ink-primary);
+}
+
+.sc-pane-sub {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--ink-muted);
 }
 
 .sc-reset-pill {
@@ -1000,18 +1067,101 @@ onMounted(fetchLiveActivities)
 }
 
 .sc-month-btn {
+  position: relative;
   min-width: 0;
   padding: 0 6px;
   white-space: nowrap;
 }
 
-.sc-month-btn.is-active { color: var(--accent); }
+.sc-month-btn::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: center;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--brass) 100%);
+  transition:
+    transform 260ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
+}
+
+.sc-month-btn.is-active {
+  color: var(--accent);
+}
+
+.sc-month-btn.is-active::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
 
 .sc-left-body {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
   padding: 16px 20px 20px;
+}
+
+.sc-left-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 20px 14px;
+  background-color: var(--surface-card);
+  border-top: 1px solid var(--border-default);
+}
+
+.sc-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+
+.sc-foot-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.sc-foot-label strong {
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.sc-foot-sep {
+  color: var(--ink-muted);
+  opacity: 0.65;
+}
+
+.sc-foot-meta {
+  color: var(--tech-blue);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sc-foot-track {
+  width: 100%;
+  height: 3px;
+  background-color: var(--bg-muted);
+  overflow: hidden;
+}
+
+.sc-foot-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--tech-blue) 100%);
+  transition: width 360ms var(--ease-out-expo);
 }
 
 .sc-legend-bar {
@@ -1075,35 +1225,35 @@ onMounted(fetchLiveActivities)
 .sc-month-next-enter-active,
 .sc-month-prev-enter-active {
   transition:
-    opacity 200ms var(--ease-editorial),
-    transform 200ms var(--ease-editorial);
+    opacity 260ms var(--ease-out-expo),
+    transform 260ms var(--ease-out-expo);
 }
 
 .sc-month-next-leave-active,
 .sc-month-prev-leave-active {
   transition:
-    opacity 130ms var(--ease-in-fast),
-    transform 130ms var(--ease-in-fast);
+    opacity 140ms var(--ease-in-fast),
+    transform 140ms var(--ease-in-fast);
 }
 
 .sc-month-next-enter-from {
   opacity: 0;
-  transform: translate3d(12px, 0, 0);
+  transform: translate3d(22px, 0, 0) scale(0.988);
 }
 
 .sc-month-next-leave-to {
   opacity: 0;
-  transform: translate3d(-12px, 0, 0);
+  transform: translate3d(-16px, 0, 0) scale(0.992);
 }
 
 .sc-month-prev-enter-from {
   opacity: 0;
-  transform: translate3d(-12px, 0, 0);
+  transform: translate3d(-22px, 0, 0) scale(0.988);
 }
 
 .sc-month-prev-leave-to {
   opacity: 0;
-  transform: translate3d(12px, 0, 0);
+  transform: translate3d(16px, 0, 0) scale(0.992);
 }
 
 .sc-cal-head,
@@ -1146,22 +1296,6 @@ onMounted(fetchLiveActivities)
   color: var(--brass);
 }
 
-@keyframes scTodayBeacon {
-  0%,
-  100% {
-    opacity: 0.82;
-    box-shadow:
-      0 0 0 2px rgba(122, 12, 53, 0.16),
-      0 0 5px rgba(122, 12, 53, 0.32);
-  }
-  50% {
-    opacity: 1;
-    box-shadow:
-      0 0 0 3px rgba(122, 12, 53, 0.24),
-      0 0 8px rgba(122, 12, 53, 0.48);
-  }
-}
-
 .sc-day-cell {
   position: relative;
   min-width: 0;
@@ -1178,12 +1312,37 @@ onMounted(fetchLiveActivities)
   transition:
     background-color 160ms var(--ease-editorial),
     color 160ms var(--ease-editorial),
-    box-shadow 180ms var(--ease-editorial),
-    transform 180ms var(--ease-editorial);
+    box-shadow 180ms var(--ease-out-expo),
+    transform 180ms var(--ease-out-expo);
+}
+
+.sc-day-cell::before {
+  content: '';
+  position: absolute;
+  inset: 2px;
+  border: 1.5px solid var(--brass-bright);
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.92);
+  transition:
+    transform 220ms var(--ease-out-expo),
+    opacity 180ms var(--ease-out-expo);
+}
+
+.sc-day-cell:focus-visible {
+  z-index: 3;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.sc-day-cell:focus-visible:not(.is-selected)::before {
+  opacity: 0.72;
+  transform: scale(1);
+  border-color: var(--brass);
 }
 
 .sc-day-cell:active:not(:disabled) {
-  transform: translate3d(0, 0, 0) scale(0.97);
+  transform: translate3d(0, 0, 0) scale(0.955);
 }
 
 .sc-day-cell.is-weekend { background-color: var(--bg-canvas); }
@@ -1195,7 +1354,7 @@ onMounted(fetchLiveActivities)
 }
 
 .sc-day-cell.is-today {
-  background: linear-gradient(180deg, var(--surface-card) 0%, var(--tech-blue-soft) 100%);
+  background-color: var(--tech-blue-soft);
   color: var(--tech-blue);
   box-shadow:
     inset 0 0 0 1.5px var(--tech-blue),
@@ -1210,61 +1369,53 @@ onMounted(fetchLiveActivities)
   width: 5px;
   height: 5px;
   background-color: var(--accent);
-  box-shadow:
-    0 0 0 2px rgba(122, 12, 53, 0.18),
-    0 0 6px rgba(122, 12, 53, 0.36);
-  animation: scTodayBeacon 2.8s ease-in-out infinite;
 }
 
 .sc-day-cell:hover:not(.is-selected) {
   background-color: var(--tech-blue-soft);
   color: var(--tech-blue);
+  box-shadow: inset 0 0 0 1px var(--border-shimmer-brass);
 }
 
 .sc-day-cell.has-events:hover:not(.is-selected) {
   z-index: 1;
-  background-color: var(--surface-card);
+  background-color: var(--surface-elevated);
   color: var(--tech-blue);
-  transform: translate3d(0, -1.5px, 0);
+  transform: translate3d(0, -1px, 0);
   box-shadow:
-    inset 0 0 0 1px var(--border-shimmer-navy),
-    0 4px 10px -3px rgba(24, 47, 83, 0.18);
+    inset 0 0 0 1px var(--border-shimmer-wine),
+    var(--shadow-sm);
 }
 
 .sc-day-cell.has-events:hover:not(.is-selected) .sc-dot {
-  transform: scale(1.22);
-  filter: brightness(1.18) saturate(1.2);
-}
-
-.sc-day-cell.has-events:hover:not(.is-selected) .sc-dot.is-meeting {
-  box-shadow: 0 0 5px rgba(122, 12, 53, 0.42);
-}
-
-.sc-day-cell.has-events:hover:not(.is-selected) .sc-dot.is-activity {
-  box-shadow: 0 0 5px rgba(24, 47, 83, 0.4);
-}
-
-.sc-day-cell.has-events:hover:not(.is-selected) .sc-dot.is-academic {
-  box-shadow: 0 0 5px rgba(138, 106, 47, 0.42);
+  transform: scale(1.18);
 }
 
 .sc-day-cell.is-selected {
   z-index: 2;
-  background: linear-gradient(180deg, var(--tech-blue-mid) 0%, var(--tech-blue) 100%);
+  background-color: var(--tech-blue);
   color: var(--ink-on-brand);
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
   box-shadow:
     var(--shadow-inset-brand),
-    inset 0 -1px 0 rgba(10, 22, 42, 0.36),
-    0 3px 10px -2px rgba(24, 47, 83, 0.34);
+    var(--shadow-md);
   opacity: 1;
+}
+
+.sc-day-cell.is-selected::before {
+  opacity: 1;
+  transform: scale(1);
+  border-color: var(--brass-bright);
+}
+
+.sc-day-cell.is-selected:focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: -1px;
 }
 
 .sc-day-cell.is-selected::after {
   background-color: var(--brass-bright);
-  box-shadow:
-    0 0 0 2px rgba(207, 175, 112, 0.28),
-    0 0 7px rgba(207, 175, 112, 0.56);
-  animation: none;
 }
 
 .sc-day-num {
@@ -1299,10 +1450,10 @@ onMounted(fetchLiveActivities)
   justify-content: space-between;
   gap: 6px;
   min-width: 0;
-  padding: 7px 9px;
+  padding: 7px 10px;
   background-color: var(--surface-card);
   border: 1px solid var(--border-default);
-  border-left: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
   color: var(--ink-primary);
   cursor: pointer;
   text-align: left;
@@ -1313,20 +1464,31 @@ onMounted(fetchLiveActivities)
     transform 170ms var(--ease-editorial);
 }
 
-.sc-ms-chip:nth-child(odd) { border-left-color: var(--accent); }
+.sc-ms-chip:nth-child(odd) { border-top-color: var(--accent); }
 
 .sc-ms-chip:hover {
-  background-color: var(--surface-hover);
-  border-color: var(--border-strong);
+  background-color: var(--surface-elevated);
+  border-color: var(--border-hover-paper);
   box-shadow: var(--shadow-xs);
   transform: translate3d(0, -1px, 0);
 }
 
+.sc-ms-chip:nth-child(odd):hover { border-top-color: var(--accent); }
+.sc-ms-chip:nth-child(even):hover { border-top-color: var(--tech-blue); }
+
 .sc-ms-chip.is-active {
   background-color: var(--tech-blue-soft);
-  border-color: var(--tech-blue);
+  border-color: var(--tech-blue-border);
+  border-top-color: var(--tech-blue);
   color: var(--tech-blue);
   box-shadow: var(--shadow-inset-top);
+}
+
+.sc-ms-chip.is-active:nth-child(odd) {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  border-top-color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .sc-ms-date {
@@ -1439,7 +1601,7 @@ onMounted(fetchLiveActivities)
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   padding: 16px 20px 18px;
   background-color: var(--bg-canvas);
   overflow-x: hidden;
@@ -1481,7 +1643,12 @@ onMounted(fetchLiveActivities)
   transform: translate3d(0, -1px, 0);
 }
 
+.sc-stagger-item {
+  animation: edFadeRise 320ms var(--ease-out-expo) backwards;
+}
+
 .sc-bento-card {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 16px;
@@ -1493,15 +1660,60 @@ onMounted(fetchLiveActivities)
   transition:
     border-color 180ms var(--ease-editorial),
     background-color 180ms var(--ease-editorial),
-    box-shadow 200ms var(--ease-editorial),
-    transform 200ms var(--ease-editorial);
+    box-shadow 220ms var(--ease-out-expo),
+    transform 200ms var(--ease-out-expo);
+}
+
+.sc-bento-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.3);
+  transform-origin: left center;
+  background: linear-gradient(
+    90deg,
+    var(--tech-blue) 0%,
+    var(--tech-blue-bright) 58%,
+    var(--brass-bright) 100%
+  );
+  transition:
+    transform 300ms var(--ease-out-expo),
+    opacity 200ms var(--ease-out-expo);
+}
+
+.sc-bento-card.is-tone-wine::before {
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    var(--accent-bright) 56%,
+    var(--brass-bright) 100%
+  );
+}
+
+.sc-bento-card.is-tone-brass::before {
+  background: linear-gradient(
+    90deg,
+    var(--brass) 0%,
+    var(--brass-bright) 68%,
+    var(--accent-bright) 100%
+  );
 }
 
 .sc-bento-card:hover {
   border-color: var(--border-shimmer-navy);
-  background-color: var(--surface-card);
+  background-color: var(--surface-elevated);
   box-shadow: var(--shadow-inset-top), var(--shadow-card-lift);
   transform: translate3d(0, -2px, 0);
+}
+
+.sc-bento-card:hover::before {
+  opacity: 1;
+  transform: scaleX(1);
 }
 
 .sc-bento-card.is-tone-wine:hover { border-color: var(--border-shimmer-wine); }
@@ -1518,7 +1730,7 @@ onMounted(fetchLiveActivities)
   gap: 2px;
   background-color: var(--bg-canvas);
   border: 1px solid var(--border-default);
-  border-top: 3px solid var(--tech-blue);
+  border-top: 2px solid var(--tech-blue);
   box-shadow: var(--shadow-inset-top);
   flex-shrink: 0;
   transition:
@@ -1534,20 +1746,20 @@ onMounted(fetchLiveActivities)
 .sc-bento-card:hover .sc-date-square {
   background-color: var(--tech-blue);
   border-color: var(--tech-blue);
-  box-shadow: var(--shadow-inset-brand), 0 4px 10px -3px rgba(24, 47, 83, 0.28);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-sm);
   transform: translate3d(0, -1px, 0);
 }
 
 .sc-bento-card.is-tone-wine:hover .sc-date-square {
   background-color: var(--accent);
   border-color: var(--accent);
-  box-shadow: var(--shadow-inset-brand), 0 4px 10px -3px rgba(122, 12, 53, 0.28);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-sm);
 }
 
 .sc-bento-card.is-tone-brass:hover .sc-date-square {
   background-color: var(--brass);
   border-color: var(--brass);
-  box-shadow: var(--shadow-inset-brand), 0 4px 10px -3px rgba(138, 106, 47, 0.28);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-sm);
 }
 
 .sc-sq-md {
@@ -1562,10 +1774,10 @@ onMounted(fetchLiveActivities)
 }
 
 .sc-sq-sub {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-secondary);
-  line-height: 1.1;
+  line-height: 1.15;
   white-space: nowrap;
   flex-shrink: 0;
   transition: color 180ms var(--ease-editorial);
@@ -1576,7 +1788,7 @@ onMounted(fetchLiveActivities)
 }
 
 .sc-bento-card:hover .sc-sq-sub {
-  color: rgba(250, 251, 253, 0.84);
+  color: color-mix(in srgb, var(--ink-on-brand) 86%, transparent);
 }
 
 .sc-card-main {
@@ -1673,7 +1885,7 @@ onMounted(fetchLiveActivities)
   background-color: var(--tech-blue);
   border-color: var(--tech-blue);
   color: var(--ink-on-brand);
-  box-shadow: var(--shadow-inset-brand), 0 3px 8px -2px rgba(24, 47, 83, 0.25);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-navy-glow);
   transform: translate3d(0, -1px, 0);
 }
 
@@ -1691,7 +1903,7 @@ onMounted(fetchLiveActivities)
 .sc-single-btn.is-primary:hover {
   background-color: var(--accent-hover);
   border-color: var(--accent-hover);
-  box-shadow: var(--shadow-inset-brand), 0 4px 12px -2px rgba(122, 12, 53, 0.28);
+  box-shadow: var(--shadow-inset-brand), var(--shadow-brand-glow);
 }
 
 .sc-btn-arrow {
@@ -1732,6 +1944,10 @@ onMounted(fetchLiveActivities)
 
   .sc-left-body {
     padding: 14px 16px 18px;
+  }
+
+  .sc-left-footer {
+    padding: 12px 16px 14px;
   }
 
   .sc-cal-head,
@@ -1776,17 +1992,25 @@ onMounted(fetchLiveActivities)
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .sc-stagger-item {
+    animation: none;
+  }
+
   .sc-reset-pill,
+  .sc-month-btn::after,
   .sc-dot,
   .sc-day-cell,
+  .sc-day-cell::before,
   .sc-ms-chip,
   .sc-bento-card,
+  .sc-bento-card::before,
   .sc-date-square,
   .sc-sq-md,
   .sc-sq-sub,
   .sc-single-btn,
   .sc-btn-arrow,
   .sc-expand-btn,
+  .sc-foot-fill,
   .sc-pane-reveal-enter-active,
   .sc-pane-reveal-leave-active,
   .sc-month-next-enter-active,
@@ -1796,10 +2020,6 @@ onMounted(fetchLiveActivities)
   .sc-agenda-swap-enter-active,
   .sc-agenda-swap-leave-active {
     transition: none;
-  }
-
-  .sc-day-cell.is-today::after {
-    animation: none;
   }
 
   .sc-day-cell:active:not(:disabled),

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hmac
+import logging
+import math
 import random
+import re
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from backend.auth import (
     get_current_user,
@@ -21,6 +24,7 @@ from backend.auth import (
 from backend.db import call_proc, execute_write, query_all, query_one, transaction
 from backend.services.finance_summary import fetch_management_budgets
 from backend.utils import (
+    auto_close_expired_activities_throttled,
     ensure_same_class,
     escape_like_pattern,
     first_non_empty,
@@ -28,15 +32,62 @@ from backend.utils import (
     normalize_filter,
     require_actor_id,
     resolve_user_class_id,
+    sql_in_placeholders,
     to_float,
     to_int,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/activities", tags=["Activities & Checkin"])
 
 _CROSS_CLASS_FORBIDDEN_MSG = "无权操作其他年级的班级活动"
 _STUDENT_ID_REQUIRED_MSG = "当前账号未绑定学生身份，无法执行该操作"
 _COMMITTEE_ID_REQUIRED_MSG = "当前账号未绑定在任班委身份，无法执行该操作"
+_VALID_ACTIVITY_STATUSES = frozenset({"OPEN", "FULL", "ENDED", "CANCELLED"})
+_FORBIDDEN_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_FT_SAFE_TOKEN_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9]{2,}$")
+_INNODB_FT_STOPWORDS = frozenset({
+    "a", "about", "an", "are", "as", "at", "be", "by", "com", "de", "en",
+    "for", "from", "how", "i", "in", "is", "it", "la", "of", "on", "or",
+    "that", "the", "this", "to", "was", "what", "when", "where", "who",
+    "will", "with", "und", "www",
+})
+
+
+def _reject_control_chars(value: Optional[str], field_label: str = "查询参数") -> Optional[str]:
+    """拦截查询参数中的空字节及非法控制字符，并安全去除首尾空白。"""
+    if value is None:
+        return None
+    if _FORBIDDEN_CONTROL_CHARS_RE.search(value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field_label}包含非法空字节或控制字符",
+        )
+    return value.strip()
+
+
+class _SanitizedBaseModel(BaseModel):
+    _ALLOW_BOOL_FIELDS: ClassVar[frozenset[str]] = frozenset({"is_mandatory"})
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _sanitize_input_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, str):
+            if _FORBIDDEN_CONTROL_CHARS_RE.search(value):
+                raise ValueError("输入内容包含非法空字节或控制字符")
+            return value.strip()
+        if isinstance(value, bool):
+            if info.field_name not in cls._ALLOW_BOOL_FIELDS:
+                raise ValueError("数值或文本字段不允许传入布尔值")
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="数值参数必须为有限实数，禁止 NaN 或 Infinity",
+                )
+            return value
+        return value
 
 _ACTIVITY_TABLE_COLUMNS = (
     "activity_id, class_id, category_id, publisher_id, budget_id, "
@@ -50,7 +101,7 @@ _ACTIVITY_OVERVIEW_COLUMNS = (
     "category_id, category_name, category_code, badge_color, "
     "publisher_committee_id, publisher_student_id, publisher_name, publisher_position, "
     "budget_id, budget_title, location, start_time, end_time, reg_deadline, "
-    "max_participants, current_participants, remaining_slots, fill_rate_pct, "
+    "max_participants, current_participants, remaining_slots, waitlist_count, fill_rate_pct, "
     "reward_points, is_mandatory, activity_status, has_summary, satisfaction_score, created_at"
 )
 
@@ -83,104 +134,136 @@ _APPROVED_BUDGET_KEYS: Tuple[str, ...] = (
 )
 
 
-class CreateActivityRequest(BaseModel):
-    category_id: int = Field(default=1, ge=1, description="活动分类 ID")
+class CreateActivityRequest(_SanitizedBaseModel):
+    category_id: int = Field(default=1, ge=1, le=100000, description="活动分类 ID")
     budget_id: Optional[Union[int, str]] = Field(default=None, description="可选关联专项预算 ID")
     title: str = Field(..., min_length=2, max_length=120, description="活动主标题")
     subtitle: Optional[str] = Field(default=None, max_length=200, description="活动副标题")
     location: str = Field(..., min_length=2, max_length=150, description="举办地点")
-    start_time: str = Field(..., description="开始时间")
-    end_time: str = Field(..., description="结束时间")
-    reg_deadline: Optional[str] = Field(default=None, description="报名截止时间（默认同开始时间）")
+    start_time: str = Field(..., max_length=64, description="开始时间")
+    end_time: str = Field(..., max_length=64, description="结束时间")
+    reg_deadline: Optional[str] = Field(default=None, max_length=64, description="报名截止时间（默认同开始时间）")
     max_participants: int = Field(default=32, ge=1, le=500, description="最大报名名额")
     reward_points: Optional[int] = Field(default=None, ge=0, le=50, description="奖励积分")
     is_mandatory: Union[int, bool] = Field(default=0, description="是否必修：1必修/0选修")
     cover_tag: Optional[str] = Field(default=None, max_length=40, description="卡片角标")
-    description: Optional[str] = Field(default=None, description="策划方案与议程")
+    description: Optional[str] = Field(default=None, max_length=10000, description="策划方案与议程")
 
 
-class UpdateActivityRequest(BaseModel):
-    category_id: Optional[int] = Field(default=None, ge=1, description="活动分类 ID")
+class UpdateActivityRequest(_SanitizedBaseModel):
+    category_id: Optional[int] = Field(default=None, ge=1, le=100000, description="活动分类 ID")
     budget_id: Optional[Union[int, str]] = Field(default=None, description="关联专项预算 ID（空值解除）")
     title: Optional[str] = Field(default=None, max_length=120, description="活动主标题")
     subtitle: Optional[str] = Field(default=None, max_length=200, description="活动副标题")
     location: Optional[str] = Field(default=None, max_length=150, description="举办地点")
-    start_time: Optional[str] = Field(default=None, description="开始时间")
-    end_time: Optional[str] = Field(default=None, description="结束时间")
-    reg_deadline: Optional[str] = Field(default=None, description="报名截止时间")
-    max_participants: Optional[int] = Field(default=None, le=500, description="最大报名名额")
+    start_time: Optional[str] = Field(default=None, max_length=64, description="开始时间")
+    end_time: Optional[str] = Field(default=None, max_length=64, description="结束时间")
+    reg_deadline: Optional[str] = Field(default=None, max_length=64, description="报名截止时间")
+    max_participants: Optional[int] = Field(default=None, ge=1, le=500, description="最大报名名额")
     reward_points: Optional[int] = Field(default=None, ge=0, le=50, description="奖励积分")
     is_mandatory: Optional[Union[int, bool]] = Field(default=None, description="是否必修")
     cover_tag: Optional[str] = Field(default=None, max_length=40, description="卡片角标")
-    description: Optional[str] = Field(default=None, description="策划方案与议程")
+    description: Optional[str] = Field(default=None, max_length=10000, description="策划方案与议程")
 
 
-class UpdateActivityStatusRequest(BaseModel):
-    activity_status: Optional[str] = Field(default=None, description="目标状态：ENDED / CANCELLED")
-    status: Optional[str] = Field(default=None, description="兼容字段：ENDED / CANCELLED")
-    target_status: Optional[str] = Field(default=None, description="兼容字段：ENDED / CANCELLED")
+class UpdateActivityStatusRequest(_SanitizedBaseModel):
+    activity_status: Optional[str] = Field(default=None, max_length=32, description="目标状态：ENDED / CANCELLED")
+    status: Optional[str] = Field(default=None, max_length=32, description="兼容字段：ENDED / CANCELLED")
+    target_status: Optional[str] = Field(default=None, max_length=32, description="兼容字段：ENDED / CANCELLED")
     remark: Optional[str] = Field(default=None, max_length=200, description="状态变更说明")
 
 
-class RegisterActivityRequest(BaseModel):
+class RegisterActivityRequest(_SanitizedBaseModel):
     remark: Optional[str] = Field(default="", max_length=200, description="报名附言")
     apply_remark: Optional[str] = Field(default=None, max_length=200, description="兼容字段：报名附言")
 
 
-class CreateCheckinSessionRequest(BaseModel):
+class CreateCheckinSessionRequest(_SanitizedBaseModel):
     session_title: Optional[str] = Field(default=None, max_length=100, description="签到场次标题")
-    checkin_code: Optional[str] = Field(default=None, description="自定义 6 位口令码（留空自动生成）")
+    checkin_code: Optional[str] = Field(default=None, max_length=20, description="自定义 6 位口令码（留空自动生成）")
     duration_minutes: int = Field(default=45, ge=1, le=10080, description="有效时长（分钟）")
-    checkin_method: Optional[str] = Field(default="CODE", description="核验方式：CODE / QR / MANUAL")
+    checkin_method: Optional[str] = Field(default="CODE", max_length=20, description="核验方式：CODE / QR / MANUAL")
 
 
-class StudentCheckinRequest(BaseModel):
-    checkin_code: Optional[str] = Field(default=None, description="6 位现场签到口令码")
-    code: Optional[str] = Field(default=None, description="兼容字段：6 位口令码")
+class StudentCheckinRequest(_SanitizedBaseModel):
+    checkin_code: Optional[str] = Field(default=None, max_length=20, description="6 位现场签到口令码")
+    code: Optional[str] = Field(default=None, max_length=20, description="兼容字段：6 位口令码")
 
 
-class SaveActivitySummaryRequest(BaseModel):
-    actual_participants: Optional[int] = Field(default=None, ge=0, description="实际到场人数")
-    attendance_rate: Optional[float] = Field(default=None, ge=0.0, le=100.0, description="实际出勤率（%）")
-    actual_expense: float = Field(default=0.0, ge=0.0, description="实际决算支出（元）")
-    satisfaction_score: float = Field(default=4.9, ge=0.0, le=5.0, description="满意度均分（5.0制）")
+class SaveActivitySummaryRequest(_SanitizedBaseModel):
+    actual_participants: Optional[int] = Field(default=None, ge=0, le=5000, description="实际到场人数")
+    attendance_rate: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        allow_inf_nan=False,
+        description="实际出勤率（%）",
+    )
+    actual_expense: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1000000.0,
+        allow_inf_nan=False,
+        description="实际决算支出（元）",
+    )
+    satisfaction_score: float = Field(
+        default=4.9,
+        ge=0.0,
+        le=5.0,
+        allow_inf_nan=False,
+        description="满意度均分（5.0制）",
+    )
     highlights: str = Field(..., min_length=2, max_length=255, description="核心亮点摘要")
-    summary_content: str = Field(..., min_length=2, description="复盘纪要正文")
+    summary_content: str = Field(..., min_length=2, max_length=20000, description="复盘纪要正文")
     attachment_name: Optional[str] = Field(default=None, max_length=150, description="归档附件名")
 
 
-_AUTO_CLOSE_TTL_SECONDS = 60.0
-_auto_close_lock = threading.Lock()
-_auto_close_last_run_at: Optional[float] = None
+class JoinWaitlistRequest(_SanitizedBaseModel):
+    queue_note: Optional[str] = Field(default=None, max_length=200, description="候补排队备注")
+    note: Optional[str] = Field(default=None, max_length=200, description="兼容字段：候补备注")
+    remark: Optional[str] = Field(default=None, max_length=200, description="兼容字段：候补备注")
 
 
-def _auto_close_expired_activities_safely(*, force: bool = False) -> bool:
-    """进程内 60 秒单调时钟 TTL 节流，避免高频只读列表请求每次触发写事务争抢行锁。"""
-    global _auto_close_last_run_at
+class ManualAttendanceAdjustRequest(_SanitizedBaseModel):
+    attendance_status: str = Field(..., max_length=20, description="考勤状态：PRESENT / LATE / LEAVE / ABSENT")
+    remark: Optional[str] = Field(default=None, max_length=180, description="手动补录或结算纠偏原因（不少于 2 字）")
+    operator_note: Optional[str] = Field(default=None, max_length=180, description="兼容字段：操作说明")
+
+
+class ExtendCheckinSessionRequest(_SanitizedBaseModel):
+    minutes: int = Field(default=15, ge=5, le=60, description="延长签到有效时长（5~60 分钟，默认 15）")
+
+
+_ACTIVITY_CATEGORY_CACHE_TTL_SECONDS = 120.0
+_activity_category_cache_lock = threading.Lock()
+_activity_category_cache_at: Optional[float] = None
+_activity_category_cache_rows: Optional[List[Dict[str, Any]]] = None
+
+
+def _get_cached_activity_categories() -> List[Dict[str, Any]]:
+    """进程内 120 秒线程安全缓存活动分类字典表（仅 5 行静态配置），避免列表高频重复查询。"""
+    global _activity_category_cache_at, _activity_category_cache_rows
     now = time.monotonic()
-    with _auto_close_lock:
-        prev_run_at = _auto_close_last_run_at
+    with _activity_category_cache_lock:
         if (
-            not force
-            and prev_run_at is not None
-            and (now - prev_run_at) < _AUTO_CLOSE_TTL_SECONDS
+            _activity_category_cache_rows is not None
+            and _activity_category_cache_at is not None
+            and (now - _activity_category_cache_at) < _ACTIVITY_CATEGORY_CACHE_TTL_SECONDS
         ):
-            return False
-        _auto_close_last_run_at = now
+            return [dict(row) for row in _activity_category_cache_rows]
 
-    try:
-        call_proc(
-            "sp_auto_close_expired_activities",
-            (),
-            out_count=2,
-            tag="惰性巡检归档已过期活动（60s 节流）",
-        )
-        return True
-    except Exception:
-        with _auto_close_lock:
-            if _auto_close_last_run_at == now:
-                _auto_close_last_run_at = prev_run_at
-        return False
+    rows = query_all(
+        """
+        SELECT category_id, category_name, category_code, default_points, badge_color, sort_order
+        FROM activity_category
+        ORDER BY sort_order ASC, category_id ASC
+        """,
+        tag="查询活动分类字典列表（120s 缓存回填）",
+    )
+    with _activity_category_cache_lock:
+        _activity_category_cache_rows = [dict(row) for row in rows]
+        _activity_category_cache_at = time.monotonic()
+    return [dict(row) for row in rows]
 
 
 def _get_activity_for_class(
@@ -232,6 +315,11 @@ def _validate_and_resolve_budget_id(
 ) -> Optional[int]:
     if raw_budget_id in (None, "", 0, "0"):
         return None
+    if isinstance(raw_budget_id, bool):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="关联预算 ID 必须为正整数",
+        )
     try:
         budget_id_val = int(raw_budget_id)
     except (TypeError, ValueError) as exc:
@@ -239,6 +327,11 @@ def _validate_and_resolve_budget_id(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="关联预算 ID 必须为整数",
         ) from exc
+    if budget_id_val <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="关联预算 ID 必须为正整数",
+        )
 
     bgt_row = query_one(
         """
@@ -330,12 +423,247 @@ def _decorate_session_for_user(
     copied["my_attendance_status"] = my_rec["attendance_status"] if my_rec else None
     copied["my_checkin_time"] = my_rec["checkin_time"] if my_rec else None
     copied["my_points_awarded"] = my_rec["points_awarded"] if my_rec else 0
+    copied["my_checkin_note"] = my_rec.get("operator_note") if my_rec else None
     if mask_code:
         copied["checkin_code"] = None
         copied["demo_code_hint"] = None
     elif copied.get("checkin_code"):
         copied["demo_code_hint"] = f"现场大屏签到口令：{copied['checkin_code']}"
     return copied
+
+
+def _extract_my_checkin_note(
+    act_sessions: List[Dict[str, Any]],
+    my_chk_map: Dict[int, Dict[str, Any]],
+    active_raw: Optional[Dict[str, Any]],
+    latest_raw: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    for candidate in (active_raw, latest_raw):
+        if candidate and int(candidate["session_id"]) in my_chk_map:
+            return my_chk_map[int(candidate["session_id"])].get("operator_note")
+    for s_row in act_sessions:
+        sid_key = int(s_row["session_id"])
+        if sid_key in my_chk_map:
+            return my_chk_map[sid_key].get("operator_note")
+    return None
+
+
+def _calc_attendance_points(attendance_status: str, reward_points: int) -> int:
+    """与 sp_settle_activity_attendance 保持 100% 一致的考勤积分核算规则。"""
+    pts = max(0, int(reward_points or 0))
+    if pts <= 0:
+        return 0
+    st = (attendance_status or "").strip().upper()
+    if st == "PRESENT":
+        return pts
+    if st == "LATE":
+        return max(pts // 2, 1)
+    return 0
+
+
+def _fetch_waitlist_summary_for_activities(
+    activity_ids: List[int],
+    student_id: Optional[int],
+) -> Tuple[Dict[int, int], Dict[int, Dict[str, Any]]]:
+    """单条 SQL 批量查询命中活动的 WAITING 候补人数及当前学生的候补状态与队列排位。"""
+    if not activity_ids:
+        return {}, {}
+    in_placeholders = sql_in_placeholders(len(activity_ids))
+    ids_tuple = tuple(activity_ids)
+    count_map: Dict[int, int] = {}
+    my_wl_map: Dict[int, Dict[str, Any]] = {}
+    try:
+        if student_id:
+            sid_int = int(student_id)
+            rows = query_all(
+                f"""
+                SELECT
+                    activity_id,
+                    waitlist_id,
+                    student_id,
+                    waitlist_status,
+                    joined_at
+                FROM activity_waitlist
+                WHERE activity_id IN ({in_placeholders})
+                  AND (waitlist_status = 'WAITING' OR student_id = %s)
+                ORDER BY activity_id ASC, joined_at ASC, waitlist_id ASC
+                """,
+                (*ids_tuple, sid_int),
+                tag="单次查询命中活动的候补队列并内存聚合人数与本人排位",
+            )
+            fallback_self_rows: Dict[int, Dict[str, Any]] = {}
+            for r in rows:
+                aid = int(r["activity_id"])
+                st_upper = str(r.get("waitlist_status") or "").upper()
+                row_sid = int(r["student_id"])
+                if st_upper == "WAITING":
+                    pos = count_map.get(aid, 0) + 1
+                    count_map[aid] = pos
+                    if row_sid == sid_int and aid not in my_wl_map:
+                        my_wl_map[aid] = {
+                            "waitlist_status": r.get("waitlist_status"),
+                            "queue_pos": pos,
+                        }
+                elif row_sid == sid_int:
+                    prev = fallback_self_rows.get(aid)
+                    if prev is None or to_int(r.get("waitlist_id")) > to_int(prev.get("waitlist_id")):
+                        fallback_self_rows[aid] = r
+            for aid, r in fallback_self_rows.items():
+                if aid not in my_wl_map:
+                    my_wl_map[aid] = {
+                        "waitlist_status": r.get("waitlist_status"),
+                        "queue_pos": None,
+                    }
+        else:
+            cnt_rows = query_all(
+                f"""
+                SELECT activity_id, COUNT(*) AS waitlist_count
+                FROM activity_waitlist
+                WHERE activity_id IN ({in_placeholders})
+                  AND waitlist_status = 'WAITING'
+                GROUP BY activity_id
+                """,
+                ids_tuple,
+                tag="按命中活动集合统计当前 WAITING 候补队列人数",
+            )
+            count_map = {int(r["activity_id"]): to_int(r.get("waitlist_count")) for r in cnt_rows}
+    except Exception as exc:
+        logger.warning("批量查询活动候补队列统计失败，降级为空映射: %s", exc)
+        return {}, {}
+    return count_map, my_wl_map
+
+
+def _fetch_waitlist_roster_and_self(
+    activity_id: int,
+    student_id: Optional[int] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[int]]:
+    """仅管理角色（班委/教师）可读：单次查询同时返回候补排位名册与本人候补态，省去重复查表。"""
+    try:
+        if student_id:
+            sid_int: Optional[int] = int(student_id)
+            rows = query_all(
+                """
+                SELECT
+                    aw.waitlist_id,
+                    aw.student_id,
+                    aw.waitlist_status,
+                    s.student_no,
+                    s.real_name,
+                    s.real_name AS student_name,
+                    s.dorm_room,
+                    s.avatar_color,
+                    aw.queue_note,
+                    aw.joined_at
+                FROM activity_waitlist aw
+                JOIN student s ON s.student_id = aw.student_id
+                WHERE aw.activity_id = %s
+                  AND (aw.waitlist_status = 'WAITING' OR aw.student_id = %s)
+                ORDER BY aw.joined_at ASC, aw.waitlist_id ASC
+                """,
+                (activity_id, sid_int),
+                tag="管理视角单次查询活动候补排位名册并复用计算本人候补态",
+            )
+        else:
+            sid_int = None
+            rows = query_all(
+                """
+                SELECT
+                    aw.waitlist_id,
+                    aw.student_id,
+                    aw.waitlist_status,
+                    s.student_no,
+                    s.real_name,
+                    s.real_name AS student_name,
+                    s.dorm_room,
+                    s.avatar_color,
+                    aw.queue_note,
+                    aw.joined_at
+                FROM activity_waitlist aw
+                JOIN student s ON s.student_id = aw.student_id
+                WHERE aw.activity_id = %s
+                  AND aw.waitlist_status = 'WAITING'
+                ORDER BY aw.joined_at ASC, aw.waitlist_id ASC
+                """,
+                (activity_id,),
+                tag="管理视角查询活动满员候补排位名册",
+            )
+
+        roster: List[Dict[str, Any]] = []
+        my_status: Optional[str] = None
+        my_pos: Optional[int] = None
+        fallback_self_row: Optional[Dict[str, Any]] = None
+
+        for r in rows:
+            st_upper = str(r.get("waitlist_status") or "").upper()
+            row_sid = int(r["student_id"])
+            if st_upper == "WAITING":
+                pos = len(roster) + 1
+                entry = {
+                    "queue_pos": pos,
+                    "waitlist_id": r["waitlist_id"],
+                    "student_id": r["student_id"],
+                    "student_no": r["student_no"],
+                    "real_name": r["real_name"],
+                    "student_name": r["student_name"],
+                    "dorm_room": r["dorm_room"],
+                    "avatar_color": r["avatar_color"],
+                    "queue_note": r["queue_note"],
+                    "joined_at": r["joined_at"],
+                }
+                roster.append(entry)
+                if sid_int is not None and row_sid == sid_int and my_status is None:
+                    my_status = r.get("waitlist_status")
+                    my_pos = pos
+            elif sid_int is not None and row_sid == sid_int:
+                if fallback_self_row is None or to_int(r.get("waitlist_id")) > to_int(fallback_self_row.get("waitlist_id")):
+                    fallback_self_row = r
+
+        if my_status is None and fallback_self_row is not None:
+            my_status = fallback_self_row.get("waitlist_status")
+            my_pos = None
+
+        return roster, my_status, my_pos
+    except Exception as exc:
+        logger.warning("查询活动候补排位名册失败 (activity_id=%s)，降级为空列表: %s", activity_id, exc)
+        return [], None, None
+
+
+def _fetch_waitlist_roster_for_activity(activity_id: int) -> List[Dict[str, Any]]:
+    """兼容封装：仅返回 WAITING 候补排位名册。"""
+    roster, _, _ = _fetch_waitlist_roster_and_self(activity_id, student_id=None)
+    return roster
+
+
+def _try_promote_waitlist_in_tx(tx: Any, activity_id: int) -> Tuple[Optional[int], Optional[int]]:
+    """在同一事务内安全调用 sp_promote_waitlist_safe，遇未安装或异常通过 SAVEPOINT 优雅降级。"""
+    sp_name = "sp_waitlist_promote_guard"
+    try:
+        with tx.cursor() as cur:
+            cur.execute(f"SAVEPOINT {sp_name}")
+        proc_res = tx.call_proc(
+            "sp_promote_waitlist_safe",
+            (activity_id,),
+            out_count=2,
+            tag="SP_PROMOTE_WAITLIST",
+        )
+        try:
+            with tx.cursor() as cur:
+                cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+        except Exception as exc:
+            logger.warning("释放候补递补保存点 %s 失败 (activity_id=%s): %s", sp_name, activity_id, exc)
+        out_vals = proc_res.get("out", [None, None]) if isinstance(proc_res, dict) else [None, None]
+        promoted_stu = to_int(out_vals[0]) if (len(out_vals) > 0 and out_vals[0] is not None) else None
+        promoted_wl = to_int(out_vals[1]) if (len(out_vals) > 1 and out_vals[1] is not None) else None
+        return promoted_stu, promoted_wl
+    except Exception as exc:
+        logger.warning("事务内候补顺位递补失败 (activity_id=%s)，回滚至保存点降级: %s", activity_id, exc)
+        try:
+            with tx.cursor() as cur:
+                cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+        except Exception as rb_exc:
+            logger.warning("回滚或释放候补递补保存点 %s 失败 (activity_id=%s): %s", sp_name, activity_id, rb_exc)
+        return None, None
 
 
 def _apply_student_budget_mask(item: Dict[str, Any], is_student_only: bool) -> Dict[str, Any]:
@@ -348,33 +676,32 @@ def _apply_student_budget_mask(item: Dict[str, Any], is_student_only: bool) -> D
 
 @router.get("", summary="获取本班活动列表与分类字典")
 def list_activities(
-    status_filter: Optional[str] = Query(default=None, alias="status", description="OPEN/FULL/ENDED/CANCELLED"),
-    category_id: Optional[int] = Query(default=None, ge=1, description="活动分类 ID"),
-    keyword: Optional[str] = Query(default=None, description="标题/地点/副标题模糊搜索"),
+    status_filter: Optional[str] = Query(default=None, alias="status", max_length=32, description="OPEN/FULL/ENDED/CANCELLED"),
+    category_id: Optional[int] = Query(default=None, ge=1, le=100000, description="活动分类 ID"),
+    keyword: Optional[str] = Query(default=None, max_length=120, description="标题/地点/副标题模糊搜索"),
     limit: int = Query(default=200, ge=1, le=500, description="单页返回条数上限（默认 200 兼容全量视图）"),
-    offset: int = Query(default=0, ge=0, description="分页偏移量"),
+    offset: int = Query(default=0, ge=0, le=100000, description="分页偏移量"),
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    _auto_close_expired_activities_safely()
+    auto_close_expired_activities_throttled()
 
     class_id = resolve_user_class_id(user)
     student_id = user.get("student_id")
     is_student_only = str(user.get("role") or "").upper() == "STUDENT"
 
-    categories = query_all(
-        """
-        SELECT category_id, category_name, category_code, default_points, badge_color, sort_order
-        FROM activity_category
-        ORDER BY sort_order ASC, category_id ASC
-        """,
-        tag="查询活动分类字典列表",
-    )
+    categories = _get_cached_activity_categories()
 
     where_clauses = ["class_id = %s"]
     params: List[Any] = [class_id]
 
-    status_norm = normalize_filter(status_filter)
+    status_clean = _reject_control_chars(status_filter, "活动状态筛选")
+    status_norm = normalize_filter(status_clean)
     if status_norm:
+        if status_norm not in _VALID_ACTIVITY_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="活动状态筛选参数不合法，可选值：OPEN / FULL / ENDED / CANCELLED",
+            )
         where_clauses.append("activity_status = %s")
         params.append(status_norm)
 
@@ -382,18 +709,31 @@ def list_activities(
         where_clauses.append("category_id = %s")
         params.append(category_id)
 
-    kw_clean = first_non_empty(keyword)
+    kw_clean = first_non_empty(_reject_control_chars(keyword, "搜索关键词"))
     if kw_clean:
         kw = escape_like_pattern(kw_clean)
-        where_clauses.append(
-            "(title LIKE %s OR COALESCE(subtitle, '') LIKE %s OR location LIKE %s OR COALESCE(cover_tag, '') LIKE %s)"
+        # 2 字符以上安全关键词优先命中 ngram 全文索引 ft_activity_search 再用 LIKE 精筛；单字或特殊符号自动回退 LIKE
+        use_fulltext = (
+            len(kw_clean) >= 2
+            and bool(_FT_SAFE_TOKEN_RE.fullmatch(kw_clean))
+            and kw_clean.lower() not in _INNODB_FT_STOPWORDS
         )
-        params.extend([kw, kw, kw, kw])
+        if use_fulltext:
+            where_clauses.append(
+                "MATCH(title, subtitle, location, description) AGAINST (%s IN BOOLEAN MODE) "
+                "AND (title LIKE %s OR COALESCE(subtitle, '') LIKE %s OR location LIKE %s OR COALESCE(cover_tag, '') LIKE %s)"
+            )
+            params.extend([f'"{kw_clean}"', kw, kw, kw, kw])
+        else:
+            where_clauses.append(
+                "(title LIKE %s OR COALESCE(subtitle, '') LIKE %s OR location LIKE %s OR COALESCE(cover_tag, '') LIKE %s)"
+            )
+            params.extend([kw, kw, kw, kw])
 
     where_sql = " AND ".join(where_clauses)
-    activities = query_all(
+    activities_raw = query_all(
         f"""
-        SELECT {_ACTIVITY_OVERVIEW_COLUMNS}
+        SELECT {_ACTIVITY_OVERVIEW_COLUMNS}, COUNT(*) OVER() AS _total_count
         FROM v_activity_overview
         WHERE {where_sql}
         ORDER BY
@@ -408,27 +748,34 @@ def list_activities(
         LIMIT %s OFFSET %s
         """,
         (*params, limit, offset),
-        tag="查询视图 v_activity_overview 获取本班活动分页列表",
+        tag="窗口函数查询视图 v_activity_overview 获取本班活动分页列表与总数",
     )
 
-    if offset == 0 and len(activities) < limit:
-        total_count = len(activities)
+    if activities_raw:
+        total_count = to_int(activities_raw[0].get("_total_count"))
+        activities = [{k: v for k, v in row.items() if k != "_total_count"} for row in activities_raw]
+    elif offset == 0:
+        total_count = 0
+        activities = []
     else:
         count_row = query_one(
             f"SELECT COUNT(*) AS total FROM activity WHERE {where_sql}",
             tuple(params),
-            tag="统计符合筛选条件的本班活动总数",
+            tag="统计越界分页下符合筛选条件的本班活动总数",
         )
-        total_count = to_int(count_row.get("total")) if count_row else len(activities)
+        total_count = to_int(count_row.get("total")) if count_row else 0
+        activities = []
 
     hit_activity_ids: List[int] = [int(a["activity_id"]) for a in activities]
     my_reg_map: Dict[int, Dict[str, Any]] = {}
     my_chk_map: Dict[int, Dict[str, Any]] = {}
     sessions_by_act: Dict[int, List[Dict[str, Any]]] = {}
     summary_by_act: Dict[int, Dict[str, Any]] = {}
+    waitlist_count_map: Dict[int, int] = {}
+    my_waitlist_map: Dict[int, Dict[str, Any]] = {}
 
     if hit_activity_ids:
-        in_placeholders = ", ".join(["%s"] * len(hit_activity_ids))
+        in_placeholders = sql_in_placeholders(len(hit_activity_ids))
         hit_ids_tuple = tuple(hit_activity_ids)
 
         # 单次 CTE 仅按当前页命中活动集合裁剪签到场次及考勤统计，避免全班全量拉取
@@ -484,7 +831,13 @@ def list_activities(
         )
         summary_by_act = {int(sm["activity_id"]): sm for sm in all_summaries}
 
+        # 教师视角无个人候补状态需求，直接复用 v_activity_overview.waitlist_count 省去 1 次 DB 往返
         if student_id:
+            waitlist_count_map, my_waitlist_map = _fetch_waitlist_summary_for_activities(
+                hit_activity_ids,
+                int(student_id),
+            )
+
             my_regs = query_all(
                 f"""
                 SELECT activity_id, reg_status, apply_remark, registered_at
@@ -497,17 +850,19 @@ def list_activities(
             )
             my_reg_map = {int(r["activity_id"]): r for r in my_regs}
 
-            if all_sessions:
+            session_ids = [int(s["session_id"]) for s in all_sessions]
+            if session_ids:
+                sess_placeholders = sql_in_placeholders(len(session_ids))
                 my_chks = query_all(
                     f"""
-                    SELECT cr.session_id, cr.attendance_status, cr.checkin_time, cr.points_awarded
-                    FROM checkin_record cr
-                    JOIN checkin_session cs ON cs.session_id = cr.session_id
-                    WHERE cr.student_id = %s
-                      AND cs.activity_id IN ({in_placeholders})
+                    SELECT session_id, attendance_status, checkin_time,
+                           points_awarded, operator_note
+                    FROM checkin_record
+                    WHERE student_id = %s
+                      AND session_id IN ({sess_placeholders})
                     """,
-                    (student_id, *hit_activity_ids),
-                    tag="按命中活动集合查询当前登录学生的考勤签到记录映射",
+                    (student_id, *session_ids),
+                    tag="按命中场次集合单表查询当前登录学生的考勤签到记录映射",
                 )
                 my_chk_map = {int(c["session_id"]): c for c in my_chks}
 
@@ -531,12 +886,14 @@ def list_activities(
     for act in activities:
         aid = int(act["activity_id"])
         my_reg = my_reg_map.get(aid)
+        my_wl = my_waitlist_map.get(aid)
         act_sessions = sessions_by_act.get(aid, [])
 
         active_raw = next((s for s in act_sessions if _is_open_session(s)), None)
         latest_raw = act_sessions[0] if act_sessions else None
         active_session = _decorate_session_for_user(active_raw, my_chk_map, mask_code=is_student_only)
         active_expires_at, active_remaining_seconds = _extract_active_session_countdown(active_session)
+        my_checkin_note = _extract_my_checkin_note(act_sessions, my_chk_map, active_raw, latest_raw)
 
         raw_bgt_id = act.get("budget_id")
         planned_amt = (
@@ -551,6 +908,14 @@ def list_activities(
             "my_reg_status": my_reg["reg_status"] if my_reg else None,
             "my_reg_remark": my_reg["apply_remark"] if my_reg else None,
             "my_registered_at": my_reg["registered_at"] if my_reg else None,
+            "my_checkin_note": my_checkin_note,
+            "waitlist_count": (
+                waitlist_count_map.get(aid, 0)
+                if student_id
+                else to_int(act.get("waitlist_count"), 0)
+            ),
+            "my_waitlist_status": my_wl["waitlist_status"] if my_wl else None,
+            "my_waitlist_position": my_wl["queue_pos"] if my_wl else None,
             "active_session": active_session,
             "active_session_expires_at": active_expires_at,
             "active_session_remaining_seconds": active_remaining_seconds,
@@ -579,7 +944,7 @@ def list_activities(
 def list_activity_summaries(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    _auto_close_expired_activities_safely()
+    auto_close_expired_activities_throttled()
 
     class_id = resolve_user_class_id(user)
     is_student_only = str(user.get("role") or "").upper() == "STUDENT"
@@ -655,7 +1020,7 @@ def get_activity_detail(
     is_student_only = str(user.get("role") or "").upper() == "STUDENT"
 
     activity = query_one(
-        f"SELECT {_ACTIVITY_OVERVIEW_COLUMNS} FROM v_activity_overview WHERE activity_id = %s",
+        f"SELECT {_ACTIVITY_OVERVIEW_COLUMNS}, budget_planned_amount FROM v_activity_overview WHERE activity_id = %s",
         (activity_id,),
         tag="查询视图 v_activity_overview 获取单场活动概况",
     )
@@ -666,15 +1031,19 @@ def get_activity_detail(
         )
     ensure_same_class(activity.get("class_id"), user, _CROSS_CLASS_FORBIDDEN_MSG)
 
+    view_budget_planned = activity.pop("budget_planned_amount", None)
     planned_amount: Any = None
     if not is_student_only and activity.get("budget_id") is not None:
-        bgt_row = query_one(
-            "SELECT planned_amount FROM fund_budget WHERE budget_id = %s",
-            (int(activity["budget_id"]),),
-            tag="查询活动挂靠专项预算核定额度",
-        )
-        if bgt_row:
-            planned_amount = bgt_row.get("planned_amount")
+        if view_budget_planned is not None:
+            planned_amount = view_budget_planned
+        else:
+            bgt_row = query_one(
+                "SELECT planned_amount FROM fund_budget WHERE budget_id = %s",
+                (int(activity["budget_id"]),),
+                tag="查询活动挂靠专项预算核定额度",
+            )
+            if bgt_row:
+                planned_amount = bgt_row.get("planned_amount")
 
     # 隐私下推至 SQL：普通学生仅查询本人报名与考勤行，不拉取全班同学联系方式
     if is_student_only:
@@ -803,14 +1172,39 @@ def get_activity_detail(
         _decorate_session_for_user(s, my_chk_map, mask_code=is_student_only)
         for s in sessions_raw
     ]
+    active_raw = next((s for s in sessions_raw if _is_open_session(s)), None)
+    latest_raw = sessions_raw[0] if sessions_raw else None
     active_sess = next((s for s in sessions if _is_open_session(s)), None)
     active_expires_at, active_remaining_seconds = _extract_active_session_countdown(active_sess)
+    my_checkin_note = _extract_my_checkin_note(sessions_raw, my_chk_map, active_raw, latest_raw)
+
+    # 隐私不变量：仅 COMMITTEE/TEACHER 可查看全班候补排位名册，且单次查询直接复用计算 waitlist_count 与本人候补态
+    if is_student_only:
+        wl_count_map, my_wl_map = _fetch_waitlist_summary_for_activities(
+            [activity_id],
+            int(student_id) if student_id else None,
+        )
+        waitlist_count = wl_count_map.get(activity_id, 0)
+        my_wl = my_wl_map.get(activity_id)
+        my_waitlist_status = my_wl["waitlist_status"] if my_wl else None
+        my_waitlist_position = my_wl["queue_pos"] if my_wl else None
+        waitlist_roster: List[Dict[str, Any]] = []
+    else:
+        waitlist_roster, my_waitlist_status, my_waitlist_position = _fetch_waitlist_roster_and_self(
+            activity_id,
+            int(student_id) if student_id else None,
+        )
+        waitlist_count = len(waitlist_roster)
 
     activity_enriched = _apply_student_budget_mask(
         {
             **activity,
             "planned_amount": planned_amount,
             "my_reg_status": my_reg_status,
+            "my_checkin_note": my_checkin_note,
+            "waitlist_count": waitlist_count,
+            "my_waitlist_status": my_waitlist_status,
+            "my_waitlist_position": my_waitlist_position,
             "active_session": active_sess,
             "active_session_expires_at": active_expires_at,
             "active_session_remaining_seconds": active_remaining_seconds,
@@ -826,6 +1220,10 @@ def get_activity_detail(
         "sessions": sessions,
         "checkin_records": checkin_records,
         "summary": summary,
+        "waitlist_count": waitlist_count,
+        "my_waitlist_status": my_waitlist_status,
+        "my_waitlist_position": my_waitlist_position,
+        "waitlist_roster": waitlist_roster,
         "can_view_full_roster": not is_student_only,
     }
 
@@ -994,52 +1392,94 @@ def update_activity(
         else str(act.get("description") or "")
     )
 
-    curr_status = str(act.get("activity_status") or "OPEN").upper()
-    if curr_status in {"OPEN", "FULL"}:
-        new_status = "FULL" if curr_participants >= max_participants_val else "OPEN"
-    else:
-        new_status = curr_status
+    promoted_count = 0
+    with transaction(tag="TX_UPDATE_ACTIVITY") as tx:
+        locked_act = tx.query_one(
+            """
+            SELECT activity_id, class_id, max_participants, current_participants, activity_status
+            FROM activity
+            WHERE activity_id = %s
+            FOR UPDATE
+            """,
+            (activity_id,),
+            tag="LOCK_ACTIVITY_FOR_UPDATE",
+        )
+        if not locked_act:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"未找到班级活动 (activity_id={activity_id})",
+            )
+        ensure_same_class(locked_act.get("class_id"), user, _CROSS_CLASS_FORBIDDEN_MSG)
 
-    execute_write(
-        """
-        UPDATE activity
-        SET category_id = %s, budget_id = %s, title = %s, subtitle = %s,
-            location = %s, start_time = %s, end_time = %s, reg_deadline = %s,
-            max_participants = %s, reward_points = %s, is_mandatory = %s,
-            activity_status = %s, cover_tag = %s, description = %s
-        WHERE activity_id = %s
-        """,
-        (
-            category_id_val,
-            budget_id_val,
-            title,
-            subtitle_val,
-            location,
-            start_str,
-            end_str,
-            reg_deadline_str,
-            max_participants_val,
-            reward_pts,
-            is_mandatory_flag,
-            new_status,
-            cover_tag_val,
-            desc_text,
-            activity_id,
-        ),
-        tag="UPDATE_ACTIVITY",
-    )
+        old_max_participants = to_int(locked_act.get("max_participants"))
+        locked_curr_participants = to_int(locked_act.get("current_participants"))
+        if max_participants_val < locked_curr_participants:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"最大报名名额（{max_participants_val}）不能小于当前已报名人数（{locked_curr_participants}）",
+            )
+
+        locked_status = str(locked_act.get("activity_status") or "OPEN").upper()
+        if locked_status in {"OPEN", "FULL"}:
+            new_status = "FULL" if locked_curr_participants >= max_participants_val else "OPEN"
+        else:
+            new_status = locked_status
+
+        tx.execute_write(
+            """
+            UPDATE activity
+            SET category_id = %s, budget_id = %s, title = %s, subtitle = %s,
+                location = %s, start_time = %s, end_time = %s, reg_deadline = %s,
+                max_participants = %s, reward_points = %s, is_mandatory = %s,
+                activity_status = %s, cover_tag = %s, description = %s
+            WHERE activity_id = %s
+            """,
+            (
+                category_id_val,
+                budget_id_val,
+                title,
+                subtitle_val,
+                location,
+                start_str,
+                end_str,
+                reg_deadline_str,
+                max_participants_val,
+                reward_pts,
+                is_mandatory_flag,
+                new_status,
+                cover_tag_val,
+                desc_text,
+                activity_id,
+            ),
+            tag="UPDATE_ACTIVITY",
+        )
+
+        # 活动名额扩容且处于 OPEN/FULL 状态时，按扩容空位数自动顺位递补候补队列
+        delta = max_participants_val - old_max_participants
+        if delta > 0 and locked_status in {"OPEN", "FULL"}:
+            for _ in range(delta):
+                promoted_stu, _ = _try_promote_waitlist_in_tx(tx, activity_id)
+                if promoted_stu is None:
+                    break
+                promoted_count += 1
 
     updated = query_one(
         f"SELECT {_ACTIVITY_OVERVIEW_COLUMNS} FROM v_activity_overview WHERE activity_id = %s",
         (activity_id,),
         tag="回读编辑后的班级活动概况",
     )
+    final_status = str(updated.get("activity_status") or new_status) if updated else new_status
 
     return {
         "activity_id": activity_id,
-        "activity_status": new_status,
+        "activity_status": final_status,
+        "promoted_count": promoted_count,
         "activity": updated,
-        "message": f"班级活动《{title}》信息已更新",
+        "message": (
+            f"班级活动《{title}》信息已更新，扩容名额已自动递补 {promoted_count} 位候补同学"
+            if promoted_count > 0
+            else f"班级活动《{title}》信息已更新"
+        ),
     }
 
 
@@ -1140,13 +1580,14 @@ def register_activity(
     }
 
 
-@router.post("/{activity_id}/cancel", summary="学生取消活动报名并释放名额")
+@router.post("/{activity_id}/cancel", summary="学生取消活动报名并释放名额（满员候补自动递补）")
 def cancel_activity_registration(
     activity_id: int,
     user: Dict[str, Any] = Depends(require_student_or_committee),
 ) -> Dict[str, Any]:
     student_id = require_actor_id(user, "student_id", _STUDENT_ID_REQUIRED_MSG)
 
+    waitlist_promoted = False
     # 并发锁序不变量：与 sp_register_activity_safe 严格一致，先锁 activity 再更新 activity_registration 防死锁
     with transaction(tag="TX_CANCEL_ACTIVITY_REG") as tx:
         locked_act = tx.query_one(
@@ -1176,13 +1617,222 @@ def cancel_activity_registration(
                 detail="未找到您在该活动下的有效报名记录（可能尚未报名或已取消）",
             )
 
+        # 同一事务内安全触发满员候补首位自动递补（严禁对外泄露被递补同学姓名或学号）
+        promoted_stu, _ = _try_promote_waitlist_in_tx(tx, activity_id)
+        waitlist_promoted = promoted_stu is not None
+
     updated = _fetch_activity_slot_snapshot(activity_id, "退报后回读活动名额释放结果")
     return {
         "activity_id": activity_id,
         "student_id": student_id,
         "reg_status": "CANCELLED",
+        "waitlist_promoted": waitlist_promoted,
         "activity": updated,
-        "message": "已取消活动报名，名额已自动释放",
+        "message": (
+            "已取消活动报名，空出名额已自动顺位递补"
+            if waitlist_promoted
+            else "已取消活动报名，名额已自动释放"
+        ),
+    }
+
+
+@router.post("/{activity_id}/waitlist", summary="活动满员时学生加入候补队列")
+def join_activity_waitlist(
+    activity_id: int,
+    body: Optional[JoinWaitlistRequest] = Body(default=None),
+    user: Dict[str, Any] = Depends(require_student_or_committee),
+) -> Dict[str, Any]:
+    student_id = require_actor_id(user, "student_id", _STUDENT_ID_REQUIRED_MSG)
+    queue_note = (
+        first_non_empty(body.queue_note, body.note, body.remark)
+        if body is not None
+        else ""
+    ) or None
+
+    # 锁序不变量：先锁 activity 再锁 activity_waitlist，防止与退报/扩容递补交叉死锁
+    with transaction(tag="TX_JOIN_ACTIVITY_WAITLIST") as tx:
+        locked_act = tx.query_one(
+            """
+            SELECT activity_id, class_id, title, activity_status, reg_deadline,
+                   max_participants, current_participants,
+                   CASE WHEN NOW() > reg_deadline THEN 1 ELSE 0 END AS is_reg_closed
+            FROM activity
+            WHERE activity_id = %s
+            FOR UPDATE
+            """,
+            (activity_id,),
+            tag="LOCK_ACTIVITY_FOR_WAITLIST",
+        )
+        if not locked_act:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"未找到班级活动 (activity_id={activity_id})",
+            )
+        ensure_same_class(locked_act.get("class_id"), user, _CROSS_CLASS_FORBIDDEN_MSG)
+
+        act_status = str(locked_act.get("activity_status") or "").upper()
+        if act_status == "OPEN":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"活动《{locked_act['title']}》仍有剩余名额，请直接报名而无需候补",
+            )
+        if act_status != "FULL":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"活动《{locked_act['title']}》当前状态为 {act_status}，不可加入候补队列",
+            )
+        if to_int(locked_act.get("is_reg_closed")) == 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"活动《{locked_act['title']}》已过报名截止时间，无法加入候补队列",
+            )
+
+        existing_reg = tx.query_one(
+            """
+            SELECT reg_id, reg_status
+            FROM activity_registration
+            WHERE activity_id = %s AND student_id = %s
+            LIMIT 1
+            """,
+            (activity_id, student_id),
+            tag="校验候补学生是否已正式报名该活动",
+        )
+        if existing_reg and str(existing_reg.get("reg_status") or "").upper() == "REGISTERED":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"您已正式报名活动《{locked_act['title']}》，无需重复加入候补队列",
+            )
+
+        existing_wl = tx.query_one(
+            """
+            SELECT waitlist_id, waitlist_status
+            FROM activity_waitlist
+            WHERE activity_id = %s AND student_id = %s
+            LIMIT 1
+            FOR UPDATE
+            """,
+            (activity_id, student_id),
+            tag="检查学生是否已有当前活动候补记录",
+        )
+        if existing_wl:
+            curr_wl_status = str(existing_wl.get("waitlist_status") or "").upper()
+            if curr_wl_status == "WAITING":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="您已在当前活动的候补队列中，请勿重复提交",
+                )
+            waitlist_id = int(existing_wl["waitlist_id"])
+            tx.execute_write(
+                """
+                UPDATE activity_waitlist
+                SET waitlist_status = 'WAITING',
+                    queue_note = %s,
+                    joined_at = NOW(),
+                    promoted_at = NULL,
+                    cancelled_at = NULL
+                WHERE waitlist_id = %s
+                """,
+                (queue_note, waitlist_id),
+                tag="REVIVE_ACTIVITY_WAITLIST_RECORD",
+            )
+        else:
+            waitlist_id = tx.execute_write(
+                """
+                INSERT INTO activity_waitlist (
+                    activity_id, student_id, waitlist_status, queue_note, joined_at
+                ) VALUES (
+                    %s, %s, 'WAITING', %s, NOW()
+                )
+                """,
+                (activity_id, student_id, queue_note),
+                tag="INSERT_ACTIVITY_WAITLIST_RECORD",
+            )
+
+        pos_row = tx.query_one(
+            """
+            WITH ranked AS (
+                SELECT
+                    waitlist_id,
+                    ROW_NUMBER() OVER (ORDER BY joined_at ASC, waitlist_id ASC) AS queue_pos,
+                    COUNT(*) OVER () AS waitlist_count
+                FROM activity_waitlist
+                WHERE activity_id = %s
+                  AND waitlist_status = 'WAITING'
+            )
+            SELECT queue_pos, waitlist_count
+            FROM ranked
+            WHERE waitlist_id = %s
+            """,
+            (activity_id, waitlist_id),
+            tag="计算新入队候补学生的实时排位与队列总人数",
+        ) or {}
+        queue_position = max(1, to_int(pos_row.get("queue_pos"), 1))
+        waitlist_count = max(1, to_int(pos_row.get("waitlist_count"), 1))
+
+    return {
+        "waitlist_id": waitlist_id,
+        "activity_id": activity_id,
+        "student_id": student_id,
+        "waitlist_status": "WAITING",
+        "queue_position": queue_position,
+        "my_waitlist_position": queue_position,
+        "waitlist_count": waitlist_count,
+        "message": f"已加入《{locked_act['title']}》候补队列，当前排位第 {queue_position} 位",
+    }
+
+
+@router.delete("/{activity_id}/waitlist", summary="学生主动退出活动候补队列")
+def leave_activity_waitlist(
+    activity_id: int,
+    user: Dict[str, Any] = Depends(require_student_or_committee),
+) -> Dict[str, Any]:
+    student_id = require_actor_id(user, "student_id", _STUDENT_ID_REQUIRED_MSG)
+
+    with transaction(tag="TX_LEAVE_ACTIVITY_WAITLIST") as tx:
+        locked_act = tx.query_one(
+            "SELECT activity_id, class_id, title FROM activity WHERE activity_id = %s FOR UPDATE",
+            (activity_id,),
+            tag="LOCK_ACTIVITY_FOR_WAITLIST_LEAVE",
+        )
+        if not locked_act:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"未找到班级活动 (activity_id={activity_id})",
+            )
+        ensure_same_class(locked_act.get("class_id"), user, _CROSS_CLASS_FORBIDDEN_MSG)
+
+        affected = tx.execute_write(
+            """
+            UPDATE activity_waitlist
+            SET waitlist_status = 'CANCELLED', cancelled_at = NOW()
+            WHERE activity_id = %s AND student_id = %s AND waitlist_status = 'WAITING'
+            """,
+            (activity_id, student_id),
+            tag="CANCEL_ACTIVITY_WAITLIST_RECORD",
+        )
+        if affected == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="未找到您在该活动下排队中的候补记录",
+            )
+
+        cnt_row = tx.query_one(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM activity_waitlist
+            WHERE activity_id = %s AND waitlist_status = 'WAITING'
+            """,
+            (activity_id,),
+            tag="回读退出候补后的队列剩余人数",
+        ) or {}
+        waitlist_count = to_int(cnt_row.get("cnt"))
+
+    return {
+        "activity_id": activity_id,
+        "student_id": student_id,
+        "waitlist_status": "CANCELLED",
+        "waitlist_count": waitlist_count,
+        "message": f"已退出《{locked_act['title']}》的候补队列",
     }
 
 
@@ -1397,6 +2047,419 @@ def settle_checkin_session(
         "leave_count": leave_count,
         "absent_count": absent_count,
         "message": "考勤结算与积分发放完成",
+    }
+
+
+@router.patch(
+    "/sessions/{session_id}/records/{student_id}",
+    summary="班委/教师现场手动点名补录与结算后考勤纠偏",
+)
+def adjust_session_attendance_record(
+    session_id: int,
+    student_id: int,
+    body: ManualAttendanceAdjustRequest,
+    user: Dict[str, Any] = Depends(require_roles("COMMITTEE", "TEACHER")),
+) -> Dict[str, Any]:
+    new_status = (body.attendance_status or "").strip().upper()
+    if new_status not in {"PRESENT", "LATE", "LEAVE", "ABSENT"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="考勤状态必须为 PRESENT（出席）、LATE（迟到）、LEAVE（请假）或 ABSENT（缺勤）",
+        )
+
+    raw_reason = first_non_empty(body.remark, body.operator_note)
+    if len(raw_reason) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请填写不少于 2 个字的手动点名或考勤纠偏原因",
+        )
+
+    operator_label = str(user.get("real_name") or user.get("name") or user.get("role") or "管理员")
+    note_text = f"[MANUAL·{operator_label}] {raw_reason}"[:200]
+
+    # 并发锁序不变量：严格按 activity -> checkin_session -> student -> checkin_record 顺序加排他锁
+    with transaction(tag="TX_MANUAL_ATTENDANCE_ADJUST") as tx:
+        sess_lookup = tx.query_one(
+            "SELECT session_id, activity_id FROM checkin_session WHERE session_id = %s",
+            (session_id,),
+            tag="定位待补录纠偏签到场次所属活动",
+        )
+        if not sess_lookup:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"签到场次不存在 (session_id={session_id})",
+            )
+        act_id = int(sess_lookup["activity_id"])
+
+        locked_act = tx.query_one(
+            """
+            SELECT activity_id, class_id, title, reward_points, activity_status
+            FROM activity
+            WHERE activity_id = %s
+            FOR UPDATE
+            """,
+            (act_id,),
+            tag="LOCK_ACTIVITY_FOR_ATTENDANCE_ADJUST",
+        )
+        if not locked_act:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"关联班级活动不存在 (activity_id={act_id})",
+            )
+        ensure_same_class(locked_act.get("class_id"), user, _CROSS_CLASS_FORBIDDEN_MSG)
+
+        locked_sess = tx.query_one(
+            """
+            SELECT session_id, activity_id, session_title, session_status, checkin_method
+            FROM checkin_session
+            WHERE session_id = %s
+            FOR UPDATE
+            """,
+            (session_id,),
+            tag="LOCK_SESSION_FOR_ATTENDANCE_ADJUST",
+        )
+        if not locked_sess:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"签到场次不存在 (session_id={session_id})",
+            )
+
+        locked_stu = tx.query_one(
+            """
+            SELECT student_id, class_id, student_no, real_name, activity_points, account_status
+            FROM student
+            WHERE student_id = %s
+            FOR UPDATE
+            """,
+            (student_id,),
+            tag="LOCK_STUDENT_FOR_ATTENDANCE_ADJUST",
+        )
+        if not locked_stu:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"目标学生不存在 (student_id={student_id})",
+            )
+        if int(locked_stu["class_id"]) != int(locked_act["class_id"]):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="目标学生不属于该活动所在班级，无法录入或纠偏考勤",
+            )
+
+        existing_rec = tx.query_one(
+            """
+            SELECT checkin_id, attendance_status, checkin_time, points_awarded, operator_note
+            FROM checkin_record
+            WHERE session_id = %s AND student_id = %s
+            FOR UPDATE
+            """,
+            (session_id, student_id),
+            tag="LOCK_CHECKIN_RECORD_FOR_ADJUST",
+        )
+
+        is_settled = str(locked_sess.get("session_status") or "").upper() in {"SETTLED", "CLOSED"}
+        reward_points = max(0, to_int(locked_act.get("reward_points"), 0))
+        old_status = existing_rec["attendance_status"] if existing_rec else None
+        old_awarded = to_int(existing_rec.get("points_awarded"), 0) if existing_rec else 0
+        old_stu_points = to_int(locked_stu.get("activity_points"), 0)
+
+        if is_settled:
+            new_awarded = _calc_attendance_points(new_status, reward_points)
+            points_delta = new_awarded - old_awarded
+            new_stu_points = max(0, old_stu_points + points_delta)
+            actual_delta = new_stu_points - old_stu_points
+            if points_delta != 0:
+                tx.execute_write(
+                    "UPDATE student SET activity_points = %s WHERE student_id = %s",
+                    (new_stu_points, student_id),
+                    tag="ADJUST_STUDENT_POINTS_ON_SETTLED_CHECKIN",
+                )
+        else:
+            new_awarded = 0
+            actual_delta = 0
+            new_stu_points = old_stu_points
+
+        is_present_like = new_status in {"PRESENT", "LATE"}
+        if existing_rec:
+            checkin_id = int(existing_rec["checkin_id"])
+            if is_present_like:
+                tx.execute_write(
+                    """
+                    UPDATE checkin_record
+                    SET attendance_status = %s,
+                        checkin_time = COALESCE(checkin_time, NOW()),
+                        points_awarded = %s,
+                        operator_note = %s
+                    WHERE checkin_id = %s
+                    """,
+                    (new_status, new_awarded, note_text, checkin_id),
+                    tag="MANUAL_UPDATE_CHECKIN_RECORD",
+                )
+            else:
+                tx.execute_write(
+                    """
+                    UPDATE checkin_record
+                    SET attendance_status = %s,
+                        checkin_time = NULL,
+                        points_awarded = %s,
+                        operator_note = %s
+                    WHERE checkin_id = %s
+                    """,
+                    (new_status, new_awarded, note_text, checkin_id),
+                    tag="MANUAL_UPDATE_CHECKIN_RECORD",
+                )
+        else:
+            if is_present_like:
+                checkin_id = tx.execute_write(
+                    """
+                    INSERT INTO checkin_record (
+                        session_id, student_id, attendance_status,
+                        checkin_time, points_awarded, operator_note
+                    ) VALUES (
+                        %s, %s, %s, NOW(), %s, %s
+                    )
+                    """,
+                    (session_id, student_id, new_status, new_awarded, note_text),
+                    tag="MANUAL_INSERT_CHECKIN_RECORD",
+                )
+            else:
+                checkin_id = tx.execute_write(
+                    """
+                    INSERT INTO checkin_record (
+                        session_id, student_id, attendance_status,
+                        checkin_time, points_awarded, operator_note
+                    ) VALUES (
+                        %s, %s, %s, NULL, %s, %s
+                    )
+                    """,
+                    (session_id, student_id, new_status, new_awarded, note_text),
+                    tag="MANUAL_INSERT_CHECKIN_RECORD",
+                )
+
+    return {
+        "checkin_id": checkin_id,
+        "session_id": session_id,
+        "activity_id": act_id,
+        "student_id": student_id,
+        "student_no": locked_stu["student_no"],
+        "real_name": locked_stu["real_name"],
+        "previous_status": old_status,
+        "attendance_status": new_status,
+        "checkin_method": "MANUAL",
+        "points_awarded": new_awarded,
+        "points_delta": actual_delta,
+        "student_activity_points": new_stu_points,
+        "session_status": locked_sess["session_status"],
+        "operator_note": note_text,
+        "remark": raw_reason,
+        "action": "UPDATED" if existing_rec else "INSERTED",
+        "message": (
+            f"已完成 {locked_stu['real_name']} 的结算后考勤纠偏（{new_status}），积分变动 {actual_delta:+d}"
+            if is_settled
+            else f"已完成 {locked_stu['real_name']} 的现场手动点名补录（{new_status}）"
+        ),
+    }
+
+
+@router.get(
+    "/sessions/{session_id}/live-board",
+    summary="获取现场签到投屏实时大屏看板数据（仅班委/教师）",
+)
+def get_session_live_board(
+    session_id: int,
+    user: Dict[str, Any] = Depends(require_roles("COMMITTEE", "TEACHER")),
+) -> Dict[str, Any]:
+    sess = query_one(
+        """
+        SELECT
+            cs.session_id,
+            cs.activity_id,
+            cs.session_title,
+            cs.checkin_code,
+            cs.session_status,
+            cs.valid_from AS opened_at,
+            cs.valid_until,
+            NOW() AS server_now,
+            GREATEST(TIMESTAMPDIFF(SECOND, NOW(), cs.valid_until), 0) AS remaining_seconds,
+            a.class_id,
+            a.title AS activity_title,
+            a.location
+        FROM checkin_session cs
+        JOIN activity a ON a.activity_id = cs.activity_id
+        WHERE cs.session_id = %s
+        """,
+        (session_id,),
+        tag="查询现场签到投屏大屏基础场次信息",
+    )
+    if not sess:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"签到场次不存在 (session_id={session_id})",
+        )
+    ensure_same_class(sess.get("class_id"), user, _CROSS_CLASS_FORBIDDEN_MSG)
+
+    act_id = int(sess["activity_id"])
+    stats = query_one(
+        """
+        SELECT
+            (SELECT COUNT(*)
+               FROM activity_registration
+              WHERE activity_id = %s AND reg_status = 'REGISTERED') AS expected_count,
+            COALESCE(SUM(CASE WHEN attendance_status = 'PRESENT' THEN 1 ELSE 0 END), 0) AS present_count,
+            COALESCE(SUM(CASE WHEN attendance_status = 'LATE' THEN 1 ELSE 0 END), 0) AS late_count,
+            COALESCE(SUM(CASE WHEN attendance_status = 'LEAVE' THEN 1 ELSE 0 END), 0) AS leave_count,
+            COALESCE(SUM(CASE WHEN attendance_status = 'ABSENT' THEN 1 ELSE 0 END), 0) AS absent_count
+        FROM checkin_record
+        WHERE session_id = %s
+        """,
+        (act_id, session_id),
+        tag="统计现场签到投屏大屏出勤汇总指标",
+    ) or {}
+
+    recent_rows = query_all(
+        """
+        SELECT
+            cr.checkin_id,
+            cr.student_id,
+            s.real_name,
+            RIGHT(s.student_no, 4) AS student_no_last4,
+            cr.attendance_status,
+            cr.checkin_time
+        FROM checkin_record cr
+        JOIN student s ON s.student_id = cr.student_id
+        WHERE cr.session_id = %s
+          AND cr.attendance_status IN ('PRESENT', 'LATE')
+        ORDER BY cr.checkin_time DESC, cr.checkin_id DESC
+        LIMIT 10
+        """,
+        (session_id,),
+        tag="查询现场签到投屏大屏最近 10 条签到流水",
+    )
+
+    expected_count = to_int(stats.get("expected_count"))
+    present_count = to_int(stats.get("present_count"))
+    late_count = to_int(stats.get("late_count"))
+    checked_in_count = present_count + late_count
+    checkin_rate = (
+        round(min(100.0, checked_in_count * 100.0 / expected_count), 2)
+        if expected_count > 0
+        else 0.0
+    )
+    is_active = str(sess.get("session_status") or "").upper() == "ACTIVE"
+    remaining_seconds = to_int(sess.get("remaining_seconds")) if is_active else 0
+
+    recent_checkins = [
+        {
+            "checkin_id": int(r["checkin_id"]),
+            "student_id": int(r["student_id"]),
+            "real_name": r["real_name"],
+            "student_name": r["real_name"],
+            "student_no_last4": str(r.get("student_no_last4") or ""),
+            "student_no_tail": str(r.get("student_no_last4") or ""),
+            "attendance_status": r["attendance_status"],
+            "checkin_time": r["checkin_time"],
+        }
+        for r in recent_rows
+    ]
+
+    return {
+        "session_id": int(sess["session_id"]),
+        "session_title": sess["session_title"],
+        "activity_id": act_id,
+        "activity_title": sess["activity_title"],
+        "location": sess["location"],
+        "checkin_code": sess["checkin_code"],
+        "session_status": sess["session_status"],
+        "opened_at": sess["opened_at"],
+        "valid_until": sess["valid_until"],
+        "server_now": sess["server_now"],
+        "remaining_seconds": remaining_seconds,
+        "expected_count": expected_count,
+        "present_count": present_count,
+        "late_count": late_count,
+        "leave_count": to_int(stats.get("leave_count")),
+        "absent_count": to_int(stats.get("absent_count")),
+        "checked_in_count": checked_in_count,
+        "checkin_rate": checkin_rate,
+        "recent_checkins": recent_checkins,
+    }
+
+
+@router.patch(
+    "/sessions/{session_id}/extend",
+    summary="延长进行中签到场次的有效截止时间（仅班委/教师）",
+)
+def extend_checkin_session(
+    session_id: int,
+    body: Optional[ExtendCheckinSessionRequest] = Body(default=None),
+    user: Dict[str, Any] = Depends(require_roles("COMMITTEE", "TEACHER")),
+) -> Dict[str, Any]:
+    minutes = int(body.minutes) if body is not None else 15
+    if minutes < 5 or minutes > 60:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="签到延长时长必须在 5 至 60 分钟之间",
+        )
+
+    with transaction(tag="TX_EXTEND_CHECKIN_SESSION") as tx:
+        sess = tx.query_one(
+            """
+            SELECT cs.session_id, cs.activity_id, cs.session_title,
+                   cs.session_status, cs.valid_from, cs.valid_until, a.class_id
+            FROM checkin_session cs
+            JOIN activity a ON a.activity_id = cs.activity_id
+            WHERE cs.session_id = %s
+            FOR UPDATE
+            """,
+            (session_id,),
+            tag="LOCK_SESSION_FOR_EXTEND",
+        )
+        if not sess:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"签到场次不存在 (session_id={session_id})",
+            )
+        ensure_same_class(sess.get("class_id"), user, _CROSS_CLASS_FORBIDDEN_MSG)
+
+        if str(sess.get("session_status") or "").upper() != "ACTIVE":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"签到场次「{sess['session_title']}」当前状态为 {sess['session_status']}，仅进行中场次可延时",
+            )
+
+        tx.execute_write(
+            """
+            UPDATE checkin_session
+            SET valid_until = DATE_ADD(GREATEST(valid_until, NOW()), INTERVAL %s MINUTE)
+            WHERE session_id = %s AND session_status = 'ACTIVE'
+            """,
+            (minutes, session_id),
+            tag="EXTEND_ACTIVE_CHECKIN_SESSION",
+        )
+
+        updated = tx.query_one(
+            """
+            SELECT
+                session_id, activity_id, session_title, checkin_code,
+                valid_from, valid_until, session_status,
+                NOW() AS server_now,
+                GREATEST(TIMESTAMPDIFF(SECOND, NOW(), valid_until), 0) AS remaining_seconds
+            FROM checkin_session
+            WHERE session_id = %s
+            """,
+            (session_id,),
+            tag="回读延时后的签到场次截止时间",
+        ) or {}
+
+    return {
+        "session_id": session_id,
+        "activity_id": to_int(updated.get("activity_id"), to_int(sess.get("activity_id"))),
+        "extended_minutes": minutes,
+        "valid_until": updated.get("valid_until"),
+        "server_now": updated.get("server_now"),
+        "remaining_seconds": to_int(updated.get("remaining_seconds")),
+        "session_status": updated.get("session_status") or "ACTIVE",
+        "session": updated,
+        "message": f"签到场次「{sess['session_title']}」有效时长已顺延 {minutes} 分钟",
     }
 
 

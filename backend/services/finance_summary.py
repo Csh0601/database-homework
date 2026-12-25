@@ -2,12 +2,78 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Tuple
 
+import pymysql
 from fastapi import HTTPException, status
 
 from backend.db import query_all, query_one
 from backend.utils import to_float, to_int
+
+logger = logging.getLogger(__name__)
+
+_CLASS_FUND_ACCOUNT_COLS = """
+    cfa.account_id,
+    cfa.class_id,
+    cfa.manager_id,
+    cfa.account_name,
+    cfa.bank_or_channel,
+    cfa.current_balance,
+    cfa.total_income,
+    cfa.total_expense,
+    cfa.warning_threshold,
+    cfa.updated_at
+""".strip()
+
+_FUND_TRANSPARENCY_COLS = """
+    b.budget_id,
+    b.account_id,
+    b.account_name,
+    b.class_id,
+    b.term_name,
+    b.budget_title,
+    b.budget_category,
+    b.budget_desc,
+    b.planned_amount,
+    b.used_amount,
+    b.remaining_budget,
+    b.execution_rate_pct,
+    b.approval_status,
+    b.approval_comment,
+    b.approved_at,
+    b.applicant_committee_id,
+    b.applicant_name,
+    b.applicant_position,
+    b.approver_teacher_id,
+    b.approver_teacher_name,
+    b.approver_title,
+    b.approved_claim_count,
+    b.pending_claim_count,
+    b.account_current_balance,
+    b.account_total_income,
+    b.account_total_expense,
+    b.warning_threshold,
+    b.created_at
+""".strip()
+
+_EXPENSE_CLAIM_COLS = """
+    ec.claim_id,
+    ec.budget_id,
+    ec.applicant_id,
+    ec.auditor_teacher_id,
+    ec.claim_no,
+    ec.claim_title,
+    ec.claim_amount,
+    ec.invoice_no,
+    ec.vendor_name,
+    ec.expense_date,
+    ec.claim_reason,
+    ec.audit_status,
+    ec.audit_opinion,
+    ec.audited_at,
+    ec.created_at
+""".strip()
 
 _DASHBOARD_ACCOUNT_KEYS: Tuple[str, ...] = (
     "account_id",
@@ -62,9 +128,9 @@ def get_fund_account_and_identity(
 ) -> Dict[str, Any]:
     """查询班费专户并聚合不可篡改流水，完成账实相符三恒等式审计。"""
     account = query_one(
-        """
+        f"""
         SELECT
-            cfa.*,
+            {_CLASS_FUND_ACCOUNT_COLS},
             stu.real_name AS manager_name,
             stu.student_no AS manager_student_no,
             cm.position_name AS manager_position
@@ -162,30 +228,40 @@ def _query_with_quota_fallback(
     sql_template: str,
     params: Tuple[Any, ...],
     *,
+    primary_expr: str,
+    fallback_expr: str,
     primary_tag: str,
     fallback_tag: str,
 ) -> List[Dict[str, Any]]:
-    """优先调用存储函数 fn_budget_remaining_quota，不可用时回退差额表达式。"""
+    """优先直接读取 MySQL 8.0 虚拟生成列 remaining_amount（消除标量存储函数逐行回表），旧库仅在 1054 时回退差额表达式。"""
     try:
         return query_all(
-            sql_template.format(quota_expr="fn_budget_remaining_quota(b.budget_id)"),
+            sql_template.format(quota_expr=primary_expr),
             params,
             tag=primary_tag,
         )
-    except Exception:
+    except pymysql.err.MySQLError as exc:
+        err_code = exc.args[0] if exc.args else None
+        if err_code != 1054:
+            raise
+        logger.warning(
+            "虚拟生成列 remaining_amount 不可用 (MySQL 1054)，回退差额表达式查询: %s",
+            exc,
+        )
         return query_all(
-            sql_template.format(quota_expr="(b.planned_amount - b.used_amount)"),
+            sql_template.format(quota_expr=fallback_expr),
             params,
             tag=fallback_tag,
         )
 
 
 def fetch_management_budgets(class_id: int) -> List[Dict[str, Any]]:
-    sql_template = """
+    sql_template = f"""
         SELECT
-            b.*,
-            {quota_expr} AS fn_remaining_quota
+            {_FUND_TRANSPARENCY_COLS},
+            {{quota_expr}} AS fn_remaining_quota
         FROM v_class_fund_transparency b
+        JOIN fund_budget fb ON fb.budget_id = b.budget_id
         WHERE b.class_id = %s
         ORDER BY
             CASE b.approval_status
@@ -198,21 +274,23 @@ def fetch_management_budgets(class_id: int) -> List[Dict[str, Any]]:
     return _query_with_quota_fallback(
         sql_template,
         (class_id,),
-        primary_tag="查询视图 v_class_fund_transparency 及存储函数 fn_budget_remaining_quota",
+        primary_expr="fb.remaining_amount",
+        fallback_expr="(fb.planned_amount - fb.used_amount)",
+        primary_tag="查询视图 v_class_fund_transparency 并直读虚拟生成列 fb.remaining_amount（零 N+1）",
         fallback_tag="查询视图 v_class_fund_transparency 获取专项预算执行透视",
     )
 
 
 def fetch_claims_with_budget_risk(class_id: int) -> List[Dict[str, Any]]:
-    sql_template = """
+    sql_template = f"""
         SELECT
-            ec.*,
+            {_EXPENSE_CLAIM_COLS},
             b.budget_title,
             b.budget_category,
             b.planned_amount AS budget_planned_amount,
             b.used_amount AS budget_used_amount,
-            (b.planned_amount - b.used_amount) AS remaining_budget,
-            {quota_expr} AS fn_remaining_quota,
+            {{quota_expr}} AS remaining_budget,
+            {{quota_expr}} AS fn_remaining_quota,
             b.approval_status AS budget_approval_status,
             s.real_name AS applicant_name,
             s.student_no,
@@ -236,7 +314,9 @@ def fetch_claims_with_budget_risk(class_id: int) -> List[Dict[str, Any]]:
     claims_raw = _query_with_quota_fallback(
         sql_template,
         (class_id,),
-        primary_tag="联表查询支出报销单及 fn_budget_remaining_quota 剩余额度",
+        primary_expr="b.remaining_amount",
+        fallback_expr="(b.planned_amount - b.used_amount)",
+        primary_tag="联表查询支出报销单并直读虚拟生成列 b.remaining_amount（消除 fn N+1）",
         fallback_tag="联表查询支出报销申请单与挂靠专项预算额度",
     )
 
@@ -260,34 +340,42 @@ def fetch_claims_with_budget_risk(class_id: int) -> List[Dict[str, Any]]:
 def fetch_monthly_cashflow(class_id: int) -> List[Dict[str, Any]]:
     rows = query_all(
         """
+        WITH monthly AS (
+            SELECT
+                ft.trans_ym AS month,
+                ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE 0 END), 0.00), 2) AS income,
+                ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'EXPENSE' THEN ft.amount ELSE 0 END), 0.00), 2) AS expense
+            FROM class_fund_account cfa
+            JOIN fund_transaction ft ON ft.account_id = cfa.account_id
+            WHERE cfa.class_id = %s
+            GROUP BY ft.trans_ym
+        )
         SELECT
-            DATE_FORMAT(ft.trans_time, '%%Y-%%m') AS month,
-            ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'INCOME' THEN ft.amount ELSE 0 END), 0.00), 2) AS income,
-            ROUND(COALESCE(SUM(CASE WHEN ft.trans_type = 'EXPENSE' THEN ft.amount ELSE 0 END), 0.00), 2) AS expense
-        FROM fund_transaction ft
-        JOIN class_fund_account cfa ON cfa.account_id = ft.account_id
-        WHERE cfa.class_id = %s
-        GROUP BY DATE_FORMAT(ft.trans_time, '%%Y-%%m')
+            month,
+            income,
+            expense,
+            ROUND(income - expense, 2) AS net,
+            ROUND(
+                SUM(income - expense) OVER (
+                    ORDER BY month ASC
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ),
+                2
+            ) AS ending_balance
+        FROM monthly
         ORDER BY month ASC
         """,
         (class_id,),
-        tag="按月汇总班费专户收支现金流与月末累计结余",
+        tag="利用 STORED 生成列 trans_ym 覆盖索引与窗口函数一步汇总月度现金流及月末累计结余",
     )
 
-    running_balance = 0.0
-    cashflow: List[Dict[str, Any]] = []
-    for row in rows:
-        income = to_float(row.get("income"), 0.0, 2)
-        expense = to_float(row.get("expense"), 0.0, 2)
-        net = round(income - expense, 2)
-        running_balance = round(running_balance + net, 2)
-        cashflow.append(
-            {
-                "month": str(row.get("month") or ""),
-                "income": income,
-                "expense": expense,
-                "net": net,
-                "ending_balance": running_balance,
-            }
-        )
-    return cashflow
+    return [
+        {
+            "month": str(row.get("month") or ""),
+            "income": to_float(row.get("income"), 0.0, 2),
+            "expense": to_float(row.get("expense"), 0.0, 2),
+            "net": to_float(row.get("net"), 0.0, 2),
+            "ending_balance": to_float(row.get("ending_balance"), 0.0, 2),
+        }
+        for row in rows
+    ]

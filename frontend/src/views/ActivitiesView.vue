@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick, defineAsyncComponent } from 'vue'
 import {
   Search,
   X,
@@ -7,30 +7,24 @@ import {
   LayoutGrid,
   CalendarDays,
   Table2,
-  Ticket,
   CalendarPlus,
-  ArrowUpRight,
-  CheckCircle2,
-  Clock,
-  Timer,
-  MapPin,
-  Pencil,
-  Trash2,
-  Ban,
-  FileText,
-  Zap,
+  RefreshCw,
 } from 'lucide-vue-next'
-import api, { authState, pushToast } from '../api/client'
+import api, {
+  authState,
+  joinActivityWaitlist,
+  leaveActivityWaitlist,
+  pushToast,
+} from '../api/client'
 import { useCurrentUser } from '../composables/useCurrentUser'
-import { useDraftingSpotlight } from '../composables/useDraftingSpotlight'
 import { useRoleRefresh, useEscapeKey, prefersReducedMotion } from '../composables/useMotion'
+import { usePageSearchShortcut } from '../composables/usePageSearchShortcut'
+import { readUrlParams, syncUrlParams } from '../composables/useUrlState'
 import {
   clampNumber,
   cleanBookTitle,
   debounce,
   extractErrorMessage,
-  formatCountdown,
-  formatDateRange,
 } from '../utils/format'
 import { downloadActivityIcs, downloadBatchActivitiesIcs } from '../utils/icsCalendar'
 import BaseModal from '../components/ui/BaseModal.vue'
@@ -38,19 +32,24 @@ import EditorialTabs from '../components/ui/EditorialTabs.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
 import SkeletonLoader from '../components/ui/SkeletonLoader.vue'
 import VernierRule from '../components/ui/VernierRule.vue'
-import StatusBadge from '../components/ui/StatusBadge.vue'
-import ActivityTelemetrySection from '../components/activities/ActivityTelemetrySection.vue'
 import ActivitySummaryTable from '../components/activities/ActivitySummaryTable.vue'
+import ActivitySpotlightBanner from '../components/activities/ActivitySpotlightBanner.vue'
 import ActivityRowCard from '../components/activities/ActivityRowCard.vue'
 import ActivityAgendaTimeline from '../components/activities/ActivityAgendaTimeline.vue'
 import ActivityDetailDrawer from '../components/activities/ActivityDetailDrawer.vue'
 import ActivityFormModals from '../components/activities/ActivityFormModals.vue'
 import ActivityPassModal from '../components/activities/ActivityPassModal.vue'
+import CheckinProjectorModal from '../components/activities/CheckinProjectorModal.vue'
+
+const ActivityTelemetrySection = defineAsyncComponent(
+  () => import('../components/activities/ActivityTelemetrySection.vue'),
+)
 
 const props = defineProps({
   currentUser: { type: Object, default: null },
   workspace: { type: Object, default: null },
   highlightLab: { type: String, default: '' },
+  initialContext: { type: Object, default: null },
 })
 const emit = defineEmits(['refresh-user'])
 
@@ -70,7 +69,6 @@ const canParticipate = computed(
 )
 
 const CAT_LABELS = ['学术科创', '名企参访', '党团思政', '文体联谊', '志愿公益']
-const ATT_MAP = { PRESENT: '已核验入场', LATE: '已核验入场 · 迟到', LEAVE: '公假免签' }
 
 const makeCreateForm = (cat) => ({
   title: '',
@@ -89,25 +87,22 @@ const makeCreateForm = (cat) => ({
 
 const loading = ref(true)
 const switchingGrade = ref(false)
+const loadError = ref(null)
 const nowTick = ref(0)
 const categories = ref([])
 const activities = ref([])
 const approvedBudgets = ref([])
 const selectedStatus = ref('ALL')
 const selectedCategoryId = ref('')
+const onlyCheckinActive = ref(false)
+const contextHighlightedId = ref(null)
+const pendingContextTarget = ref(null)
 const searchKeyword = ref('')
 const debouncedKeyword = ref('')
 const searchInputRef = ref(null)
-const heroSpotlightHostRef = ref(null)
-const heroSpotlightOverlayRef = ref(null)
 const viewMode = ref('cards')
 const checkinInputs = reactive({})
 const busyMap = reactive({})
-
-useDraftingSpotlight(heroSpotlightHostRef, heroSpotlightOverlayRef, {
-  damping: 0.18,
-  activeOpacity: 1,
-})
 
 const showCreateModal = ref(false)
 const creatingActivity = ref(false)
@@ -127,6 +122,9 @@ const sessionForm = reactive({
 const settleReport = ref(null)
 const showPassModal = ref(false)
 const passTargetAct = ref(null)
+const showProjectorModal = ref(false)
+const projectorTargetAct = ref(null)
+const projectorSessionId = ref(null)
 const pendingActionModal = ref(null)
 const runningPendingAction = ref(false)
 
@@ -149,6 +147,37 @@ const summaryForm = reactive({
 let fetchSeq = 0
 let detailSeq = 0
 let countdownTimer = null
+let urlSyncReady = false
+let suppressUrlSyncDepth = 0
+
+function runWithoutUrlSync(fn) {
+  suppressUrlSyncDepth += 1
+  try {
+    return fn()
+  } finally {
+    nextTick(() => {
+      suppressUrlSyncDepth = Math.max(0, suppressUrlSyncDepth - 1)
+    })
+  }
+}
+
+function buildLoadError(err, fallback) {
+  const message = extractErrorMessage(err, fallback) || fallback
+  const requestId = String(err?.requestId || err?.data?.request_id || err?.data?.requestId || '').trim()
+  const status = Number(err?.status || 0) || 0
+  const codeLabel = requestId
+    ? `REQ ${requestId}`
+    : status >= 400
+      ? `HTTP ${status}`
+      : err?.code === 'REQUEST_TIMEOUT'
+        ? 'TIMEOUT'
+        : 'NETWORK'
+  return { message, requestId, status, codeLabel }
+}
+
+const showLoadErrorState = computed(
+  () => Boolean(loadError.value) && activities.value.length === 0 && !switchingGrade.value,
+)
 
 const syncDebouncedSearch = debounce((val) => {
   debouncedKeyword.value = String(val || '').trim().toLowerCase()
@@ -254,6 +283,7 @@ const hasActiveFilters = computed(
   () =>
     selectedStatus.value !== 'ALL' ||
     selectedCategoryId.value !== '' ||
+    onlyCheckinActive.value ||
     Boolean(debouncedKeyword.value),
 )
 
@@ -265,12 +295,21 @@ const activePassActivity = computed(() => {
   )
 })
 
+const activeProjectorActivity = computed(() => {
+  if (!projectorTargetAct.value) return null
+  return (
+    activities.value.find((a) => Number(a.activity_id) === Number(projectorTargetAct.value.activity_id)) ||
+    projectorTargetAct.value
+  )
+})
+
 const filteredActivities = computed(() => {
   const kw = debouncedKeyword.value
   const catId = selectedCategoryId.value === '' ? null : Number(selectedCategoryId.value)
   const includeBudget = canManageActivity.value || isTeacher.value
   return activities.value.filter((act) => {
     if (selectedStatus.value !== 'ALL' && act.activity_status !== selectedStatus.value) return false
+    if (onlyCheckinActive.value && !act.active_session) return false
     if (catId !== null && Number(act.category_id) !== catId) return false
     if (!kw) return true
     const fields = [act.title, act.subtitle, act.location, act.category_name, act.publisher_name]
@@ -296,6 +335,7 @@ const galleryActivities = computed(() => {
 })
 
 const highlightedActivityId = computed(() => {
+  if (contextHighlightedId.value != null) return contextHighlightedId.value
   const lab = String(props.highlightLab || '').trim()
   const list = activities.value
   if (!lab || !list.length) return null
@@ -317,15 +357,6 @@ const highlightedActivityId = computed(() => {
   return null
 })
 
-function getActivityStatusInfo(act) {
-  if (act?.active_session) return { label: '签到中', tone: 'jade' }
-  const st = String(act?.activity_status || '').toUpperCase()
-  if (st === 'OPEN') return { label: '可报名', tone: 'jade' }
-  if (st === 'FULL') return { label: '已满员', tone: 'accent' }
-  if (st === 'CANCELLED') return { label: '已取消', tone: 'muted' }
-  return { label: '已结束', tone: 'muted' }
-}
-
 function getRemainingSlots(act) {
   const raw =
     act?.remaining_slots != null
@@ -334,59 +365,8 @@ function getRemainingSlots(act) {
   return clampNumber(raw, 0, Number.MAX_SAFE_INTEGER, 0)
 }
 
-function getFillPercent(act) {
-  const raw =
-    act?.fill_rate_pct != null
-      ? Number(act.fill_rate_pct)
-      : Number(act?.max_participants) > 0
-        ? (Number(act?.current_participants || 0) * 100) / Number(act.max_participants)
-        : 0
-  return clampNumber(raw, 0, 100, 0)
-}
-
-function getTableBarTone(act) {
-  if (act?.active_session) return 'is-live'
-  if (act?.activity_status === 'ENDED' || act?.activity_status === 'CANCELLED') return 'is-ended'
-  if (act?.activity_status === 'FULL' || getRemainingSlots(act) <= 0) return 'is-full'
-  if (act?.activity_status === 'OPEN') return 'is-open'
-  return 'is-ended'
-}
-
-const formatActivityTimeRange = (act) =>
-  formatDateRange(act?.start_time, act?.end_time, { fallback: '待定', short: true })
-
-function isActCheckedIn(act) {
-  const reg = String(act?.my_reg_status || '').toUpperCase()
-  const activeAtt = String(act?.active_session?.my_attendance_status || '').toUpperCase()
-  const latestAtt = String(act?.latest_session?.my_attendance_status || '').toUpperCase()
-  return (
-    reg === 'CHECKED_IN' ||
-    activeAtt === 'PRESENT' ||
-    activeAtt === 'LATE' ||
-    latestAtt === 'PRESENT' ||
-    latestAtt === 'LATE'
-  )
-}
-
-const isActRegistered = (act) => String(act?.my_reg_status || '').toUpperCase() === 'REGISTERED'
-const isActLiveLifecycle = (act) => act?.activity_status !== 'ENDED' && act?.activity_status !== 'CANCELLED'
-const isActFull = (act) => act?.activity_status === 'FULL' || getRemainingSlots(act) <= 0
-const canSelfRegister = (act) =>
-  canParticipate.value && act?.activity_status === 'OPEN' && getRemainingSlots(act) > 0 && !isActRegistered(act) && !isActCheckedIn(act)
-const canSelfCancelReg = (act) =>
-  canParticipate.value && isActRegistered(act) && !isActCheckedIn(act) && isActLiveLifecycle(act)
-const getAttendanceLabel = (act) =>
-  ATT_MAP[String(act?.active_session?.my_attendance_status || '').toUpperCase()] || '已核验入场'
 const openDefaultDetail = (act) =>
   openDetail(act, act?.activity_status === 'ENDED' ? 'summary' : 'attendance')
-
-const spotlightTicketLabel = computed(() => {
-  if (isTeacher.value) return '考勤与报名督导摘要'
-  if (spotlightActivity.value?.active_session) {
-    return canManageActivity.value ? '班委现场签到管控' : '现场考勤核验通道'
-  }
-  return '实时席位与报名通道'
-})
 
 const currentClassLabel = computed(() => {
   const activeCid = Number(authState.activeClassId || 0)
@@ -451,6 +431,8 @@ const resetFilters = () => {
   syncDebouncedSearch.cancel()
   selectedStatus.value = 'ALL'
   selectedCategoryId.value = ''
+  onlyCheckinActive.value = false
+  contextHighlightedId.value = null
   searchKeyword.value = ''
   debouncedKeyword.value = ''
 }
@@ -468,6 +450,47 @@ const openPassModal = (act) => {
   showPassModal.value = true
 }
 
+function openProjectorModal(act, sessionObj = null) {
+  if (!canManageActivity.value && !isTeacher.value) return
+  const targetSession = sessionObj || act?.active_session
+  const sessionStatus = String(targetSession?.session_status || 'ACTIVE').toUpperCase()
+  if (!targetSession?.session_id || (sessionStatus !== 'ACTIVE' && sessionStatus !== 'OPEN')) return
+  projectorTargetAct.value = act
+  projectorSessionId.value = Number(targetSession.session_id)
+  showProjectorModal.value = true
+}
+
+function closeProjectorModal() {
+  showProjectorModal.value = false
+}
+
+async function handleProjectorExtended() {
+  await fetchActivities()
+  if (
+    showDetailModal.value &&
+    activeProjectorActivity.value &&
+    Number(detailData.value?.activity?.activity_id) === Number(activeProjectorActivity.value.activity_id)
+  ) {
+    await openDetail(activeProjectorActivity.value, detailTab.value)
+  }
+}
+
+async function handleProjectorSettle({ activity, sessionId }) {
+  const targetAct = activity || activeProjectorActivity.value
+  const targetSid = sessionId || projectorSessionId.value
+  if (!targetAct || !targetSid) return
+  await handleSettleSession(targetAct, { session_id: targetSid }, { allowTeacher: true, closeProjectorOnOk: true })
+}
+
+async function handleAttendanceAdjusted() {
+  const currentAct = detailData.value?.activity
+  await fetchActivities()
+  emit('refresh-user')
+  if (showDetailModal.value && currentAct?.activity_id) {
+    await openDetail(currentAct, detailTab.value)
+  }
+}
+
 async function runAction({ key, flag, errTitle, errFallback, run, onOk }) {
   if (key) busyMap[key] = true
   if (flag) flag.value = true
@@ -482,14 +505,203 @@ async function runAction({ key, flag, errTitle, errFallback, run, onOk }) {
   }
 }
 
-async function scrollToHighlighted() {
-  const id = highlightedActivityId.value
+async function scrollToActivityById(id) {
   if (!id) return
-  if (!filteredActivities.value.some((a) => Number(a.activity_id) === Number(id))) resetFilters()
   await nextTick()
   document
     .getElementById(`activity-row-${id}`)
     ?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' })
+}
+
+async function scrollToHighlighted() {
+  const id = highlightedActivityId.value
+  if (!id) return
+  if (!filteredActivities.value.some((a) => Number(a.activity_id) === Number(id))) resetFilters()
+  await scrollToActivityById(id)
+}
+
+const VALID_ACTIVITY_STATUSES = new Set(['ALL', 'OPEN', 'FULL', 'ENDED', 'CANCELLED'])
+const ACTIVITY_VIEW_MODES = new Set(['cards', 'timeline', 'table'])
+const ACTIVITY_DETAIL_TAB_ALIASES = {
+  overview: 'overview',
+  attendance: 'attendance',
+  checkin: 'attendance',
+  registrations: 'registrations',
+  waitlist: 'registrations',
+  roster: 'registrations',
+  summary: 'summary',
+}
+
+function parseBoolFlag(val) {
+  if (typeof val === 'boolean') return val
+  if (typeof val === 'number') return val !== 0
+  const norm = String(val ?? '').trim().toLowerCase()
+  return norm === '1' || norm === 'true' || norm === 'yes'
+}
+
+async function resolvePendingContextTarget() {
+  const target = pendingContextTarget.value
+  if (!target || !activities.value.length) return
+  pendingContextTarget.value = null
+
+  let matched = null
+  if (target.activityId) {
+    matched = activities.value.find((a) => Number(a.activity_id) === Number(target.activityId)) || null
+  } else if (target.checkinActive) {
+    matched =
+      filteredActivities.value.find((a) => Boolean(a.active_session)) ||
+      activities.value.find((a) => Boolean(a.active_session)) ||
+      null
+  } else if (target.openDetail) {
+    matched = filteredActivities.value[0] || spotlightActivity.value || null
+  }
+
+  if (!matched) return
+
+  if (!filteredActivities.value.some((a) => Number(a.activity_id) === Number(matched.activity_id))) {
+    selectedStatus.value = 'ALL'
+    selectedCategoryId.value = ''
+    onlyCheckinActive.value = false
+    if (debouncedKeyword.value) {
+      syncDebouncedSearch.cancel()
+      searchKeyword.value = ''
+      debouncedKeyword.value = ''
+    }
+  }
+
+  contextHighlightedId.value = Number(matched.activity_id)
+  await scrollToActivityById(matched.activity_id)
+
+  if (target.openDetail) {
+    const fallbackTab = matched.activity_status === 'ENDED' ? 'summary' : 'attendance'
+    await openDetail(matched, target.detailTab || fallbackTab)
+  }
+}
+
+function applyInitialContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return
+
+  runWithoutUrlSync(() => {
+    const rawStatus = typeof ctx.status === 'string' ? ctx.status.trim().toUpperCase() : ''
+    if (rawStatus && VALID_ACTIVITY_STATUSES.has(rawStatus)) {
+      selectedStatus.value = rawStatus
+    }
+
+    const rawQuery = ctx.q ?? ctx.search ?? ctx.keyword
+    if (typeof rawQuery === 'string') {
+      syncDebouncedSearch.cancel()
+      const trimmed = rawQuery.trim()
+      searchKeyword.value = trimmed
+      debouncedKeyword.value = trimmed.toLowerCase()
+    }
+
+    const rawAction = String(ctx.action || '').trim().toLowerCase()
+    const rawCheckin = ctx.checkinActive ?? ctx.checkin_active
+    const wantCheckinActive =
+      rawCheckin !== undefined ? parseBoolFlag(rawCheckin) : rawAction === 'checkin'
+    if (rawCheckin !== undefined) {
+      onlyCheckinActive.value = wantCheckinActive
+      if (wantCheckinActive && !rawStatus) {
+        selectedStatus.value = 'ALL'
+      }
+    } else if (rawStatus) {
+      onlyCheckinActive.value = false
+    }
+
+    const rawTab = String(ctx.tab || '').trim().toLowerCase()
+    let resolvedDetailTab = ''
+    if (rawTab) {
+      if (ACTIVITY_VIEW_MODES.has(rawTab)) {
+        viewMode.value = rawTab === 'table' && !(isCommittee.value || isTeacher.value) ? 'cards' : rawTab
+      } else if (rawTab === 'checkin' || rawTab === 'live') {
+        onlyCheckinActive.value = true
+        if (!rawStatus) selectedStatus.value = 'ALL'
+      } else if (rawTab in ACTIVITY_DETAIL_TAB_ALIASES) {
+        resolvedDetailTab = ACTIVITY_DETAIL_TAB_ALIASES[rawTab]
+      }
+    }
+
+    const rawId = Number(ctx.activityId ?? ctx.activity_id)
+    const activityId = Number.isInteger(rawId) && rawId > 0 ? rawId : null
+    const explicitOpen =
+      ctx.openDetail !== undefined
+        ? parseBoolFlag(ctx.openDetail)
+        : ctx.open_detail !== undefined
+          ? parseBoolFlag(ctx.open_detail)
+          : false
+    const openDetailFlag =
+      explicitOpen || Boolean(resolvedDetailTab) || rawAction === 'settle'
+
+    if (activityId || openDetailFlag || wantCheckinActive) {
+      pendingContextTarget.value = {
+        activityId,
+        openDetail: openDetailFlag,
+        detailTab: resolvedDetailTab || (rawAction === 'settle' ? 'attendance' : ''),
+        checkinActive: wantCheckinActive,
+      }
+      if (activities.value.length > 0) {
+        resolvePendingContextTarget()
+      }
+    }
+  })
+}
+
+function restoreFiltersFromUrl() {
+  const snap = readUrlParams({ isTeacher: isTeacher.value })
+  if (snap.hasExplicitModule && snap.module !== 'activities') return
+
+  const isAdmin = isCommittee.value || isTeacher.value
+  let strippedUnauthorizedTab = false
+
+  runWithoutUrlSync(() => {
+    if (snap.status && VALID_ACTIVITY_STATUSES.has(snap.status)) {
+      selectedStatus.value = snap.status
+    }
+    const rawTab = String(snap.tab || '').trim().toLowerCase()
+    if (rawTab) {
+      if (ACTIVITY_VIEW_MODES.has(rawTab)) {
+        if (rawTab === 'table' && !isAdmin) {
+          viewMode.value = 'cards'
+          strippedUnauthorizedTab = true
+        } else {
+          viewMode.value = rawTab
+        }
+      } else if (rawTab === 'checkin' || rawTab === 'live') {
+        onlyCheckinActive.value = true
+      }
+    }
+    if (snap.q) {
+      syncDebouncedSearch.cancel()
+      searchKeyword.value = snap.q
+      debouncedKeyword.value = snap.q.toLowerCase()
+    }
+  })
+
+  if (strippedUnauthorizedTab) {
+    syncUrlParams({ tab: null }, { isTeacher: isTeacher.value })
+  }
+}
+
+function syncActivityUrl() {
+  if (!urlSyncReady || suppressUrlSyncDepth > 0) return
+  const currentSnap = readUrlParams({ isTeacher: isTeacher.value })
+  if (currentSnap.hasExplicitModule && currentSnap.module !== 'activities') return
+
+  const isAdmin = isCommittee.value || isTeacher.value
+  const safeTab =
+    viewMode.value === 'table' && !isAdmin
+      ? null
+      : viewMode.value && viewMode.value !== 'cards'
+        ? viewMode.value
+        : null
+  syncUrlParams(
+    {
+      status: selectedStatus.value !== 'ALL' ? selectedStatus.value : null,
+      tab: safeTab,
+      q: debouncedKeyword.value ? searchKeyword.value.trim() : null,
+    },
+    { isTeacher: isTeacher.value },
+  )
 }
 
 async function fetchActivities() {
@@ -498,6 +710,7 @@ async function fetchActivities() {
   try {
     const res = await api.get('/activities')
     if (seq !== fetchSeq) return
+    loadError.value = null
     nowTick.value = 0
     categories.value = res?.categories || []
     activities.value = res?.activities || []
@@ -507,15 +720,27 @@ async function fetchActivities() {
         checkinInputs[act.activity_id] = ''
       }
     }
-    if (props.highlightLab) await scrollToHighlighted()
+    if (pendingContextTarget.value) {
+      await resolvePendingContextTarget()
+    } else if (props.highlightLab) {
+      await scrollToHighlighted()
+    }
   } catch (err) {
-    if (seq === fetchSeq) handleApiError(err, '加载活动列表失败')
+    if (seq === fetchSeq && err?.code !== 'REQUEST_ABORTED') {
+      loadError.value = buildLoadError(err, '加载活动列表失败，请检查网络连接或稍后重试')
+      handleApiError(err, '加载活动列表失败')
+    }
   } finally {
     if (seq === fetchSeq) {
       loading.value = false
       switchingGrade.value = false
     }
   }
+}
+
+function retryFetchActivities() {
+  if (loading.value) return
+  fetchActivities()
 }
 
 const handleRegister = (act) => {
@@ -549,13 +774,68 @@ const handleCancelReg = (act) => {
     errFallback: '请求失败',
     run: () => api.post(`/activities/${act.activity_id}/cancel`),
     onOk: async (res) => {
+      const promoted = Boolean(res?.waitlist_promoted)
       pushToast({
-        type: 'info',
+        type: promoted ? 'success' : 'info',
         title: '已取消报名',
-        message: res?.message || '名额已释放',
+        message: promoted
+          ? '已取消报名，系统已自动按序递补 1 位候补同学'
+          : res?.message || '名额已释放',
       })
       await fetchActivities()
       emit('refresh-user')
+      if (showDetailModal.value && Number(detailData.value?.activity?.activity_id) === Number(act.activity_id)) {
+        await openDetail(act, detailTab.value)
+      }
+    },
+  })
+}
+
+const handleJoinWaitlist = (act) => {
+  if (!canParticipate.value) return
+  return runAction({
+    key: `wl_join_${act.activity_id}`,
+    errTitle: '加入候补失败',
+    errFallback: '当前活动暂不可加入候补队列',
+    run: () => joinActivityWaitlist(act.activity_id),
+    onOk: async (res) => {
+      const pos = Number(res?.my_waitlist_position ?? res?.queue_position)
+      pushToast({
+        type: 'success',
+        title: '已加入候补队列',
+        message:
+          res?.message ||
+          (Number.isFinite(pos) && pos >= 1
+            ? `已加入《${cleanBookTitle(act.title)}》候补，当前排位第 ${pos} 位`
+            : `已加入《${cleanBookTitle(act.title)}》候补队列`),
+      })
+      await fetchActivities()
+      emit('refresh-user')
+      if (showDetailModal.value && Number(detailData.value?.activity?.activity_id) === Number(act.activity_id)) {
+        await openDetail(act, detailTab.value)
+      }
+    },
+  })
+}
+
+const handleLeaveWaitlist = (act) => {
+  if (!canParticipate.value) return
+  return runAction({
+    key: `wl_leave_${act.activity_id}`,
+    errTitle: '退出候补失败',
+    errFallback: '请稍后重试',
+    run: () => leaveActivityWaitlist(act.activity_id),
+    onOk: async (res) => {
+      pushToast({
+        type: 'info',
+        title: '已退出候补队列',
+        message: res?.message || `已退出《${cleanBookTitle(act.title)}》候补队列`,
+      })
+      await fetchActivities()
+      emit('refresh-user')
+      if (showDetailModal.value && Number(detailData.value?.activity?.activity_id) === Number(act.activity_id)) {
+        await openDetail(act, detailTab.value)
+      }
     },
   })
 }
@@ -621,8 +901,9 @@ function handleCommitteeQuickCheckin(act) {
   })
 }
 
-function handleSettleSession(act, sessionObj = null) {
-  if (!canManageActivity.value) return
+function handleSettleSession(act, sessionObj = null, options = {}) {
+  const allowTeacher = Boolean(options?.allowTeacher)
+  if (!canManageActivity.value && !(allowTeacher && isTeacher.value)) return
   const sess = sessionObj || act.active_session
   if (!sess) return
   return runAction({
@@ -631,6 +912,9 @@ function handleSettleSession(act, sessionObj = null) {
     errFallback: '请检查签到状态',
     run: () => api.post(`/activities/sessions/${sess.session_id}/settle`),
     onOk: async (res) => {
+      if (options?.closeProjectorOnOk) {
+        showProjectorModal.value = false
+      }
       settleReport.value = {
         activityId: act.activity_id,
         activity_id: act.activity_id,
@@ -915,13 +1199,16 @@ function handleSaveSummary(incoming) {
   })
 }
 
-function handleGlobalKeydown(e) {
-  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return
-  const tag = String(e.target?.tagName || '').toLowerCase()
-  if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return
-  e.preventDefault()
-  searchInputRef.value?.focus()
-}
+usePageSearchShortcut(searchInputRef, {
+  enabled: () =>
+    !showProjectorModal.value &&
+    !pendingActionModal.value &&
+    !showPassModal.value &&
+    !settleReport.value &&
+    !showSessionModal.value &&
+    !showCreateModal.value &&
+    !showDetailModal.value,
+})
 
 watch(
   () => createForm.category_id,
@@ -940,6 +1227,17 @@ watch(
   { immediate: true },
 )
 
+watch([selectedStatus, viewMode, debouncedKeyword], () => {
+  syncActivityUrl()
+})
+
+watch(showDetailModal, (open) => {
+  if (!open) {
+    detailSeq += 1
+    detailLoading.value = false
+  }
+})
+
 watch(hasLiveCountdown, syncCountdownTimer, { immediate: true })
 
 watch(
@@ -947,6 +1245,8 @@ watch(
   (nextCid, prevCid) => {
     if (nextCid === prevCid) return
     switchingGrade.value = true
+    loadError.value = null
+    detailSeq += 1
     activities.value = []
     approvedBudgets.value = []
     showDetailModal.value = false
@@ -955,11 +1255,22 @@ watch(
     editingActivity.value = null
     showSessionModal.value = false
     showPassModal.value = false
+    showProjectorModal.value = false
+    projectorTargetAct.value = null
+    projectorSessionId.value = null
     pendingActionModal.value = null
     settleReport.value = null
     resetFilters()
     fetchActivities()
   },
+)
+
+watch(
+  () => props.initialContext,
+  (ctx) => {
+    if (ctx) applyInitialContext(ctx)
+  },
+  { deep: true },
 )
 
 watch(
@@ -972,7 +1283,8 @@ watch(
 useEscapeKey(
   () =>
     Boolean(
-      pendingActionModal.value ||
+      showProjectorModal.value ||
+        pendingActionModal.value ||
         showPassModal.value ||
         settleReport.value ||
         showSessionModal.value ||
@@ -980,7 +1292,8 @@ useEscapeKey(
         showDetailModal.value,
     ),
   () => {
-    if (pendingActionModal.value) pendingActionModal.value = null
+    if (showProjectorModal.value) showProjectorModal.value = false
+    else if (pendingActionModal.value) pendingActionModal.value = null
     else if (showPassModal.value) showPassModal.value = false
     else if (settleReport.value) settleReport.value = null
     else if (showSessionModal.value) showSessionModal.value = false
@@ -992,24 +1305,24 @@ useEscapeKey(
 useRoleRefresh(() => props.currentUser, fetchActivities, { delay: 80 })
 
 onMounted(() => {
+  if (props.initialContext) applyInitialContext(props.initialContext)
+  else restoreFiltersFromUrl()
+  urlSyncReady = true
   fetchActivities()
-  if (typeof window !== 'undefined') {
-    window.addEventListener('keydown', handleGlobalKeydown)
-  }
 })
 
 onBeforeUnmount(() => {
+  urlSyncReady = false
+  fetchSeq += 1
+  detailSeq += 1
   stopCountdownTimer()
   syncDebouncedSearch.cancel()
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', handleGlobalKeydown)
-  }
 })
 </script>
 
 <template>
   <div class="activities-page">
-    <header class="act-head clip-reveal" style="--i: 0">
+    <header class="act-head ed-page-head ed-page-head--tech clip-reveal" style="--i: 0">
       <div class="act-title-stack">
         <div class="act-title-group">
           <h1 class="display-title act-title">{{ pageTitleText }}</h1>
@@ -1088,13 +1401,14 @@ onBeforeUnmount(() => {
             name="activity_search"
             type="text"
             autocomplete="off"
+            aria-keyshortcuts="/"
             class="ed-input search-input act-search-input"
             placeholder="搜索活动或地点… ( / )"
           />
           <button
             v-if="searchKeyword"
             type="button"
-            class="search-clear-btn"
+            class="ed-search-clear"
             aria-label="清空搜索关键词"
             @click="clearSearch"
           >
@@ -1141,6 +1455,7 @@ onBeforeUnmount(() => {
     <div v-if="hasActiveFilters && !loading" class="active-filter-strip">
       <span class="mono-meta tabular-nums text-secondary">
         筛选命中 <strong>{{ filteredActivities.length }}</strong> / {{ activities.length }} 场活动
+        <template v-if="onlyCheckinActive"> · 仅看现场签到中</template>
       </span>
       <button type="button" class="filter-reset-link" @click="resetFilters">清空筛选</button>
     </div>
@@ -1161,11 +1476,36 @@ onBeforeUnmount(() => {
     />
 
     <SkeletonLoader
-      v-if="switchingGrade || (loading && activities.length === 0)"
+      v-if="switchingGrade || (loading && activities.length === 0 && !loadError)"
       variant="card-grid"
       :count="4"
       :label="switchingGrade ? '正在切换年级并加载活动列表…' : '正在加载活动列表…'"
     />
+    <div v-else-if="showLoadErrorState" class="ledger-frame">
+      <EmptyState
+        variant="ledger"
+        :code="loadError.codeLabel"
+        title="活动列表加载失败"
+        :description="loadError.message"
+      >
+        <template v-if="loadError.requestId">
+          {{ loadError.message }}
+          <span class="load-error-req mono-meta">请求追踪号：{{ loadError.requestId }}</span>
+        </template>
+        <template #action>
+          <button
+            type="button"
+            class="ed-btn ed-btn--accent ed-btn--sm"
+            :disabled="loading"
+            :aria-busy="loading"
+            @click="retryFetchActivities"
+          >
+            <RefreshCw :size="14" :class="{ 'is-spinning': loading }" aria-hidden="true" />
+            <span>{{ loading ? '重新加载中…' : '重新加载' }}</span>
+          </button>
+        </template>
+      </EmptyState>
+    </div>
     <div v-else-if="filteredActivities.length === 0" class="ledger-frame">
       <EmptyState variant="ledger" title="暂无符合条件的活动" description="切换状态或换个关键词试试">
         <template #action>
@@ -1194,401 +1534,34 @@ onBeforeUnmount(() => {
         key="view-cards"
         class="gallery-stack"
       >
-        <section
+        <ActivitySpotlightBanner
           v-if="spotlightActivity"
-          :id="`activity-row-${spotlightActivity.activity_id}`"
-          class="spotlight-hero-banner"
-          :class="{
-            'is-live': Boolean(spotlightActivity.active_session),
-            'is-highlighted': Number(spotlightActivity.activity_id) === Number(highlightedActivityId),
-          }"
-          aria-label="焦点推荐活动"
-        >
-          <div ref="heroSpotlightHostRef" class="hero-dark-stage">
-            <div ref="heroSpotlightOverlayRef" class="hero-drafting-spotlight" aria-hidden="true" />
-            <div class="hero-kicker-row">
-            <span
-              v-if="spotlightActivity.active_session"
-              class="hero-pill is-live"
-              :title="
-                getLiveRemainingSeconds(spotlightActivity) > 0
-                  ? `现场签到剩余 ${formatCountdown(getLiveRemainingSeconds(spotlightActivity))}`
-                  : '现场签到进行中'
-              "
-            >
-              <i class="hero-live-dot" aria-hidden="true" />
-              <span>现场签到中</span>
-              <span
-                v-if="getLiveRemainingSeconds(spotlightActivity) > 0"
-                class="hero-live-countdown tabular-nums"
-              >
-                · {{ formatCountdown(getLiveRemainingSeconds(spotlightActivity)) }}
-              </span>
-            </span>
-            <span v-else class="hero-pill is-gold">焦点推荐</span>
-            <span class="hero-pill" :title="spotlightActivity.category_name || '特色班活动'">
-              {{ shortCategoryName(spotlightActivity.category_name) || '特色班活动' }}
-            </span>
-            <span class="hero-pill mono-meta tabular-nums">+{{ spotlightActivity.reward_points }} 素拓分</span>
-            <span v-if="Number(spotlightActivity.is_mandatory) === 1" class="hero-pill is-mandatory">
-              必修
-            </span>
-            <span v-if="canParticipate && isActCheckedIn(spotlightActivity)" class="hero-pill is-jade">
-              <CheckCircle2 :size="13" aria-hidden="true" />已核验入场
-            </span>
-            <span v-else-if="canParticipate && isActRegistered(spotlightActivity)" class="hero-pill is-jade">
-              已报名
-            </span>
-          </div>
-
-          <h2 class="hero-event-title">
-            <button
-              type="button"
-              class="hero-title-btn"
-              :title="spotlightActivity.title"
-              @click="openDefaultDetail(spotlightActivity)"
-            >
-              {{ spotlightActivity.title }}
-            </button>
-          </h2>
-
-          <div class="hero-schedule-facts">
-            <p class="hero-fact-line tabular-nums">
-              <Clock :size="15" class="fact-icon" aria-hidden="true" />
-              <span
-                class="hero-fact-text truncate"
-                :title="formatDateRange(spotlightActivity.start_time, spotlightActivity.end_time, { fallback: '待定' })"
-              >
-                {{ formatActivityTimeRange(spotlightActivity) }}
-              </span>
-            </p>
-            <p class="hero-fact-line">
-              <MapPin :size="15" class="fact-icon" aria-hidden="true" />
-              <span
-                class="hero-fact-text truncate"
-                :title="spotlightActivity.location || '深圳大学沧海校区致真楼'"
-              >
-                {{ spotlightActivity.location || '深圳大学沧海校区致真楼' }}
-              </span>
-            </p>
-          </div>
-
-          <div class="hero-utility-links">
-            <button type="button" class="hero-util-btn" @click="openDefaultDetail(spotlightActivity)">
-              <span>查看活动详情</span>
-              <ArrowUpRight :size="15" aria-hidden="true" />
-            </button>
-            <button type="button" class="hero-util-btn" @click="handleAddCalendar(spotlightActivity)">
-              <CalendarPlus :size="14" aria-hidden="true" />
-              <span>加入日历</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="hero-ticket-stub" :class="{ 'is-live': Boolean(spotlightActivity.active_session) }">
-          <div class="ticket-head-row">
-            <span class="ticket-head-label">{{ spotlightTicketLabel }}</span>
-            <StatusBadge
-              class="ticket-status-badge"
-              :tone="getActivityStatusInfo(spotlightActivity).tone"
-              :label="getActivityStatusInfo(spotlightActivity).label"
-              dot
-              size="sm"
-            />
-          </div>
-
-          <div class="ticket-big-stat">
-            <template v-if="spotlightActivity.active_session">
-              <div class="ticket-live-head">
-                <strong class="ticket-headline-num is-status-text">现场签到进行中</strong>
-                <span
-                  v-if="getLiveRemainingSeconds(spotlightActivity) > 0"
-                  class="ticket-countdown-badge mono-meta tabular-nums"
-                  :title="`现场签到剩余 ${formatCountdown(getLiveRemainingSeconds(spotlightActivity))}`"
-                >
-                  <Timer :size="13" aria-hidden="true" />
-                  <span>{{ formatCountdown(getLiveRemainingSeconds(spotlightActivity)) }}</span>
-                </span>
-              </div>
-              <span class="ticket-sub-stat mono-meta tabular-nums">
-                已报 {{ spotlightActivity.current_participants }}/{{ spotlightActivity.max_participants }}
-                <template v-if="canManageActivity || isTeacher">
-                  · 已签 {{ spotlightActivity.active_session.checked_in_count ?? 0 }} 人
-                </template>
-              </span>
-            </template>
-            <template v-else>
-              <div class="ticket-ratio-line">
-                <strong class="ticket-headline-num tabular-nums">
-                  {{ spotlightActivity.current_participants }} / {{ spotlightActivity.max_participants }}
-                </strong>
-                <span class="ticket-unit">已报名</span>
-                <span class="ticket-pct mono-meta tabular-nums">{{ Math.round(getFillPercent(spotlightActivity)) }}%</span>
-              </div>
-              <span class="ticket-sub-stat">
-                <template v-if="spotlightActivity.activity_status === 'CANCELLED'">活动已取消</template>
-                <template v-else-if="spotlightActivity.activity_status === 'ENDED'">活动已圆满结束</template>
-                <template
-                  v-else-if="
-                    spotlightActivity.activity_status === 'FULL' || getRemainingSlots(spotlightActivity) <= 0
-                  "
-                >
-                  名额已满员
-                </template>
-                <template v-else>余 {{ getRemainingSlots(spotlightActivity) }} 席开放中</template>
-              </span>
-            </template>
-
-            <div class="ticket-progress-track" aria-hidden="true">
-              <div
-                class="ticket-progress-fill"
-                :class="getTableBarTone(spotlightActivity)"
-                :style="{ width: `${getFillPercent(spotlightActivity)}%` }"
-              />
-            </div>
-          </div>
-
-          <div class="ticket-cta-zone">
-            <template v-if="isTeacher">
-              <div v-if="spotlightActivity.active_session" class="ticket-supervisor-box">
-                <span
-                  v-if="spotlightActivity.active_session.checkin_code"
-                  class="ticket-supervisor-code mono-meta"
-                >
-                  现场口令：<strong>{{ spotlightActivity.active_session.checkin_code }}</strong>
-                </span>
-                <span class="ticket-supervisor-meta mono-meta">
-                  已签到 {{ spotlightActivity.active_session.checked_in_count ?? 0 }} 人 · 督导只读
-                </span>
-              </div>
-              <button
-                type="button"
-                class="btn-ticket-accent"
-                @click="openDefaultDetail(spotlightActivity)"
-              >
-                <span>审阅考勤与名册详情</span>
-                <ArrowUpRight :size="15" aria-hidden="true" />
-              </button>
-              <button
-                v-if="spotlightActivity.summary_detail"
-                type="button"
-                class="btn-ticket-outline"
-                @click="openDetail(spotlightActivity, 'summary')"
-              >
-                <FileText :size="14" aria-hidden="true" />
-                <span>查看活动总结</span>
-              </button>
-            </template>
-
-            <template v-else-if="canManageActivity">
-              <div v-if="spotlightActivity.active_session" class="ticket-admin-box">
-                <div class="admin-panel-head">
-                  <span class="admin-panel-title">现场签到管控</span>
-                  <span class="admin-panel-count mono-meta tabular-nums">
-                    已签 {{ spotlightActivity.active_session.checked_in_count ?? 0 }} 人
-                  </span>
-                </div>
-
-                <div v-if="spotlightActivity.active_session.checkin_code" class="admin-code-banner mono-meta">
-                  <span class="admin-code-label">6 位现场口令</span>
-                  <strong class="admin-code-value">{{ spotlightActivity.active_session.checkin_code }}</strong>
-                </div>
-
-                <div v-if="canParticipate" class="admin-self-row">
-                  <div
-                    v-if="
-                      spotlightActivity.active_session.my_attendance_status || isActCheckedIn(spotlightActivity)
-                    "
-                    class="ticket-verified-box"
-                  >
-                    <CheckCircle2 :size="15" aria-hidden="true" />
-                    <span>本人{{ getAttendanceLabel(spotlightActivity) }}</span>
-                  </div>
-                  <button
-                    v-else-if="isActRegistered(spotlightActivity)"
-                    type="button"
-                    class="btn-ticket-outline"
-                    :disabled="Boolean(busyMap[`chk_${spotlightActivity.active_session.session_id}`])"
-                    @click="handleCommitteeQuickCheckin(spotlightActivity)"
-                  >
-                    <Zap :size="14" aria-hidden="true" />
-                    <span>
-                      {{
-                        busyMap[`chk_${spotlightActivity.active_session.session_id}`]
-                          ? '正在快速签到…'
-                          : '本人快速签到'
-                      }}
-                    </span>
-                  </button>
-                  <button
-                    v-else-if="
-                      spotlightActivity.activity_status === 'OPEN' && getRemainingSlots(spotlightActivity) > 0
-                    "
-                    type="button"
-                    class="btn-ticket-outline"
-                    :disabled="Boolean(busyMap[`reg_${spotlightActivity.activity_id}`])"
-                    @click="handleRegister(spotlightActivity)"
-                  >
-                    {{ busyMap[`reg_${spotlightActivity.activity_id}`] ? '报名中…' : '本人先报名参与' }}
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  class="btn-ticket-accent"
-                  :disabled="Boolean(busyMap[`settle_${spotlightActivity.active_session.session_id}`])"
-                  @click="handleSettleSession(spotlightActivity)"
-                >
-                  {{
-                    busyMap[`settle_${spotlightActivity.active_session.session_id}`]
-                      ? '结算中…'
-                      : '结算考勤与积分'
-                  }}
-                </button>
-              </div>
-
-              <template v-else>
-                <button
-                  v-if="canSelfRegister(spotlightActivity)"
-                  type="button"
-                  class="btn-ticket-accent"
-                  :disabled="Boolean(busyMap[`reg_${spotlightActivity.activity_id}`])"
-                  @click="handleRegister(spotlightActivity)"
-                >
-                  {{ busyMap[`reg_${spotlightActivity.activity_id}`] ? '报名提交中…' : '立即报名' }}
-                </button>
-
-                <template v-else-if="canParticipate && (isActRegistered(spotlightActivity) || isActCheckedIn(spotlightActivity))">
-                  <button type="button" class="btn-ticket-accent" @click="openPassModal(spotlightActivity)">
-                    <Ticket :size="16" aria-hidden="true" />
-                    <span>电子入场券</span>
-                  </button>
-                  <button
-                    v-if="canSelfCancelReg(spotlightActivity)"
-                    type="button"
-                    class="btn-ticket-outline"
-                    :disabled="Boolean(busyMap[`cancel_${spotlightActivity.activity_id}`])"
-                    @click="handleCancelReg(spotlightActivity)"
-                  >
-                    {{ busyMap[`cancel_${spotlightActivity.activity_id}`] ? '取消中…' : '取消报名' }}
-                  </button>
-                </template>
-
-                <button
-                  v-if="isActLiveLifecycle(spotlightActivity)"
-                  type="button"
-                  class="btn-ticket-outline"
-                  @click="openCreateSessionModal(spotlightActivity)"
-                >
-                  开启现场签到
-                </button>
-              </template>
-
-              <div class="ticket-committee-ops" role="group" aria-label="活动管理操作">
-                <button type="button" class="ops-chip-btn" @click="openEditActivityModal(spotlightActivity)">
-                  <Pencil :size="12" aria-hidden="true" /><span>编辑</span>
-                </button>
-                <button type="button" class="ops-chip-btn" @click="openDetail(spotlightActivity, 'summary')">
-                  <FileText :size="12" aria-hidden="true" /><span>{{ spotlightActivity.summary_detail ? '查看总结' : '撰写总结' }}</span>
-                </button>
-                <button
-                  v-if="isActLiveLifecycle(spotlightActivity)"
-                  type="button"
-                  class="ops-chip-btn is-warn"
-                  @click="openConfirmActivityAction('CANCEL', spotlightActivity)"
-                >
-                  <Ban :size="12" aria-hidden="true" /><span>取消活动</span>
-                </button>
-                <button type="button" class="ops-chip-btn is-danger" @click="openConfirmActivityAction('DELETE', spotlightActivity)">
-                  <Trash2 :size="12" aria-hidden="true" /><span>删除</span>
-                </button>
-              </div>
-            </template>
-
-            <template v-else>
-              <template v-if="spotlightActivity.active_session">
-                <div
-                  v-if="spotlightActivity.active_session.my_attendance_status || isActCheckedIn(spotlightActivity)"
-                  class="ticket-verified-box"
-                >
-                  <CheckCircle2 :size="16" aria-hidden="true" />
-                  <span>{{ getAttendanceLabel(spotlightActivity) }}</span>
-                </div>
-                <div v-else class="ticket-checkin-form">
-                  <label :for="`hero-chk-${spotlightActivity.activity_id}`" class="sr-only">输入 6 位签到口令</label>
-                  <input
-                    :id="`hero-chk-${spotlightActivity.activity_id}`"
-                    v-model="checkinInputs[spotlightActivity.activity_id]"
-                    type="text"
-                    inputmode="numeric"
-                    autocomplete="off"
-                    maxlength="6"
-                    class="ticket-code-input mono-meta"
-                    placeholder="输入 6 位口令"
-                    @keyup.enter="handleStudentCheckin(spotlightActivity)"
-                  />
-                  <button
-                    type="button"
-                    class="btn-ticket-accent"
-                    :disabled="Boolean(busyMap[`chk_${spotlightActivity.active_session.session_id}`])"
-                    @click="handleStudentCheckin(spotlightActivity)"
-                  >
-                    {{ busyMap[`chk_${spotlightActivity.active_session.session_id}`] ? '签到中…' : '输入口令签到' }}
-                  </button>
-                </div>
-                <button
-                  v-if="isActRegistered(spotlightActivity) || isActCheckedIn(spotlightActivity)"
-                  type="button"
-                  class="btn-ticket-outline"
-                  @click="openPassModal(spotlightActivity)"
-                >
-                  <Ticket :size="15" aria-hidden="true" /><span>电子入场券</span>
-                </button>
-              </template>
-
-              <template v-else>
-                <button
-                  v-if="canSelfRegister(spotlightActivity)"
-                  type="button"
-                  class="btn-ticket-accent"
-                  :disabled="Boolean(busyMap[`reg_${spotlightActivity.activity_id}`])"
-                  @click="handleRegister(spotlightActivity)"
-                >
-                  {{ busyMap[`reg_${spotlightActivity.activity_id}`] ? '报名提交中…' : '立即报名' }}
-                </button>
-
-                <template v-else-if="canParticipate && (isActRegistered(spotlightActivity) || isActCheckedIn(spotlightActivity))">
-                  <button type="button" class="btn-ticket-accent" @click="openPassModal(spotlightActivity)">
-                    <Ticket :size="16" aria-hidden="true" /><span>电子入场券</span>
-                  </button>
-                  <button
-                    v-if="canSelfCancelReg(spotlightActivity)"
-                    type="button"
-                    class="btn-ticket-outline"
-                    :disabled="Boolean(busyMap[`cancel_${spotlightActivity.activity_id}`])"
-                    @click="handleCancelReg(spotlightActivity)"
-                  >
-                    {{ busyMap[`cancel_${spotlightActivity.activity_id}`] ? '取消中…' : '取消报名' }}
-                  </button>
-                </template>
-
-                <button
-                  v-else-if="canParticipate && isActFull(spotlightActivity) && isActLiveLifecycle(spotlightActivity)"
-                  type="button"
-                  class="btn-ticket-outline"
-                  @click="openDefaultDetail(spotlightActivity)"
-                >
-                  名额已满 · 查看详情
-                </button>
-
-                <button v-else type="button" class="btn-ticket-accent" @click="openDefaultDetail(spotlightActivity)">
-                  查看活动详情
-                </button>
-              </template>
-            </template>
-          </div>
-        </div>
-      </section>
+          :activity="spotlightActivity"
+          :highlighted="Number(spotlightActivity.activity_id) === Number(highlightedActivityId)"
+          :can-participate="canParticipate"
+          :can-manage="canManageActivity"
+          :is-teacher="isTeacher"
+          :checkin-code="checkinInputs[spotlightActivity.activity_id] || ''"
+          :countdown-seconds="getLiveRemainingSeconds(spotlightActivity)"
+          :busy-map="busyMap"
+          @update:checkin-code="(val) => (checkinInputs[spotlightActivity.activity_id] = val)"
+          @open-detail="openDefaultDetail"
+          @open-summary="(act) => openDetail(act, 'summary')"
+          @add-calendar="handleAddCalendar"
+          @open-projector="openProjectorModal"
+          @quick-checkin="handleCommitteeQuickCheckin"
+          @register="handleRegister"
+          @settle="handleSettleSession"
+          @open-pass="openPassModal"
+          @cancel="handleCancelReg"
+          @leave-waitlist="handleLeaveWaitlist"
+          @join-waitlist="handleJoinWaitlist"
+          @open-session="openCreateSessionModal"
+          @edit="openEditActivityModal"
+          @cancel-activity="(act) => openConfirmActivityAction('CANCEL', act)"
+          @delete-activity="(act) => openConfirmActivityAction('DELETE', act)"
+          @checkin="handleStudentCheckin"
+        />
 
       <section v-if="galleryActivities.length > 0" class="bento-poster-grid" aria-label="班级活动海报画廊">
         <ActivityRowCard
@@ -1610,7 +1583,10 @@ onBeforeUnmount(() => {
           @settle="handleSettleSession(act)"
           @register="handleRegister(act)"
           @cancel="handleCancelReg(act)"
+          @join-waitlist="handleJoinWaitlist(act)"
+          @leave-waitlist="handleLeaveWaitlist(act)"
           @open-session="openCreateSessionModal(act)"
+          @open-projector="openProjectorModal(act)"
           @open-detail="openDetail"
           @open-summary="openDetail(act, 'summary')"
           @open-pass="openPassModal(act)"
@@ -1652,6 +1628,7 @@ onBeforeUnmount(() => {
       :user-role="userRole"
       :my-student-id="myStudentId"
       :can-manage="canManageActivity"
+      :is-teacher="isTeacher"
       :editing-summary="editingSummary"
       :saving-summary="savingSummary"
       :summary-form="summaryForm"
@@ -1662,6 +1639,8 @@ onBeforeUnmount(() => {
       @edit-activity="openEditActivityModal"
       @cancel-activity="(act) => openConfirmActivityAction('CANCEL', act)"
       @delete-activity="(act) => openConfirmActivityAction('DELETE', act)"
+      @attendance-adjusted="handleAttendanceAdjusted"
+      @open-projector="openProjectorModal"
     />
 
     <ActivityFormModals
@@ -1689,6 +1668,17 @@ onBeforeUnmount(() => {
       :holder-name="myDisplayName"
       :holder-no="myAccountNo"
       :student-id="myStudentId || 0"
+    />
+
+    <CheckinProjectorModal
+      v-model="showProjectorModal"
+      :session-id="projectorSessionId"
+      :activity="activeProjectorActivity"
+      :can-settle="canManageActivity || isTeacher"
+      :settling="Boolean(projectorSessionId && busyMap[`settle_${projectorSessionId}`])"
+      @close="closeProjectorModal"
+      @extended="handleProjectorExtended"
+      @settle="handleProjectorSettle"
     />
 
     <BaseModal
@@ -1740,19 +1730,13 @@ onBeforeUnmount(() => {
 .activities-page {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 24px;
   min-width: 0;
   max-width: 100%;
 }
 
 .act-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding-bottom: 14px;
-  border-bottom: 2px solid var(--tech-blue);
+  gap: 16px 24px;
 }
 
 .act-title-stack {
@@ -1771,7 +1755,7 @@ onBeforeUnmount(() => {
 }
 
 .act-title {
-  font-size: clamp(1.7rem, 2.4vw, 2.15rem);
+  font-size: clamp(1.65rem, 2.25vw, 2rem);
   color: var(--ink-primary);
 }
 
@@ -1829,22 +1813,11 @@ onBeforeUnmount(() => {
 }
 
 .head-live-dot {
-  position: relative;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background-color: var(--jade);
   flex-shrink: 0;
-}
-
-.head-live-dot::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background-color: var(--jade);
-  pointer-events: none;
-  animation: actLiveSonar 1.9s var(--ease-out-quart) infinite;
 }
 
 .act-filter-bar {
@@ -1868,25 +1841,8 @@ onBeforeUnmount(() => {
 }
 
 .act-search-input {
-  width: 210px;
-  padding-right: 28px;
-}
-
-.search-clear-btn {
-  position: absolute;
-  right: 6px;
-  width: 20px;
-  height: 20px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink-muted);
-  cursor: pointer;
-  transition: color 140ms var(--ease-snap);
-}
-
-.search-clear-btn:hover {
-  color: var(--ink-primary);
+  width: 224px;
+  padding-right: 34px;
 }
 
 .active-filter-strip {
@@ -1895,10 +1851,10 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 10px;
   min-width: 0;
-  padding: 7px 12px;
-  margin-top: -10px;
-  background-color: var(--bg-subtle);
-  border: 1px solid var(--hairline);
+  padding: 8px 14px;
+  margin-top: -12px;
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-default);
   border-top: 2px solid var(--tech-blue);
   font-size: 12.5px;
 }
@@ -1922,8 +1878,8 @@ onBeforeUnmount(() => {
 }
 
 .act-list-rule {
-  margin-top: 2px;
-  margin-bottom: -8px;
+  margin-top: 0;
+  margin-bottom: -10px;
 }
 
 .act-view-swap-enter-active {
@@ -1951,648 +1907,20 @@ onBeforeUnmount(() => {
 .gallery-stack {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 24px;
   min-width: 0;
-}
-
-.spotlight-hero-banner {
-  display: grid;
-  grid-template-columns: minmax(0, 1.32fr) minmax(290px, 0.68fr);
-  border: 1px solid var(--hairline-strong);
-  background-color: var(--surface-card);
-  box-shadow: var(--shadow-sm);
-  min-width: 0;
-  transition:
-    border-color 200ms var(--ease-out-quart),
-    box-shadow 220ms var(--ease-out-quart);
-}
-
-.spotlight-hero-banner:hover {
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-md);
-}
-
-.spotlight-hero-banner.is-highlighted {
-  outline: 2px solid var(--brass);
-  outline-offset: -2px;
-}
-
-.hero-dark-stage {
-  position: relative;
-  overflow: hidden;
-  padding: 24px 28px;
-  background: linear-gradient(135deg, var(--stage-dark) 0%, var(--stage-dark-2) 100%);
-  border-top: 3px solid var(--tech-blue);
-  color: var(--stage-ink);
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-}
-
-.hero-dark-stage > :not(.hero-drafting-spotlight) {
-  position: relative;
-  z-index: 1;
-}
-
-.hero-drafting-spotlight {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  contain: strict;
-  opacity: var(--spot-opacity, 0);
-  background: radial-gradient(
-    400px circle at var(--spot-x, 50%) var(--spot-y, 50%),
-    rgba(207, 175, 112, 0.14),
-    rgba(24, 47, 83, 0.1) 46%,
-    transparent 72%
-  );
-}
-
-.spotlight-hero-banner.is-live .hero-dark-stage {
-  border-top-color: var(--jade-bright);
-}
-
-.spotlight-hero-banner.is-live .hero-drafting-spotlight {
-  background: radial-gradient(
-    400px circle at var(--spot-x, 50%) var(--spot-y, 50%),
-    rgba(107, 179, 160, 0.16),
-    rgba(207, 175, 112, 0.08) 44%,
-    transparent 72%
-  );
-}
-
-.hero-kicker-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.hero-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  background-color: rgba(255, 255, 255, 0.11);
-  color: var(--stage-ink);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.hero-pill.is-gold {
-  background-color: rgba(181, 148, 91, 0.22);
-  border: 1px solid rgba(207, 175, 112, 0.45);
-  color: var(--brass-bright);
-  font-weight: 700;
-}
-
-.hero-pill.is-live {
-  background-color: var(--jade);
-  border: 1px solid rgba(107, 179, 160, 0.5);
-  color: var(--stage-ink);
-  font-weight: 700;
-}
-
-.hero-pill.is-mandatory {
-  background-color: var(--accent);
-  border: 1px solid rgba(255, 255, 255, 0.26);
-  color: var(--stage-ink);
-}
-
-.hero-pill.is-jade {
-  background-color: rgba(31, 106, 88, 0.28);
-  border: 1px solid rgba(107, 179, 160, 0.5);
-  color: var(--stage-ink);
-}
-
-.hero-live-dot {
-  position: relative;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background-color: var(--jade-bright);
-  flex-shrink: 0;
-}
-
-.hero-live-dot::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background-color: var(--jade-bright);
-  pointer-events: none;
-  animation: actLiveSonar 1.9s var(--ease-out-quart) infinite;
-}
-
-@keyframes actLiveSonar {
-  0% {
-    transform: scale(1);
-    opacity: 0.72;
-  }
-  75%,
-  100% {
-    transform: scale(2.8);
-    opacity: 0;
-  }
-}
-
-.hero-live-countdown {
-  font-family: var(--font-mono);
-  font-weight: 700;
-  color: var(--stage-ink);
-}
-
-.hero-event-title {
-  margin: 0;
-  line-height: 1.28;
-  min-width: 0;
-}
-
-.hero-title-btn {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
-  width: 100%;
-  font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 700;
-  line-height: 1.28;
-  color: var(--stage-ink);
-  text-align: left;
-  cursor: pointer;
-  overflow-wrap: break-word;
-  transition: color 140ms var(--ease-snap);
-}
-
-.hero-title-btn:hover {
-  color: var(--brass-bright);
-}
-
-.hero-schedule-facts {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  min-width: 0;
-}
-
-.hero-fact-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.45;
-  color: var(--stage-ink);
-}
-
-.hero-fact-text {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.fact-icon {
-  flex-shrink: 0;
-  color: var(--stage-muted);
-}
-
-.hero-utility-links {
-  margin-top: auto;
-  padding-top: 12px;
-  border-top: 1px solid var(--stage-hairline);
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  flex-wrap: wrap;
-}
-
-.hero-util-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--stage-muted);
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: color 140ms var(--ease-snap);
-}
-
-.hero-util-btn:hover {
-  color: var(--brass-bright);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.hero-ticket-stub {
-  padding: 22px 24px;
-  background-color: var(--surface-card);
-  color: var(--ink-primary);
-  border-top: 3px solid var(--accent);
-  border-left: 1px solid var(--hairline);
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 14px;
-  min-width: 0;
-}
-
-.hero-ticket-stub.is-live {
-  border-top-color: var(--jade);
-}
-
-.ticket-head-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.ticket-head-label {
-  min-width: 0;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--accent);
-  white-space: nowrap;
-}
-
-.ticket-status-badge {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.hero-ticket-stub.is-live .ticket-head-label {
-  color: var(--jade);
-}
-
-.ticket-big-stat {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  min-width: 0;
-}
-
-.ticket-ratio-line {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.ticket-headline-num {
-  min-width: 0;
-  font-size: 30px;
-  font-weight: 700;
-  line-height: 1.08;
-  letter-spacing: -0.02em;
-  color: var(--ink-primary);
-  white-space: nowrap;
-}
-
-.ticket-headline-num.is-status-text {
-  font-family: var(--font-display);
-  font-size: 21px;
-  line-height: 1.25;
-}
-
-.ticket-pct {
-  margin-left: auto;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--tech-blue);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.ticket-live-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.ticket-countdown-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  background-color: var(--stage-dark);
-  border: 1px solid var(--jade);
-  color: var(--jade-bright);
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.ticket-unit {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink-secondary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.ticket-sub-stat {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--ink-secondary);
-}
-
-.ticket-progress-track {
-  width: 100%;
-  height: 6px;
-  background-color: var(--bg-muted);
-  border: 1px solid var(--hairline);
-  overflow: hidden;
-}
-
-.ticket-progress-fill {
-  height: 100%;
-  background-color: var(--tech-blue);
-  transition: width 360ms var(--ease-expo);
-}
-
-.ticket-progress-fill.is-live {
-  background-color: var(--jade);
-}
-
-.ticket-progress-fill.is-full {
-  background-color: var(--accent);
-}
-
-.ticket-progress-fill.is-ended {
-  background-color: var(--ink-muted);
-}
-
-.ticket-cta-zone {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ticket-checkin-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ticket-code-input {
-  width: 100%;
-  height: 38px;
-  padding: 0 12px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--hairline-strong);
-  color: var(--ink-primary);
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-align: center;
-}
-
-.ticket-code-input::placeholder {
-  color: var(--ink-muted);
-  font-weight: 400;
-  letter-spacing: 0;
-}
-
-.btn-ticket-accent {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 38px;
-  padding: 0 16px;
-  background-color: var(--accent);
-  color: var(--ink-on-brand);
-  border: 1px solid var(--accent);
-  font-size: 14px;
-  font-weight: 700;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition:
-    background-color 140ms var(--ease-snap),
-    border-color 140ms var(--ease-snap);
-}
-
-.btn-ticket-accent:hover:not(:disabled) {
-  background-color: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
-
-.btn-ticket-accent:disabled {
-  opacity: 0.65;
-  cursor: not-allowed;
-}
-
-.btn-ticket-outline {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  width: 100%;
-  min-height: 35px;
-  padding: 0 14px;
-  background-color: var(--bg-canvas);
-  color: var(--ink-primary);
-  border: 1px solid var(--hairline-strong);
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition:
-    background-color 140ms var(--ease-snap),
-    border-color 140ms var(--ease-snap);
-}
-
-.btn-ticket-outline:hover:not(:disabled) {
-  background-color: var(--bg-surface);
-}
-
-.btn-ticket-outline:disabled {
-  opacity: 0.65;
-  cursor: not-allowed;
-}
-
-.ticket-verified-box {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  width: 100%;
-  padding: 8px 12px;
-  background-color: var(--jade-soft);
-  border: 1px solid var(--jade-border);
-  color: var(--jade);
-  font-size: 13px;
-  font-weight: 700;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.ticket-admin-box {
-  padding: 11px 13px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--jade-border);
-  border-top: 2px solid var(--jade);
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  min-width: 0;
-}
-
-.admin-panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.admin-panel-title {
-  min-width: 0;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--ink-primary);
-  white-space: nowrap;
-}
-
-.admin-panel-count {
-  font-size: 12px;
-  color: var(--ink-secondary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.admin-code-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-  padding: 7px 11px;
-  background-color: var(--stage-dark);
-  color: var(--stage-ink);
-}
-
-.admin-code-label {
-  min-width: 0;
-  font-size: 11.5px;
-  color: var(--stage-muted);
-  white-space: nowrap;
-}
-
-.admin-code-value {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  color: var(--brass-bright);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.admin-self-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ticket-supervisor-box {
-  padding: 9px 12px;
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--tech-blue-border);
-  border-top: 2px solid var(--tech-blue);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ticket-supervisor-code {
-  font-size: 12.5px;
-  color: var(--ink-primary);
-}
-
-.ticket-supervisor-code strong {
-  color: var(--accent);
-  letter-spacing: 0.08em;
-}
-
-.ticket-supervisor-meta {
-  font-size: 11.5px;
-  color: var(--ink-muted);
-}
-
-.ticket-committee-ops {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding-top: 8px;
-  border-top: 1px solid var(--hairline);
-}
-
-.ops-chip-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 9px;
-  border: 1px solid var(--hairline);
-  background-color: var(--bg-canvas);
-  color: var(--ink-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition:
-    background-color 140ms var(--ease-snap),
-    border-color 140ms var(--ease-snap),
-    color 140ms var(--ease-snap);
-}
-
-.ops-chip-btn:hover {
-  border-color: var(--hairline-strong);
-  background-color: var(--bg-surface);
-  color: var(--ink-primary);
-}
-
-.ops-chip-btn.is-warn:hover {
-  border-color: var(--brass);
-  background-color: var(--brass-soft);
-  color: var(--brass);
-}
-
-.ops-chip-btn.is-danger:hover {
-  border-color: var(--accent);
-  background-color: var(--accent-soft);
-  color: var(--accent);
 }
 
 .bento-poster-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 20px;
   min-width: 0;
 }
 
 .ledger-frame {
-  border: 1px solid var(--hairline-strong);
-  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  background-color: var(--surface-card);
   min-width: 0;
   max-width: 100%;
   overflow-x: clip;
@@ -2606,21 +1934,11 @@ onBeforeUnmount(() => {
 
 .inline-code {
   padding: 1px 5px;
-  background-color: var(--bg-surface);
-  border: 1px solid var(--hairline);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-default);
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--accent);
-}
-
-@media (max-width: 960px) {
-  .spotlight-hero-banner {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .hero-ticket-stub {
-    border-left: none;
-  }
 }
 
 @media (max-width: 820px) {
@@ -2631,7 +1949,7 @@ onBeforeUnmount(() => {
 
 @media (max-width: 768px) {
   .activities-page {
-    gap: 16px;
+    gap: 20px;
   }
 
   .act-list-rule {
@@ -2649,7 +1967,7 @@ onBeforeUnmount(() => {
     flex: none;
     width: 100%;
     margin-bottom: 0;
-    border-bottom: 1px solid var(--hairline);
+    border-bottom: 1px solid var(--border-default);
   }
 
   .filter-controls {
@@ -2662,7 +1980,7 @@ onBeforeUnmount(() => {
     min-width: 140px;
   }
 
-  .act-search-input {
+  .search-wrap .act-search-input {
     width: 100%;
   }
 }
@@ -2692,16 +2010,8 @@ onBeforeUnmount(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .spotlight-hero-banner,
   .act-view-swap-enter-active,
-  .act-view-swap-leave-active,
-  .ops-chip-btn,
-  .search-clear-btn,
-  .hero-title-btn,
-  .hero-util-btn,
-  .ticket-progress-fill,
-  .btn-ticket-accent,
-  .btn-ticket-outline {
+  .act-view-swap-leave-active {
     transition: none;
   }
 
@@ -2709,16 +2019,13 @@ onBeforeUnmount(() => {
   .act-view-swap-leave-to {
     transform: none;
   }
+}
 
-  .hero-drafting-spotlight {
-    display: none;
-    opacity: 0;
-  }
-
-  .head-live-dot::after,
-  .hero-live-dot::after {
-    animation: none;
-    display: none;
-  }
+.load-error-req {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  word-break: break-all;
 }
 </style>

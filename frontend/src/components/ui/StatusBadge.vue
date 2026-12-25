@@ -1,7 +1,11 @@
 <script setup>
 import { computed, useSlots } from 'vue'
 
-const LIVE_STATUS_RE = /进行中|签到中|开放报名|投票中|报名中|可报名|直播中|开启中|实时|在线|\bLIVE\b/i
+// 仅真正具备「实时性 / 签到倒计时」语义的状态自动启用极克制脉动点
+const PULSE_STATUS_RE = /签到进行中|签到中|倒计时|实时|\bLIVE\b/i
+
+// 常规活跃/待办状态使用沉稳的静态实心圆点，避免全站闪烁雷达波噪声
+const STATIC_DOT_STATUS_RE = /开放报名|投票中|进行中|报名中|可报名|开启中|待办|待处理|待审|待确认|在线/i
 
 const props = defineProps({
   tone: {
@@ -46,10 +50,15 @@ const isLive = computed(() => {
   if (props.pulse === true) return true
   if (props.pulse === false) return false
   if (props.tone === 'muted') return false
-  return LIVE_STATUS_RE.test(resolvedText.value)
+  return PULSE_STATUS_RE.test(resolvedText.value)
 })
 
-const showDot = computed(() => props.dot || isLive.value)
+const hasImplicitDot = computed(() => {
+  if (props.tone === 'muted') return false
+  return PULSE_STATUS_RE.test(resolvedText.value) || STATIC_DOT_STATUS_RE.test(resolvedText.value)
+})
+
+const showDot = computed(() => props.dot || isLive.value || hasImplicitDot.value)
 </script>
 
 <template>
@@ -83,29 +92,29 @@ const showDot = computed(() => props.dot || isLive.value)
   border-radius: var(--radius-none);
   border: 1px solid transparent;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.65),
-    0 1px 1.5px rgba(20, 28, 38, 0.04);
+    inset 0 1px 0 rgba(255, 255, 255, 0.7),
+    0 1px 1.5px rgba(20, 28, 38, 0.035);
   font-family: var(--font-sans);
   font-size: 12.5px;
   font-weight: 600;
-  line-height: 1.45;
-  letter-spacing: 0.015em;
+  line-height: 1.4;
+  letter-spacing: 0.012em;
   white-space: nowrap;
   flex-shrink: 0;
   vertical-align: middle;
   font-variant-numeric: tabular-nums;
   transition:
-    color 160ms var(--ease-out-quart),
-    background-color 160ms var(--ease-out-quart),
-    border-color 160ms var(--ease-out-quart),
-    box-shadow 160ms var(--ease-out-quart);
+    color 160ms var(--ease-editorial),
+    background-color 160ms var(--ease-editorial),
+    border-color 160ms var(--ease-editorial),
+    box-shadow 160ms var(--ease-editorial);
 }
 
 .status-badge--sm {
   gap: 5px;
-  padding: 1px 6.5px;
+  padding: 1.5px 6.5px;
   font-size: 12px;
-  line-height: 1.38;
+  line-height: 1.36;
 }
 
 .status-badge.is-mono {
@@ -116,11 +125,16 @@ const showDot = computed(() => props.dot || isLive.value)
 .status-badge__dot {
   position: relative;
   display: inline-block;
-  width: 5.5px;
-  height: 5.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 9999px;
   background-color: currentColor;
   flex-shrink: 0;
+}
+
+.status-badge--sm .status-badge__dot {
+  width: 5px;
+  height: 5px;
 }
 
 .status-badge__dot.is-live::after {
@@ -131,21 +145,20 @@ const showDot = computed(() => props.dot || isLive.value)
   background-color: currentColor;
   opacity: 0;
   pointer-events: none;
-  will-change: transform, opacity;
-  animation: badgeSonar 2.2s var(--ease-out-quart) infinite;
+  animation: badgeLivePulse 2.6s var(--ease-editorial) infinite;
 }
 
-@keyframes badgeSonar {
+@keyframes badgeLivePulse {
   0% {
     transform: scale(1);
-    opacity: 0.52;
+    opacity: 0.38;
   }
-  72% {
-    transform: scale(2.45);
+  65% {
+    transform: scale(1.95);
     opacity: 0;
   }
   100% {
-    transform: scale(2.45);
+    transform: scale(1.95);
     opacity: 0;
   }
 }
@@ -177,7 +190,7 @@ const showDot = computed(() => props.dot || isLive.value)
 
 .status-badge--brass {
   color: var(--brass);
-  background: linear-gradient(180deg, #FBF8F1 0%, var(--brass-soft) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--brass-soft) 100%);
   border-color: var(--brass-border);
 }
 
@@ -189,7 +202,7 @@ const showDot = computed(() => props.dot || isLive.value)
 
 .status-badge--muted {
   color: var(--ink-secondary);
-  background: linear-gradient(180deg, #F4F6F8 0%, var(--bg-subtle) 100%);
+  background: linear-gradient(180deg, var(--surface-card) 0%, var(--bg-subtle) 100%);
   border-color: var(--border-default);
 }
 

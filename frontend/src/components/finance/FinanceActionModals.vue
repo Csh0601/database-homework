@@ -826,18 +826,19 @@ input[type='date'] {
   flex-direction: column;
   gap: 8px;
   padding: 11px 12px;
-  border: 1px solid var(--hairline);
-  border-left: 3px solid var(--jade);
-  background-color: var(--bg-canvas);
+  border: 1px solid var(--jade-border);
+  border-top: 2px solid var(--jade);
+  background-color: var(--jade-soft);
   transition: border-color 180ms var(--ease-snap), background-color 180ms var(--ease-snap);
 }
 .budget-preview-box.is-brass {
-  border-left-color: var(--brass);
+  border-color: var(--brass-border);
+  border-top-color: var(--brass);
   background-color: var(--brass-soft);
 }
 .budget-preview-box.is-over {
   border-color: var(--accent-border);
-  border-left-color: var(--accent);
+  border-top-color: var(--accent);
   background-color: var(--accent-soft);
 }
 .bp-head {
@@ -855,7 +856,7 @@ input[type='date'] {
 }
 .bp-badge {
   padding: 1px 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   border: 1px solid currentColor;
   white-space: nowrap;

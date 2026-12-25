@@ -2,8 +2,9 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Download, Copy, Check, FileImage } from 'lucide-vue-next'
 import { pushToast } from '../../api/client'
+import { useCopyFeedback } from '../../composables/useCopyFeedback'
 import { usePrecisionTilt } from '../../composables/usePrecisionTilt'
-import { clampNumber, copyToClipboard, formatDate, formatMentorLabel, formatNumber } from '../../utils/format'
+import { clampNumber, formatDate, formatMentorLabel, formatNumber } from '../../utils/format'
 import { SZU_BRAND, loadBrandImagesForCanvas } from '../../utils/brandMeta'
 import { buildMatrixCells } from '../../utils/svgQrGenerator'
 import BaseModal from '../ui/BaseModal.vue'
@@ -23,18 +24,17 @@ const stageRef = ref(null)
 const posterScale = ref(1)
 const exporting = ref(false)
 const exportDone = ref(false)
-const copiedCode = ref(false)
+const { copied: copiedCode, copy: copyVerifyCode, reset: resetCopyCode } = useCopyFeedback({ duration: 2000 })
 
 let exportResetTimer = null
-let copyResetTimer = null
 let stageObserver = null
 
 usePrecisionTilt(cardRef, {
-  maxDeg: 2.4,
-  perspective: 1100,
-  damping: 0.14,
-  returnDamping: 0.1,
-  glareMaxOpacity: 0.92,
+  maxDeg: 2.6,
+  perspective: 1150,
+  damping: 0.13,
+  returnDamping: 0.095,
+  glareMaxOpacity: 0.94,
 })
 
 const POSTER_BASE_W = 360
@@ -390,16 +390,11 @@ function drawPosterToCanvas(canvas, data, cells, brandImages = {}) {
   ctx.fillStyle = '#5B82B8'
   ctx.fillRect(padX + 52, rule1Y - 1, 28, 3)
 
-  const jointEyebrow = `学期个人档案 · ${SZU_BRAND.jointShort}`
-  fitFont(ctx, jointEyebrow, innerW, 19, 14, 500, FONT_SANS)
-  ctx.fillStyle = '#9FB0C7'
-  ctx.fillText(jointEyebrow, padX, 164)
-
-  fitFont(ctx, data.name, innerW, 88, 46, 600, FONT_SERIF, 6)
+  fitFont(ctx, data.name, innerW, 84, 46, 600, FONT_SERIF, 6)
   ctx.fillStyle = '#FAF8F5'
-  ctx.fillText(data.name, padX, 256)
+  ctx.fillText(data.name, padX, 220)
 
-  const metaY = 304
+  const metaY = 270
   let cursorX = padX
   ctx.font = `600 20px ${FONT_SANS}`
   const roleW = Math.ceil(ctx.measureText(data.positionName).width) + 26
@@ -429,7 +424,7 @@ function drawPosterToCanvas(canvas, data, cells, brandImages = {}) {
     }
   }
 
-  const mentorY = 344
+  const mentorY = 312
   const mentorPrefix = '指导导师：'
   ctx.font = `500 19px ${FONT_SANS}`
   ctx.fillStyle = '#9FB0C7'
@@ -438,6 +433,11 @@ function drawPosterToCanvas(canvas, data, cells, brandImages = {}) {
   ctx.font = `600 19px ${FONT_SANS}`
   ctx.fillStyle = '#FAF8F5'
   ctx.fillText(data.mentorName || '待分配', padX + prefixW, mentorY)
+
+  const jointSubtitle = `学期个人档案 · ${SZU_BRAND.jointShort}`
+  fitFont(ctx, jointSubtitle, innerW, 18, 14, 500, FONT_SANS)
+  ctx.fillStyle = '#9FB0C7'
+  ctx.fillText(jointSubtitle, padX, 348)
 
   const gridY = 374
   const gridH = 290
@@ -521,8 +521,8 @@ function drawPosterToCanvas(canvas, data, cells, brandImages = {}) {
   ctx.strokeStyle = 'rgba(196, 210, 230, 0.20)'
   ctx.lineWidth = 1
   ctx.strokeRect(padX + 0.5, footY + 0.5, innerW - 1, footH - 1)
-  ctx.fillStyle = '#7A0C35'
-  ctx.fillRect(padX, footY, 5, footH)
+  ctx.fillStyle = '#C85A7C'
+  ctx.fillRect(padX, footY, innerW, 3)
 
   const cellPx = 5
   const qrSize = 23 * cellPx
@@ -622,21 +622,13 @@ async function handleExportPng() {
   }
 }
 
-async function handleCopyCode() {
+function handleCopyCode() {
   const code = posterModel.value.verifyCode
   if (!code) return
-  const ok = await copyToClipboard(code)
-  if (ok) {
-    copiedCode.value = true
-    if (copyResetTimer) window.clearTimeout(copyResetTimer)
-    copyResetTimer = window.setTimeout(() => {
-      copiedCode.value = false
-      copyResetTimer = null
-    }, 2000)
-    pushToast({ type: 'success', title: '核验码已复制', message: code })
-  } else {
-    pushToast({ type: 'error', title: '复制失败', message: '请手动选中核验码复制。' })
-  }
+  return copyVerifyCode(code, {
+    successToast: { type: 'success', title: '核验码已复制', message: code },
+    errorToast: { type: 'error', title: '复制失败', message: '请手动选中核验码复制。' },
+  })
 }
 
 function handleClose() {
@@ -649,7 +641,7 @@ watch(
   (open) => {
     if (!open) {
       exportDone.value = false
-      copiedCode.value = false
+      resetCopyCode()
     }
   },
 )
@@ -657,7 +649,6 @@ watch(
 onBeforeUnmount(() => {
   detachStageObserver()
   if (exportResetTimer) window.clearTimeout(exportResetTimer)
-  if (copyResetTimer) window.clearTimeout(copyResetTimer)
 })
 </script>
 
@@ -691,7 +682,7 @@ onBeforeUnmount(() => {
             <header class="poster-top-bar">
               <div class="poster-brand-cluster">
                 <SzuJointBrand variant="on-dark" size="sm" :show-text="false" />
-                <span class="poster-corner-tag mono-meta">SZU · AI × BDSC · 2026 秋</span>
+                <span class="poster-corner-tag mono-meta">学期档案 · 2026 秋</span>
               </div>
               <span class="poster-rank-tag mono-meta">
                 {{ posterModel.rank != null ? `排名 #${posterModel.rank}/${posterModel.totalStudents}` : '荣誉档案' }}
@@ -704,7 +695,6 @@ onBeforeUnmount(() => {
             </div>
 
             <section class="poster-hero">
-              <p class="poster-eyebrow">学期个人档案 · 深圳大学 · 人工智能学院 × 大数据国家工程实验室</p>
               <h3 class="poster-name">{{ posterModel.name }}</h3>
               <div class="poster-meta-row">
                 <span class="poster-role-tag">{{ posterModel.positionName }}</span>
@@ -842,9 +832,25 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+@keyframes posterStageReveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
 .poster-stage { display: flex; flex-direction: column; align-items: center; gap: 12px; width: 100%; min-width: 0; }
 
-.poster-scaler { position: relative; flex-shrink: 0; max-width: 100%; }
+.poster-scaler {
+  position: relative;
+  flex-shrink: 0;
+  max-width: 100%;
+  animation: posterStageReveal 300ms var(--ease-out-expo) both;
+}
 
 .poster-scale-layer {
   width: 360px;
@@ -865,18 +871,38 @@ onBeforeUnmount(() => {
   user-select: none;
   box-shadow:
     inset 0 1px 0 rgba(250, 248, 245, 0.16),
-    inset 0 0 0 1px rgba(207, 175, 112, 0.14),
+    inset 0 0 0 1px rgba(207, 175, 112, 0.16),
     var(--shadow-lg);
-  transition: box-shadow 240ms var(--ease-editorial), border-color 220ms var(--ease-editorial);
+  transition: box-shadow 260ms var(--ease-out-expo), border-color 240ms var(--ease-editorial);
+}
+
+.poster-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  opacity: 0;
+  background: linear-gradient(
+    132deg,
+    rgba(250, 248, 245, 0.12) 0%,
+    rgba(207, 175, 112, 0.05) 18%,
+    transparent 42%
+  );
+  transition: opacity 260ms var(--ease-out-expo);
 }
 
 .poster-card:hover {
-  border-color: rgba(207, 175, 112, 0.42);
+  border-color: rgba(207, 175, 112, 0.46);
   box-shadow:
-    inset 0 1px 0 rgba(250, 248, 245, 0.22),
-    inset 0 0 0 1px rgba(207, 175, 112, 0.24),
-    0 18px 40px -8px rgba(18, 33, 56, 0.28),
-    0 6px 14px -4px rgba(18, 33, 56, 0.14);
+    inset 0 1px 0 rgba(250, 248, 245, 0.24),
+    inset 0 0 0 1px rgba(207, 175, 112, 0.28),
+    0 20px 44px -10px rgba(14, 26, 46, 0.34),
+    0 6px 16px -4px rgba(14, 26, 46, 0.16);
+}
+
+.poster-card:hover::after {
+  opacity: 1;
 }
 
 .poster-card.is-exporting {
@@ -892,23 +918,26 @@ onBeforeUnmount(() => {
   opacity: var(--tilt-glare-opacity, 0);
   background-image:
     radial-gradient(
-      236px circle at var(--glare-x, 50%) var(--glare-y, 32%),
-      rgba(250, 248, 245, 0.13) 0%,
-      rgba(207, 175, 112, 0.085) 36%,
-      transparent 70%
+      248px circle at var(--glare-x, 50%) var(--glare-y, 32%),
+      rgba(250, 248, 245, 0.15) 0%,
+      rgba(207, 175, 112, 0.10) 34%,
+      rgba(200, 90, 124, 0.04) 54%,
+      transparent 72%
     ),
     linear-gradient(
       var(--glare-angle, 118deg),
-      transparent 28%,
-      rgba(207, 175, 112, 0.055) 44%,
-      rgba(250, 248, 245, 0.105) 50%,
-      rgba(207, 175, 112, 0.045) 56%,
-      transparent 72%
+      transparent 24%,
+      rgba(207, 175, 112, 0.06) 42%,
+      rgba(250, 248, 245, 0.12) 50%,
+      rgba(207, 175, 112, 0.05) 58%,
+      transparent 76%
     );
   mix-blend-mode: screen;
+  transition: opacity 280ms var(--ease-out-expo);
 }
 
-.poster-card.is-exporting .poster-glare {
+.poster-card.is-exporting .poster-glare,
+.poster-card.is-exporting::after {
   opacity: 0;
 }
 
@@ -923,54 +952,53 @@ onBeforeUnmount(() => {
   position: relative;
   z-index: 2;
   height: 100%;
-  padding: 23px 22px 22px;
+  padding: 20px 20px 18px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
-.poster-top-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.poster-top-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: nowrap; }
 .poster-brand-cluster { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.poster-corner-tag { display: inline-flex; align-items: center; padding: 3px 6px; background-color: var(--accent); border: 1px solid var(--accent-bright); color: #FAF8F5; font-size: 9px; font-weight: 700; letter-spacing: 0.02em; line-height: 1.15; white-space: nowrap; }
-.poster-rank-tag { font-size: 9.5px; font-weight: 600; color: var(--brass-bright); white-space: nowrap; }
+.poster-corner-tag { display: inline-flex; align-items: center; padding: 2px 6px; background-color: var(--accent); border: 1px solid var(--accent-bright); color: #FAF8F5; font-size: 11.5px; font-weight: 700; letter-spacing: 0.01em; line-height: 1.2; white-space: nowrap; }
+.poster-rank-tag { font-size: 11.5px; font-weight: 600; color: var(--brass-bright); white-space: nowrap; flex-shrink: 0; }
 
 .poster-rule { position: relative; height: 1px; background-color: rgba(196, 210, 230, 0.18); }
 .poster-rule-accent { position: absolute; left: 0; top: -0.5px; width: 26px; height: 2px; background-color: var(--accent-bright); }
 .poster-rule-tech { position: absolute; left: 26px; top: -0.5px; width: 14px; height: 2px; background-color: var(--tech-blue-bright); }
 
 .poster-hero { display: flex; flex-direction: column; gap: 5px; }
-.poster-eyebrow { font-size: 9.5px; color: var(--stage-muted); letter-spacing: 0.015em; line-height: 1.3; }
-.poster-name { margin: 0; font-family: var(--font-display); font-size: 38px; font-weight: 600; line-height: 1.08; letter-spacing: -0.02em; color: #FAF8F5; overflow-wrap: anywhere; }
-.poster-meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.poster-role-tag { display: inline-flex; align-items: center; padding: 2px 7px; border: 1px solid var(--brass-bright); background-color: rgba(207, 175, 112, 0.14); color: var(--brass-bright); font-size: 10.5px; font-weight: 600; line-height: 1.25; white-space: nowrap; }
-.poster-sno { font-size: 11px; font-weight: 500; color: #FAF8F5; white-space: nowrap; }
-.poster-extra { font-size: 10px; color: var(--stage-muted); min-width: 0; }
-.poster-mentor-line { margin: 0; display: flex; align-items: baseline; gap: 2px; min-width: 0; font-size: 10px; line-height: 1.3; }
+.poster-name { margin: 0; font-family: var(--font-display); font-size: 32px; font-weight: 600; line-height: 1.08; letter-spacing: -0.02em; color: #FAF8F5; overflow-wrap: anywhere; }
+.poster-meta-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.poster-role-tag { display: inline-flex; align-items: center; padding: 2px 7px; border: 1px solid var(--brass-bright); background-color: rgba(207, 175, 112, 0.14); color: var(--brass-bright); font-size: 11.5px; font-weight: 600; line-height: 1.25; white-space: nowrap; }
+.poster-sno { font-size: 11.5px; font-weight: 500; color: #FAF8F5; white-space: nowrap; }
+.poster-extra { font-size: 11.5px; color: var(--stage-muted); min-width: 0; }
+.poster-mentor-line { margin: 0; display: flex; align-items: baseline; gap: 2px; min-width: 0; font-size: 11.5px; line-height: 1.3; }
 .poster-mentor-label { color: var(--stage-muted); flex-shrink: 0; white-space: nowrap; }
 .poster-mentor-val { min-width: 0; color: #FAF8F5; font-weight: 600; }
 
 .poster-kpi-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background-color: rgba(196, 210, 230, 0.14); border: 1px solid rgba(196, 210, 230, 0.20); }
-.poster-kpi-cell { background-color: var(--tech-blue); padding: 10px 12px 11px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.poster-kpi-cell { background-color: var(--tech-blue); padding: 8px 10px 9px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .kpi-bar { display: block; width: 14px; height: 2px; }
 .kpi-bar.is-crimson { background-color: var(--accent-bright); }
 .kpi-bar.is-gold { background-color: var(--brass-bright); }
 .kpi-bar.is-cyan { background-color: var(--jade-bright); }
 .kpi-bar.is-tech { background-color: var(--tech-blue-bright); }
-.poster-kpi-label { font-size: 10px; color: var(--stage-muted); line-height: 1.2; }
+.poster-kpi-label { font-size: 11.5px; color: var(--stage-muted); line-height: 1.25; }
 .kpi-val-line { display: flex; align-items: baseline; gap: 4px; min-width: 0; }
-.kpi-num { font-size: 24px; font-weight: 700; line-height: 1.05; color: #FAF8F5; }
+.kpi-num { font-size: 22px; font-weight: 700; line-height: 1.08; color: #FAF8F5; }
 .kpi-num.is-crimson { color: var(--accent-bright); }
 .kpi-num.is-gold { color: var(--brass-bright); }
 .kpi-num.is-cyan { color: var(--jade-bright); }
-.kpi-unit { font-size: 10px; color: var(--stage-muted); }
+.kpi-unit { font-size: 11.5px; color: var(--stage-muted); }
 
-.poster-badges { display: flex; flex-direction: column; gap: 7px; }
-.poster-badges-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 5px; border-bottom: 1px solid rgba(196, 210, 230, 0.14); }
-.badges-title { font-size: 10px; font-weight: 600; color: var(--stage-muted); }
-.badges-count { font-size: 10px; font-weight: 600; color: var(--brass-bright); }
-.stamp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
-.honor-stamp { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border: 1px solid var(--tech-blue-bright); background-color: rgba(40, 75, 126, 0.24); color: #FAF8F5; font-size: 10.5px; font-weight: 600; line-height: 1.2; white-space: nowrap; }
+.poster-badges { display: flex; flex-direction: column; gap: 6px; }
+.poster-badges-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 4px; border-bottom: 1px solid rgba(196, 210, 230, 0.14); }
+.badges-title { font-size: 11.5px; font-weight: 600; color: var(--stage-muted); }
+.badges-count { font-size: 11.5px; font-weight: 600; color: var(--brass-bright); }
+.stamp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 5px; }
+.honor-stamp { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border: 1px solid var(--tech-blue-bright); background-color: rgba(40, 75, 126, 0.24); color: #FAF8F5; font-size: 11.5px; font-weight: 600; line-height: 1.25; white-space: nowrap; }
 .stamp-pip { display: inline-block; width: 5px; height: 5px; background-color: var(--jade-bright); flex-shrink: 0; }
 .honor-stamp.tone-crimson { border-color: var(--accent-bright); background-color: rgba(122, 12, 53, 0.34); }
 .honor-stamp.tone-crimson .stamp-pip { background-color: var(--accent-bright); }
@@ -983,12 +1011,12 @@ onBeforeUnmount(() => {
 .honor-stamp.tone-crimson-gold { border-color: var(--accent-bright); background-color: rgba(122, 12, 53, 0.42); }
 .honor-stamp.tone-crimson-gold .stamp-pip { background-color: var(--brass-bright); }
 
-.poster-footer { display: flex; align-items: center; gap: 10px; padding: 9px 10px; background-color: var(--tech-blue); border: 1px solid rgba(196, 210, 230, 0.20); border-left: 3px solid var(--accent); }
+.poster-footer { display: flex; align-items: center; gap: 10px; padding: 8px 10px; background-color: var(--tech-blue); border: 1px solid rgba(196, 210, 230, 0.22); border-top: 2px solid var(--accent-bright); }
 .poster-qr-pad { flex-shrink: 0; line-height: 0; background-color: #FFFFFF; border: 1px solid rgba(196, 210, 230, 0.26); }
 .poster-verify-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
-.verify-cap { font-size: 9px; font-weight: 600; color: var(--stage-muted); }
-.verify-code { font-size: 11px; font-weight: 700; letter-spacing: 0.03em; color: #FAF8F5; overflow-wrap: anywhere; word-break: break-all; }
-.verify-sub { font-size: 8.5px; color: var(--stage-muted); line-height: 1.25; }
+.verify-cap { font-size: 11.5px; font-weight: 600; color: var(--stage-muted); line-height: 1.25; }
+.verify-code { font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em; color: #FAF8F5; overflow-wrap: anywhere; word-break: break-all; line-height: 1.25; }
+.verify-sub { font-size: 11.5px; color: var(--stage-muted); line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 .poster-tip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12px; color: var(--ink-secondary); text-align: center; }
 .poster-download-btn.is-done { background-color: var(--jade); border-color: var(--jade); color: var(--ink-on-brand); }
@@ -999,11 +1027,13 @@ onBeforeUnmount(() => {
   .kpi-num { font-size: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .poster-card { transition: none; }
-  .poster-glare { display: none; }
+  .poster-scaler { animation: none; opacity: 1; transform: none; }
+  .poster-card, .poster-card::after, .poster-glare { transition: none; }
+  .poster-glare, .poster-card::after { display: none; }
 }
 @media print {
+  .poster-scaler { animation: none; transform: none; }
   .poster-card { transform: none !important; box-shadow: none; }
-  .poster-glare { display: none; }
+  .poster-glare, .poster-card::after { display: none; }
 }
 </style>
